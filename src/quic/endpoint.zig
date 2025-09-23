@@ -3,16 +3,16 @@
 const std = @import("std");
 const cfg = @import("config.zig");
 const lb = @import("loop_backend.zig");
-const conn_mod = @import("quic_conn");
-const packet = @import("quic_packet");
-const frame = @import("quic_frame");
-const ks = @import("quic_tls");
-const crypto = @import("quic_crypto");
-const varint = @import("quic_varint");
+const conn_mod = @import("conn.zig");
+const packet = @import("packet.zig");
+const frame = @import("frame.zig");
+const ks = @import("tls/key_schedule.zig");
+const crypto = @import("crypto_quic.zig");
+const varint = @import("varint.zig");
 const token_mod = @import("token.zig");
-const recovery = @import("quic_recovery");
+const recovery = @import("recovery.zig");
 // Import transport parameters via dedicated module to avoid duplicate root file compilation
-const tp = @import("quic_transport_params");
+const tp = @import("transport_params.zig");
 
 const posix = std.posix;
 const builtin = @import("builtin");

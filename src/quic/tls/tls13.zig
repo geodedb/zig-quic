@@ -4,9 +4,9 @@
 // a tiny state container to consume/produce CRYPTO bytes, and minimal
 // handshake message encode/parse helpers for ClientHello/ServerHello envelopes.
 const std = @import("std");
-const ks = @import("quic_tls");
-const x509 = @import("x509");
-const sig = @import("sig");
+const ks = @import("key_schedule.zig");
+const x509 = @import("x509.zig");
+const sig = @import("sig.zig");
 
 /// Session ticket cache entry and store types used by the TLS 1.3 engine (minimal placeholder).
 // --- Session Ticket / PSK Cache Structures (minimal placeholder) ---
@@ -309,7 +309,7 @@ pub const Engine = struct {
     pub fn queueNewSessionTicket(self: *Engine) !void {
         try self.queueNewSessionTicketWithParams(3600, "test_ticket");
     }
-    
+
     /// Queue a NewSessionTicket with specific parameters.
     pub fn queueNewSessionTicketWithParams(self: *Engine, lifetime: u32, ticket: []const u8) !void {
         var body = std.ArrayList(u8){};

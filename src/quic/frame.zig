@@ -1,7 +1,7 @@
 // MIT License
 // QUIC frame codec (subset) used by tests and initial handshake
 const std = @import("std");
-const varint = @import("quic_varint");
+const varint = @import("varint.zig");
 
 /// Known QUIC frame type bytes (subset).
 pub const FrameType = enum(u8) {

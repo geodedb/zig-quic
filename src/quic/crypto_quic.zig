@@ -2,7 +2,7 @@
 // QUIC Initial packet AEAD and Header Protection helpers (RFC 9001/9369)
 const std = @import("std");
 const builtin = @import("builtin");
-const ks = @import("quic_tls");
+const ks = @import("tls/key_schedule.zig");
 
 // Use standard library crypto
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;

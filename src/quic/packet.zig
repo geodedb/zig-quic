@@ -1,9 +1,9 @@
 //! QUIC packet encoding helpers (simplified). RFC 9000 long/short headers.
 //! MIT License
 const std = @import("std");
-const varint = @import("quic_varint");
-const ks = @import("quic_tls");
-const crypto = @import("quic_crypto");
+const varint = @import("varint.zig");
+const ks = @import("tls/key_schedule.zig");
+const crypto = @import("crypto_quic.zig");
 const builtin = @import("builtin");
 
 /// Debug helper: dump bytes when running inside tests.

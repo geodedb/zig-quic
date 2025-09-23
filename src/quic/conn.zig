@@ -2,13 +2,13 @@
 // Minimal QUIC connection handle and socket address utils
 const std = @import("std");
 const posix = std.posix;
-const tls13 = @import("quic_tls13");
-const packet = @import("quic_packet");
-const frame = @import("quic_frame");
-const recovery = @import("quic_recovery");
-const ks = @import("quic_tls");
+const tls13 = @import("tls/tls13.zig");
+const packet = @import("packet.zig");
+const frame = @import("frame.zig");
+const recovery = @import("recovery.zig");
+const ks = @import("tls/key_schedule.zig");
 // Import transport parameters module (registered as quic_transport_params in build.zig)
-const tparams = @import("quic_transport_params");
+const tparams = @import("transport_params.zig");
 
 /// Role of this endpoint for a connection.
 pub const Role = enum { Client, Server };

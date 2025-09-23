@@ -1,7 +1,7 @@
 // MIT License
 // QUIC Recovery skeleton: RTT estimator, PTO computation, and helpers
 const std = @import("std");
-const frame = @import("quic_frame");
+const frame = @import("frame.zig");
 
 /// Shared CC state used by Recovery for both NewReno and CUBIC (bytes units)
 pub const CcState = struct {

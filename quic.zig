@@ -541,7 +541,8 @@ pub fn writeFrame(frame: Frame, writer: anytype) !usize {
         .unknown => |u| {
             // Unknown frame: write the raw type using a variable‑length integer.
             var buf: [8]u8 = undefined;
-            const enc = try VarInt{ .value = u.type_value }.encode(&buf);
+            const v = VarInt{ .value = u.type_value };
+            const enc = try v.encode(&buf);
             try writer.writeAll(buf[0..enc]);
             total += enc;
             try writer.writeAll(u.payload);
@@ -591,7 +592,7 @@ pub const Packet = struct {
                 .stream => |s| {
                     // type byte + stream_id + optional offset + length field + data
                     const extra: usize = 1 + 8 + (if (s.offset != null) 8 else 0) + 8 + s.data.len;
-                    extra
+                    return extra;
                 },
                 .ack => 1 + 8 * 4,
                 .reset_stream => 1 + 8 * 3,
@@ -628,7 +629,8 @@ pub const Packet = struct {
         // specifies truncation and protection of packet numbers; here we
         // encode the full value for demonstration purposes.
         var buf: [8]u8 = undefined;
-        const pn_len = try VarInt{ .value = self.packet_number }.encode(&buf);
+        const v = VarInt{ .value = self.packet_number };
+        const pn_len = try v.encode(&buf);
         try stream.writer().writeAll(buf[0..pn_len]);
         // Encode each frame into the stream
         for (self.frames) |frame| {

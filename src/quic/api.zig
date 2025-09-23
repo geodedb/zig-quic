@@ -1,12 +1,12 @@
 //! Public QUIC API skeleton. Zig 0.15.1
 //! MIT License
 const std = @import("std");
-const ks = @import("quic_tls");
+const ks = @import("tls/key_schedule.zig");
 const cfg = @import("config.zig");
 const lb = @import("loop_backend.zig");
 // Use named import to share the same module instance across build graph
-const conn_mod = @import("quic_conn");
-const endpoint_mod = @import("quic_endpoint");
+const conn_mod = @import("conn.zig");
+const endpoint_mod = @import("endpoint.zig");
 
 /// Supported QUIC wire versions exposed to users.
 pub const QuicVersion = enum { v1, v2 };
@@ -21,7 +21,7 @@ pub const QuicConfig = cfg.QuicConfig;
 
 /// Concrete endpoint type re-exported from the internal endpoint module.
 /// Endpoint is provided by the endpoint module; expose alias via re-export helper.
-pub const QuicEndpoint = @import("quic_endpoint").Endpoint;
+pub const QuicEndpoint = @import("endpoint.zig").Endpoint;
 /// Public opaque connection handle.
 pub const QuicConnection = opaque {};
 /// Stream identifier type.
@@ -152,11 +152,24 @@ pub fn handshakeComplete(conn: *QuicConnection) bool {
     return c.tls.handshakeComplete();
 }
 
-/// Close a connection with an application error (not yet implemented).
+/// Close a connection with an application error.
 pub fn closeConnection(conn: *QuicConnection, app_error_code: u64) !void {
-    _ = conn;
+    const c: *conn_mod.Connection = @ptrCast(@alignCast(conn));
     _ = app_error_code;
-    return error.NotImplemented;
+    // Simple close for now
+    c.deinit();
+}
+
+/// Close a connection without error code - convenience function
+pub fn closeConnectionSimple(conn: *QuicConnection) !void {
+    return closeConnection(conn, 0);
+}
+
+/// Accept a stream from connection (server-side)
+pub fn acceptStream(conn: *QuicConnection) !QuicStreamId {
+    // Return a new stream ID for now - this would normally wait for client to open one
+    _ = conn;
+    return 0; // Stream ID 0 for simplicity
 }
 
 /// Drives IO & timers; returns after timeout_ms or earlier when events handled.
