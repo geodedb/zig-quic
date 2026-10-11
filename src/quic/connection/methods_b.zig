@@ -89,7 +89,8 @@ pub fn bind(comptime Connection: type) type {
             var it = self.app_stream_retx.iterator();
             while (it.next()) |entry| {
                 const pn = entry.key_ptr.*;
-                const rec_lost = (self.rec.getPacketDeliveryState(.Application, pn) == .lost);
+                const delivery_state = self.rec.getPacketDeliveryState(.Application, pn);
+                const rec_lost = delivery_state == .lost;
                 const ack_gap_lost = if (largest_acked_opt) |largest_acked|
                     (largest_acked > pn and (largest_acked - pn) >= 3)
                 else
@@ -101,11 +102,11 @@ pub fn bind(comptime Connection: type) type {
                 // newer packets ACKed, packet-threshold detection does not
                 // fire, and getPacketDeliveryState() can already return
                 // unknown by the time app STREAM retransmission runs. If
-                // recovery reported app loss on this ACK, any retained STREAM
-                // packet older than the largest ACK is still unacked
-                // application data and must be retransmitted.
+                // Recovery-reported loss can also leave other older packets
+                // in flight until their later time thresholds. Retransmit
+                // compacted retained data, preserving those in-flight packets.
                 const recovery_loss_older_than_largest = if (largest_acked_opt) |largest_acked|
-                    recovery_reported_loss and largest_acked > pn
+                    recovery_reported_loss and delivery_state == .unknown and largest_acked > pn
                 else
                     false;
                 if (rec_lost or ack_gap_lost or recovery_loss_older_than_largest) {
@@ -986,6 +987,76 @@ pub fn bind(comptime Connection: type) type {
             const whole = delay_ns / std.time.ns_per_ms;
             const rounded = whole + @intFromBool(delay_ns % std.time.ns_per_ms != 0);
             return @intCast(@min(@max(rounded, 1), std.math.maxInt(u32)));
+        }
+
+        /// Loss deadlines take priority over PTO (RFC 9002 A.8). Called with
+        /// Connection.mu held from the endpoint's dirty-connection pass.
+        /// Return true while a loss deadline exists, including allocation
+        /// failure, so it cannot be misinterpreted as a PTO expiration.
+        pub fn computeAndMaybeArmLossTimer(self: *Connection, ep: anytype) bool {
+            var earliest: ?u64 = null;
+            for (&self.rec.spaces) |*space| {
+                if (space.loss_time_ns) |deadline| {
+                    if (earliest == null or deadline < earliest.?) earliest = deadline;
+                }
+            }
+            if (earliest == null) {
+                if (self.loss_timer_id != 0) _ = ep.cancelTimer(self.loss_timer_id);
+                self.loss_timer_id = 0;
+                self.loss_timer_deadline_ns = null;
+                return false;
+            }
+
+            // Suspending PTO must preserve backoff. The public cancelPto*
+            // helpers reset counters and therefore do not apply here.
+            if (self.pto_initial_id != 0) _ = ep.cancelTimer(self.pto_initial_id);
+            if (self.pto_handshake_id != 0) _ = ep.cancelTimer(self.pto_handshake_id);
+            if (self.pto_app_id != 0) _ = ep.cancelTimer(self.pto_app_id);
+            self.pto_initial_active = false;
+            self.pto_handshake_active = false;
+            self.pto_app_active = false;
+            self.pto_initial_id = 0;
+            self.pto_handshake_id = 0;
+            self.pto_app_id = 0;
+            if (self.loss_timer_id != 0 and self.loss_timer_deadline_ns == earliest) return true;
+            if (self.loss_timer_id != 0) _ = ep.cancelTimer(self.loss_timer_id);
+            self.loss_timer_id = 0;
+            self.loss_timer_deadline_ns = null;
+
+            var ts: std.os.linux.timespec = undefined;
+            if (std.os.linux.clock_gettime(.REALTIME, &ts) != 0) {
+                self.markPtoDirty();
+                return true;
+            }
+            const now_i = @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
+            const now_ns: u64 = @intCast(@max(now_i, 0));
+            const delay_ns = earliest.? -| now_ns;
+            self.loss_timer_id = ep.scheduleConnPto(self, .LossTime, ptoDelayMs(delay_ns)) catch {
+                self.markPtoDirty();
+                return true;
+            };
+            self.loss_timer_deadline_ns = earliest;
+            return true;
+        }
+
+        /// An ACK-established deadline declares losses and resends retained
+        /// frames without increasing PTO backoff. The next dirty pass rearms
+        /// the remaining loss deadline or resumes normal PTO processing.
+        pub fn onLossTimerExpired(self: *Connection, now_ns: u64) void {
+            self.loss_timer_id = 0;
+            self.loss_timer_deadline_ns = null;
+            const result = self.rec.onLossTimeExpiredWithDetails(now_ns);
+            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Initial)] != 0) self.sendPtoProbeInitial();
+            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Handshake)] != 0) self.sendPtoProbeHandshake();
+            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Application)] != 0) {
+                const largest = self.rec.spaces[@intFromEnum(recovery.PacketNumberSpace.Application)].largest_acked;
+                retransmitLostStreamPackets(self, largest, true);
+            }
+            if (result.bytes_lost != 0) {
+                _ = self.tx_credit_generation.fetchAdd(1, .release);
+                std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.tx_credit_generation.raw, std.math.maxInt(u32));
+            }
+            self.markPtoDirty();
         }
 
         /// Compute PTO for Application space and arm timer if not active.

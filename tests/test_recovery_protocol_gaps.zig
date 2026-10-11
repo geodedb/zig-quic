@@ -2,6 +2,34 @@ const std = @import("std");
 const conn_mod = @import("quic_conn");
 const recovery = @import("quic_recovery");
 
+test "loss expiry reports exact bytes per packet-number space after compaction" {
+    var rec = recovery.Recovery.init(std.testing.allocator);
+    defer rec.deinit();
+    inline for (.{ recovery.PacketNumberSpace.Initial, recovery.PacketNumberSpace.Handshake, recovery.PacketNumberSpace.Application }, 0..) |space, index| {
+        rec.rtt = .{
+            .have_sample = true,
+            .smoothed_rtt_ns = 100 * std.time.ns_per_ms,
+            .latest_rtt_ns = 100 * std.time.ns_per_ms,
+            .rttvar_ns = 25 * std.time.ns_per_ms,
+        };
+        try rec.onPacketSent(space, 0, 1200 + index * 100, true, 0);
+        try rec.onPacketSent(space, 1, 100, true, 10 * std.time.ns_per_ms);
+        const ack = rec.onAckReceived(space, &.{1}, 0, 20 * std.time.ns_per_ms);
+        try std.testing.expectEqual(@as(usize, 0), ack.bytes_lost);
+    }
+    try rec.onPacketSent(.Application, 2, 500, true, 0);
+    const deadline = rec.spaces[0].loss_time_ns.?;
+    rec.pto_count = 3;
+    const result = rec.onLossTimeExpiredWithDetails(deadline);
+    try std.testing.expectEqual(@as(usize, 3900), result.bytes_lost);
+    try std.testing.expectEqual([3]usize{ 1200, 1300, 1400 }, result.space_bytes_lost);
+    try std.testing.expectEqual(@as(usize, 500), rec.getBytesInFlight());
+    try std.testing.expectEqual(@as(usize, 500), rec.bytesInFlightSnapshot());
+    try std.testing.expectEqual(@as(u32, 3), rec.pto_count);
+    try std.testing.expectEqual(recovery.Recovery.PacketDeliveryState.in_flight, rec.getPacketDeliveryState(.Application, 2));
+    try std.testing.expectEqual(@as(usize, 0), rec.onLossTimeExpiredWithDetails(deadline).bytes_lost);
+}
+
 test "SONNY-4808 discarded packet number space releases only its outstanding credit once" {
     var rec = recovery.Recovery.init(std.testing.allocator);
     defer rec.deinit();
