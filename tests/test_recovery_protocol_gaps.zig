@@ -2,6 +2,58 @@ const std = @import("std");
 const conn_mod = @import("quic_conn");
 const recovery = @import("quic_recovery");
 
+test "SONNY-4807 ACK loss evidence is preserved across small and parallel recovery windows" {
+    inline for (.{ 2, 1024, 1025, 2049 }) |packet_count| {
+        var rec = recovery.Recovery.init(std.testing.allocator);
+        defer rec.deinit();
+        const space_index = @intFromEnum(recovery.PacketNumberSpace.Application);
+        rec.rtt.onAck(std.time.ns_per_s, 0);
+        for (0..packet_count) |pn| try rec.onPacketSent(.Application, pn, 100, true, 0);
+
+        // Neither an empty ACK nor the mere age of outstanding packets may
+        // create loss evidence, regardless of the recovery window size.
+        const empty = rec.onAckReceived(.Application, &.{}, 0, 10 * std.time.ns_per_ms);
+        try std.testing.expectEqual(@as(usize, 0), empty.bytes_lost);
+        try std.testing.expectEqual(@as(?u64, null), rec.spaces[space_index].loss_time_ns);
+        try std.testing.expectEqual(@as(usize, packet_count * 100), rec.getBytesInFlight());
+
+        const ack_time = 20 * std.time.ns_per_ms;
+        const first = rec.onAckReceived(.Application, &.{1}, 0, ack_time);
+        try std.testing.expectEqual(@as(usize, 100), first.bytes_acked);
+        try std.testing.expectEqual(@as(usize, 0), first.bytes_lost);
+        const deadline = rec.spaces[space_index].loss_time_ns orelse return error.MissingLossDeadline;
+        try std.testing.expect(deadline > ack_time);
+        try std.testing.expectEqual(@as(usize, 0), rec.onLossTimeExpired(deadline - 1));
+        try std.testing.expectEqual(@as(usize, 100), rec.onLossTimeExpired(deadline));
+        try std.testing.expectEqual(@as(usize, (packet_count - 2) * 100), rec.getBytesInFlight());
+
+        // Surviving packets retain their exact index after the ACK and loss
+        // compactions, so a subsequent ACK still reaches the intended packet.
+        const space = &rec.spaces[space_index];
+        try std.testing.expectEqual(@as(usize, packet_count - 2), space.sent.items.len);
+        try std.testing.expectEqual(@as(usize, packet_count - 2), space.sent_index.count());
+        for (space.sent.items, 0..) |sent, index| {
+            try std.testing.expect(sent.pn >= 2);
+            try std.testing.expectEqual(index, space.sent_index.get(sent.pn).?);
+            try std.testing.expectEqual(recovery.Recovery.PacketDeliveryState.in_flight, rec.getPacketDeliveryState(.Application, sent.pn));
+        }
+        if (packet_count > 2) {
+            const last = rec.onAckReceived(.Application, &.{packet_count - 1}, 0, deadline + 1);
+            try std.testing.expectEqual(@as(usize, 100), last.bytes_acked);
+            // The newest ACK updates RTT; the two packets immediately below
+            // it remain below both packet and time loss thresholds.
+            try std.testing.expectEqual(@as(usize, (packet_count - 5) * 100), last.bytes_lost);
+            try std.testing.expectEqual(@as(usize, 200), rec.getBytesInFlight());
+            const remaining = rec.onAckReceived(.Application, &.{ packet_count - 3, packet_count - 2 }, 0, deadline + 2);
+            try std.testing.expectEqual(@as(usize, 200), remaining.bytes_acked);
+            try std.testing.expectEqual(@as(usize, 0), remaining.bytes_lost);
+            try std.testing.expectEqual(@as(usize, 0), rec.getBytesInFlight());
+            try std.testing.expectEqual(@as(usize, 0), space.sent.items.len);
+            try std.testing.expectEqual(@as(usize, 0), space.sent_index.count());
+        }
+    }
+}
+
 test "SONNY-4807 time loss cannot retire packets newer than the largest acknowledged packet" {
     var rec = recovery.Recovery.init(std.testing.allocator);
     defer rec.deinit();
