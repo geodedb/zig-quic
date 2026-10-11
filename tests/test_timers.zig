@@ -13,6 +13,8 @@ const RecvFnActualType = RecvFnPtrInfo.pointer.child;
 const RecvFnTypeInfo = @typeInfo(RecvFnActualType);
 const RecvFnReturnType = RecvFnTypeInfo.@"fn".return_type.?;
 const RecvResult = @typeInfo(RecvFnReturnType).error_union.payload;
+const SendBatchFn = @typeInfo(@TypeOf(@as(Transport, undefined).sendBatchFn)).optional.child;
+const SendBatchItems = @typeInfo(@typeInfo(SendBatchFn).pointer.child).@"fn".params[1].type.?;
 
 const NoopTransport = struct {
     fn sendFn(_: *anyopaque, _: SockAddr, data: []const u8) !usize {
@@ -42,6 +44,265 @@ const NoopTransport = struct {
         };
     }
 };
+
+const PacedBatchTransport = struct {
+    partial: bool = false,
+    blocked: bool = false,
+    calls: usize = 0,
+    send_calls: usize = 0,
+    use_native: bool = true,
+    first_batch: enum { normal, zero, would_block } = .normal,
+    block_after_first_send: bool = false,
+    short_first_send: bool = false,
+    unblock_after_failed_send: bool = false,
+    expected_peer: ?SockAddr = null,
+    exhaust_retry_on: ?*Endpoint = null,
+    retry_allocator: ?std.mem.Allocator = null,
+    delivered: [3]usize = .{ 0, 0, 0 },
+
+    fn record(self: *@This(), peer: SockAddr, data: []const u8) !void {
+        if (self.expected_peer) |expected| try std.testing.expectEqualDeep(expected, peer);
+        if (data.len != 1 or data[0] < 'A' or data[0] > 'C') return error.UnexpectedPacedPayload;
+        self.delivered[data[0] - 'A'] += 1;
+    }
+
+    fn send(ctx: *anyopaque, peer: SockAddr, data: []const u8) !usize {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.send_calls += 1;
+        if (self.blocked) {
+            if (self.unblock_after_failed_send) self.blocked = false;
+            return error.WouldBlock;
+        }
+        if (self.short_first_send and self.send_calls == 1) {
+            self.blocked = true;
+            return 0;
+        }
+        try self.record(peer, data);
+        if (self.block_after_first_send and self.send_calls == 1) self.blocked = true;
+        return data.len;
+    }
+
+    fn sendBatch(ctx: *anyopaque, items: SendBatchItems) !usize {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        if (self.blocked) return error.WouldBlock;
+        if (self.calls == 1 and self.first_batch != .normal) {
+            self.blocked = true;
+            if (self.first_batch == .would_block) return error.WouldBlock;
+            return 0;
+        }
+        if (self.partial and self.calls == 1) {
+            try std.testing.expectEqual(@as(usize, 3), items.len);
+            try self.record(items[0].peer, items[0].data);
+            if (self.exhaust_retry_on) |ep| {
+                // Concurrent scheduling may consume the slots vacated by the
+                // expired timers. Reproduce that pressure before refusing any
+                // further allocation needed to retain the accepted suffix.
+                const capacity = ep.timers.capacity;
+                while (ep.timers.items.len < capacity) _ = try ep.scheduleTimer(60_000);
+                ep.allocator = self.retry_allocator.?;
+            }
+            self.blocked = true;
+            return 1;
+        }
+        for (items) |item| try self.record(item.peer, item.data);
+        return items.len;
+    }
+
+    fn transport(self: *@This()) Transport {
+        return .{
+            .sendFn = send,
+            .sendBatchFn = if (self.use_native) sendBatch else null,
+            .recvFn = NoopTransport.recvFn,
+            .pollFn = NoopTransport.pollFn,
+            .closeFn = NoopTransport.closeFn,
+            .getLocalAddrFn = NoopTransport.getLocalAddrFn,
+            .context = self,
+        };
+    }
+};
+
+fn pacedBatchRetainsAcceptedPayloads(partial: bool) !void {
+    var allocator = std.testing.allocator;
+    var backend = PacedBatchTransport{ .partial = partial };
+    const cfg = api.QuicConfig{ .alpn = &.{"h3"}, .enable_pacing = true };
+    var ep = try Endpoint.initWithTransport(&allocator, backend.transport(), &cfg, .Client);
+    defer ep.deinit();
+    const conn = try ep.connectClient("127.0.0.1:4433");
+    conn.address_validated = true;
+    conn.rec.cc.cwnd = 12_000;
+    conn.rec.cc.bytes_in_flight = 7_200;
+    conn.rec.rtt.smoothed_rtt_ns = 100 * std.time.ns_per_ms;
+    conn.rec.refreshAtomicMirrors();
+
+    // Exercise the production sender callback and timer heap. Seed recovery
+    // state to force pacing, without sleeps or a real socket filling race.
+    for ([_][]const u8{ "A", "B", "C" }) |payload| {
+        try std.testing.expectEqual(@as(usize, 1), try conn.send(payload));
+    }
+    try std.testing.expectEqual(@as(usize, 3), ep.timers.items.len);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, backend.delivered);
+    ep.forceExpireAllTimers();
+    if (partial) {
+        try std.testing.expectEqual([3]usize{ 1, 0, 0 }, backend.delivered);
+        var pending: usize = 0;
+        for (ep.timers.items) |timer| {
+            if (timer.paced and timer.conn == conn and timer.payload != null) pending += 1;
+        }
+        if (pending != 2) {
+            std.debug.print("Paced partial send lost accepted payloads: sent=1/3, retained={d}/2\n", .{pending});
+            return error.PacedSuffixNotRetained;
+        }
+        backend.blocked = false;
+        ep.forceExpireAllTimers();
+    }
+    try std.testing.expectEqual([3]usize{ 1, 1, 1 }, backend.delivered);
+    try std.testing.expectEqual(@as(usize, 0), ep.timers.items.len);
+}
+
+test "paced timers deliver a complete batch exactly once" {
+    try pacedBatchRetainsAcceptedPayloads(false);
+}
+
+test "paced timers retain the unsent suffix after partial batch send and WouldBlock" {
+    try pacedBatchRetainsAcceptedPayloads(true);
+}
+
+fn initPacedFixture(ep: *Endpoint, backend: *PacedBatchTransport) !*conn_mod.Connection {
+    var allocator = std.testing.allocator;
+    const cfg = api.QuicConfig{ .alpn = &.{"h3"}, .enable_pacing = true };
+    ep.* = try Endpoint.initWithTransport(&allocator, backend.transport(), &cfg, .Client);
+    errdefer ep.deinit();
+    const conn = try ep.connectClient("127.0.0.1:4433");
+    backend.expected_peer = conn.peer;
+    conn.address_validated = true;
+    conn.rec.cc.cwnd = 12_000;
+    conn.rec.cc.bytes_in_flight = 7_200;
+    conn.rec.rtt.smoothed_rtt_ns = 100 * std.time.ns_per_ms;
+    conn.rec.refreshAtomicMirrors();
+    for ([_][]const u8{ "A", "B", "C" }) |payload| {
+        try std.testing.expectEqual(@as(usize, 1), try conn.send(payload));
+    }
+    return conn;
+}
+
+fn pacedFaultRetainsPayloads(backend: *PacedBatchTransport, expected_first: [3]usize) !void {
+    var ep: Endpoint = undefined;
+    _ = try initPacedFixture(&ep, backend);
+    defer ep.deinit();
+    ep.forceExpireAllTimers();
+    try std.testing.expectEqual(expected_first, backend.delivered);
+    try std.testing.expectEqual(@as(usize, 3) - expected_first[0], ep.timers.items.len);
+    // A blocked force-expiration returns after a bounded send attempt per
+    // payload instead of repeatedly retrying the retained suffix.
+    try std.testing.expect(backend.calls <= 1);
+    try std.testing.expect(backend.send_calls <= 3);
+    backend.blocked = false;
+    ep.forceExpireAllTimers();
+    try std.testing.expectEqual([3]usize{ 1, 1, 1 }, backend.delivered);
+    try std.testing.expectEqual(@as(usize, 0), ep.timers.items.len);
+    if (!backend.use_native) try std.testing.expectEqual(@as(usize, 0), backend.calls);
+}
+
+test "paced timers retain a zero native batch until transport becomes writable" {
+    var backend = PacedBatchTransport{ .first_batch = .zero };
+    try pacedFaultRetainsPayloads(&backend, .{ 0, 0, 0 });
+}
+
+test "paced timers retain native and fallback WouldBlock failures" {
+    var backend = PacedBatchTransport{ .first_batch = .would_block };
+    try pacedFaultRetainsPayloads(&backend, .{ 0, 0, 0 });
+}
+
+test "paced single-send fallback does not duplicate its successful prefix" {
+    var backend = PacedBatchTransport{ .use_native = false, .block_after_first_send = true };
+    try pacedFaultRetainsPayloads(&backend, .{ 1, 0, 0 });
+}
+
+test "paced single-send fallback retains a short datagram" {
+    var backend = PacedBatchTransport{ .use_native = false, .short_first_send = true };
+    try pacedFaultRetainsPayloads(&backend, .{ 0, 0, 0 });
+}
+
+test "canceling a retained paced timer releases its payload and prevents delivery" {
+    var ep: Endpoint = undefined;
+    var backend = PacedBatchTransport{ .partial = true };
+    _ = try initPacedFixture(&ep, &backend);
+    defer ep.deinit();
+    var cancel_id: u64 = 0;
+    for (ep.timers.items) |timer| {
+        if (std.mem.eql(u8, timer.payload.?, "B")) cancel_id = timer.id;
+    }
+    try std.testing.expect(cancel_id != 0);
+    ep.forceExpireAllTimers();
+    try std.testing.expect(ep.cancelTimer(cancel_id));
+    try std.testing.expect(!ep.cancelTimer(cancel_id));
+    backend.blocked = false;
+    ep.forceExpireAllTimers();
+    try std.testing.expectEqual([3]usize{ 1, 0, 1 }, backend.delivered);
+    try std.testing.expectEqual(@as(usize, 0), ep.timers.items.len);
+}
+
+test "connection timer cleanup releases every retained paced payload" {
+    var ep: Endpoint = undefined;
+    var backend = PacedBatchTransport{ .partial = true };
+    const conn = try initPacedFixture(&ep, &backend);
+    defer ep.deinit();
+    ep.forceExpireAllTimers();
+    ep.removeTimersForConnection(conn);
+    backend.blocked = false;
+    ep.forceExpireAllTimers();
+    try std.testing.expectEqual([3]usize{ 1, 0, 0 }, backend.delivered);
+    try std.testing.expectEqual(@as(usize, 0), ep.timers.items.len);
+}
+
+test "retained paced payloads keep their scheduled destination after peer changes" {
+    var ep: Endpoint = undefined;
+    var backend = PacedBatchTransport{ .partial = true };
+    const conn = try initPacedFixture(&ep, &backend);
+    defer ep.deinit();
+    ep.forceExpireAllTimers();
+    const other = try ep.connectClient("127.0.0.1:4434");
+    conn.peer = other.peer;
+    backend.blocked = false;
+    ep.forceExpireAllTimers();
+    try std.testing.expectEqual([3]usize{ 1, 1, 1 }, backend.delivered);
+}
+
+test "closed connections do not send retained paced payloads" {
+    var ep: Endpoint = undefined;
+    var backend = PacedBatchTransport{ .partial = true };
+    const conn = try initPacedFixture(&ep, &backend);
+    defer ep.deinit();
+    ep.forceExpireAllTimers();
+    conn.markClosed();
+    backend.blocked = false;
+    ep.forceExpireAllTimers();
+    try std.testing.expectEqual([3]usize{ 1, 0, 0 }, backend.delivered);
+    try std.testing.expectEqual(@as(usize, 0), ep.timers.items.len);
+}
+
+test "paced retention allocation failure closes and wakes the affected connection" {
+    var ep: Endpoint = undefined;
+    var backend = PacedBatchTransport{ .partial = true };
+    const conn = try initPacedFixture(&ep, &backend);
+    defer ep.deinit();
+    const allocator = ep.allocator;
+    defer ep.allocator = allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    backend.exhaust_retry_on = &ep;
+    backend.retry_allocator = failing.allocator();
+    // The socket becomes writable immediately after the failed retry. No
+    // later payload may be sent once retention failure closes the connection.
+    backend.unblock_after_failed_send = true;
+    const generation = conn.tx_credit_generation.load(.acquire);
+    ep.forceExpireAllTimers();
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(conn.closed);
+    try std.testing.expect(conn.tx_credit_generation.load(.acquire) > generation);
+    try std.testing.expectEqual([3]usize{ 1, 0, 0 }, backend.delivered);
+    for (ep.timers.items) |timer| try std.testing.expect(timer.payload == null);
+}
 
 // Basic timing tests for endpoint timers.
 

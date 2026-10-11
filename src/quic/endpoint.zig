@@ -1916,7 +1916,8 @@ pub const Endpoint = struct {
             _ = self.timer_index.remove(id);
             return false;
         }
-        _ = self.removeTimerAtLocked(idx);
+        const removed = self.removeTimerAtLocked(idx);
+        if (removed.paced) if (removed.payload) |bytes| self.allocator.free(bytes);
         return true;
     }
 
@@ -3012,28 +3013,76 @@ pub const Endpoint = struct {
         // once (Linux).
         const transport_mod_ns = @import("endpoint/transport.zig");
         var paced_batch: [16]transport_mod_ns.SendBatchItem = undefined;
-        var paced_payloads: [16][]u8 = undefined;
+        var paced_timers: [16]Timer = undefined;
         var paced_count: usize = 0;
         const flushBatch = struct {
-            fn call(ep: *Endpoint, batch: []const transport_mod_ns.SendBatchItem, payloads: [][]u8, count: *usize) void {
-                if (count.* == 0) return;
-                if (ep.test_capture_enabled) {
-                    for (batch[0..count.*]) |it| {
-                        _ = ep.sendTo(it.peer, it.data) catch |err| {
-                            logger.debugPrint("[ENDPOINT] paced send (capture path) failed: {s}\n", .{@errorName(err)});
-                        };
-                    }
-                } else {
-                    _ = ep.transport.sendBatch(batch[0..count.*]) catch |err| {
-                        logger.debugPrint("[ENDPOINT] paced sendBatch failed: {s}; falling back to per-packet\n", .{@errorName(err)});
-                        for (batch[0..count.*]) |it| {
-                            _ = ep.sendTo(it.peer, it.data) catch |e2| {
-                                logger.debugPrint("[ENDPOINT] paced fallback send failed: {s}\n", .{@errorName(e2)});
-                            };
-                        }
-                    };
+            fn retain(ep: *Endpoint, timer: Timer) void {
+                const bytes = timer.payload.?;
+                const c = timer.conn.?;
+                const io = std.Io.Threaded.global_single_threaded.io();
+                c.mu.lockUncancelable(io);
+                defer c.mu.unlock(io);
+                if (c.closed) {
+                    ep.allocator.free(bytes);
+                    return;
                 }
-                for (payloads[0..count.*]) |bytes| ep.allocator.free(bytes);
+                // Reuse the timer identity and original peer. A positive delay
+                // prevents a blocked socket from spinning within this poll.
+                var retry = timer;
+                retry.deadline_ms = nowMsMonotonic() + 1;
+                retry.deadline_ns_extra = 0;
+                ep.timer_mu.lockUncancelable(io);
+                ep.pushTimerLocked(retry) catch |err| {
+                    ep.timer_mu.unlock(io);
+                    ep.allocator.free(bytes);
+                    // The caller already transferred ownership. If retaining
+                    // it fails, make the connection failure observable instead
+                    // of silently continuing after discarding accepted data.
+                    logger.warn("paced send retention failed: {s}", .{@errorName(err)});
+                    c.markClosed();
+                    _ = c.tx_credit_generation.fetchAdd(1, .release);
+                    io.futexWake(u32, &c.tx_credit_generation.raw, std.math.maxInt(u32));
+                    return;
+                };
+                ep.timer_mu.unlock(io);
+            }
+
+            fn call(ep: *Endpoint, batch: []const transport_mod_ns.SendBatchItem, timers: []const Timer, count: *usize) void {
+                if (count.* == 0) return;
+                var sent: usize = 0;
+                // The generic sendBatch fallback loses its prefix count on a
+                // later error. Use single sends here when no native batch
+                // callback exists, keeping ownership per datagram.
+                if (!ep.test_capture_enabled and ep.transport.sendBatchFn != null) {
+                    sent = ep.transport.sendBatch(batch[0..count.*]) catch |err| blk: {
+                        logger.debugPrint("[ENDPOINT] paced sendBatch failed: {s}; falling back to per-packet\n", .{@errorName(err)});
+                        break :blk 0;
+                    };
+                    sent = @min(sent, count.*);
+                }
+                for (timers[0..count.*], 0..) |timer, i| {
+                    const bytes = timer.payload.?;
+                    if (i < sent) {
+                        ep.allocator.free(bytes);
+                        continue;
+                    }
+                    // A previous suffix item may have closed the connection
+                    // when its retry could not be retained.
+                    if (timer.conn.?.closed) {
+                        ep.allocator.free(bytes);
+                        continue;
+                    }
+                    const n = ep.sendTo(batch[i].peer, bytes) catch |err| {
+                        logger.debugPrint("[ENDPOINT] paced fallback send failed: {s}\n", .{@errorName(err)});
+                        retain(ep, timer);
+                        continue;
+                    };
+                    if (n != bytes.len) {
+                        retain(ep, timer);
+                        continue;
+                    }
+                    ep.allocator.free(bytes);
+                }
                 count.* = 0;
             }
         }.call;
@@ -3042,17 +3091,17 @@ pub const Endpoint = struct {
                 .Generic => {
                     if (t.paced) {
                         if (t.conn) |c| {
-                            if (!self.isConnectionLive(c)) {
+                            if (!self.isConnectionLive(c) or c.closed) {
                                 if (t.payload) |bytes| self.allocator.free(bytes);
                                 continue;
                             }
                             if (t.payload) |bytes| {
                                 const paced_peer = if (t.paced_peer) |peer| peer else c.peer;
                                 paced_batch[paced_count] = .{ .peer = paced_peer, .data = bytes };
-                                paced_payloads[paced_count] = bytes;
+                                paced_timers[paced_count] = t;
                                 paced_count += 1;
                                 if (paced_count == paced_batch.len) {
-                                    flushBatch(self, &paced_batch, &paced_payloads, &paced_count);
+                                    flushBatch(self, &paced_batch, &paced_timers, &paced_count);
                                 }
                             }
                         }
@@ -3133,7 +3182,7 @@ pub const Endpoint = struct {
         }
 
         // Flush any residual paced packets (#165 + #183).
-        flushBatch(self, &paced_batch, &paced_payloads, &paced_count);
+        flushBatch(self, &paced_batch, &paced_timers, &paced_count);
 
         // Prune closed connections (under mu, which caller holds)
         self.pruneClosed();
