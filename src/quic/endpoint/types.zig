@@ -41,7 +41,7 @@ pub const Timer = struct {
 /// per-PN-space PTO, and PMTUD timers.
 ///
 /// PTO timers correspond to RFC 9002 §6.2, while PMTUD follows RFC 9000 §14.2.
-pub const TimerKind = enum { Generic, AppAckDelay, PtoInitial, PtoHandshake, PtoApp, Pmtud };
+pub const TimerKind = enum { Generic, AppAckDelay, PtoInitial, PtoHandshake, PtoApp, Pmtud, LossTime };
 
 /// Hash key combining peer address + destination CID for connection lookup.
 ///

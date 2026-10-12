@@ -887,6 +887,8 @@ pub fn build(b: *std.Build) void {
     pto_backoff_tests.root_module.addImport("quic_api", quic_api_mod);
     pto_backoff_tests.root_module.addImport("quic_conn", quic_conn_mod);
     pto_backoff_tests.root_module.addImport("quic_recovery", quic_recovery_mod);
+    pto_backoff_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    pto_backoff_tests.root_module.addImport("quic_frame", quic_frame_mod);
     const run_pto_backoff = b.addRunArtifact(pto_backoff_tests);
     b.step("test-pto-backoff", "Verify actual PTO timer deadlines preserve recovery backoff").dependOn(&run_pto_backoff.step);
     if (filter == null) test_step.dependOn(&run_pto_backoff.step);

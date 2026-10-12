@@ -2343,9 +2343,11 @@ pub const Endpoint = struct {
                     // handling, and PTO expiry on the connection mutex.
                     c.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
                     if (!c.closed) {
-                        c.computeAndMaybeArmPtoInitial(self);
-                        c.computeAndMaybeArmPtoHandshake(self);
-                        c.computeAndMaybeArmPto(self);
+                        if (!c.computeAndMaybeArmLossTimer(self)) {
+                            c.computeAndMaybeArmPtoInitial(self);
+                            c.computeAndMaybeArmPtoHandshake(self);
+                            c.computeAndMaybeArmPto(self);
+                        }
                     }
                     c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                 }
@@ -3153,6 +3155,7 @@ pub const Endpoint = struct {
                     // connection mutex to keep burst-loss recovery deterministic.
                     c.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (!c.pto_initial_active or c.pto_initial_id != t.id) continue;
                     c.setPtoExpiredInitial();
                     // PTO probe failure is non-fatal; timer will fire again on next PTO expiry.
                     self.sendPtoProbe(c, .PtoInitial) catch |err| {
@@ -3163,6 +3166,7 @@ pub const Endpoint = struct {
                     if (!self.isConnectionLive(c)) continue;
                     c.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (!c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
                     c.setPtoExpiredHandshake();
                     // PTO probe failure is non-fatal; timer will fire again on next PTO expiry.
                     self.sendPtoProbe(c, .PtoHandshake) catch |err| {
@@ -3173,7 +3177,16 @@ pub const Endpoint = struct {
                     if (!self.isConnectionLive(c)) continue;
                     c.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (!c.pto_app_active or c.pto_app_id != t.id) continue;
                     c.setPtoExpiredApp();
+                },
+                .LossTime => if (t.conn) |c| {
+                    if (!self.isConnectionLive(c)) continue;
+                    c.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+                    defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (c.loss_timer_id != t.id) continue;
+                    const loss_now_ns: u64 = @intCast(@max(nowNsMonotonic(), 0));
+                    c.onLossTimerExpired(loss_now_ns);
                 },
                 .Pmtud => if (t.conn) |c| {
                     if (!self.isConnectionLive(c)) continue;

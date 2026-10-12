@@ -736,13 +736,25 @@ pub const Recovery = struct {
 
     /// Recompute loss detection timeouts and declare any time-threshold losses.
     pub fn onLossTimeExpired(self: *Recovery, now_ns: u64) usize {
+        return self.onLossTimeExpiredWithDetails(now_ns).bytes_lost;
+    }
+
+    pub const LossTimeResult = struct {
+        bytes_lost: usize,
+        space_bytes_lost: [3]usize,
+    };
+
+    /// Preserve which packet-number spaces lost data before compaction so
+    /// the connection can retransmit the corresponding retained frames.
+    pub fn onLossTimeExpiredWithDetails(self: *Recovery, now_ns: u64) LossTimeResult {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         defer self.refreshAtomicMirrors(); // runs before unlock (LIFO defer)
         var total_lost: usize = 0;
+        var space_bytes_lost: [3]usize = .{ 0, 0, 0 };
         var first_lost_time: ?u64 = null;
         var last_lost_time: ?u64 = null;
-        inline for (&self.spaces) |*sstate| {
+        inline for (&self.spaces, 0..) |*sstate, space_index| {
             if (sstate.loss_time_ns) |lt| {
                 if (now_ns >= lt) {
                     // Re-run time-threshold pass for this space
@@ -757,6 +769,7 @@ pub const Recovery = struct {
                                 sp.declared_lost = true;
                                 _ = sstate.sent_index.remove(sp.pn);
                                 total_lost = addSaturatingUsize(total_lost, sp.size);
+                                space_bytes_lost[space_index] = addSaturatingUsize(space_bytes_lost[space_index], sp.size);
                                 if (first_lost_time == null or sp.time_ns < first_lost_time.?) first_lost_time = sp.time_ns;
                                 if (last_lost_time == null or sp.time_ns > last_lost_time.?) last_lost_time = sp.time_ns;
                             } else if (next_loss == null or deadline < next_loss.?) {
@@ -782,7 +795,7 @@ pub const Recovery = struct {
                 }
             }
         }
-        return total_lost;
+        return .{ .bytes_lost = total_lost, .space_bytes_lost = space_bytes_lost };
     }
 
     /// Compute PTO deadline from now using current backoff counter and granularity.
