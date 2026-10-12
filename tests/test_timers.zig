@@ -47,6 +47,7 @@ const NoopTransport = struct {
 
 const PacedBatchTransport = struct {
     partial: bool = false,
+    expected_first_batch_len: usize = 3,
     blocked: bool = false,
     calls: usize = 0,
     send_calls: usize = 0,
@@ -92,7 +93,7 @@ const PacedBatchTransport = struct {
             return 0;
         }
         if (self.partial and self.calls == 1) {
-            try std.testing.expectEqual(@as(usize, 3), items.len);
+            try std.testing.expectEqual(self.expected_first_batch_len, items.len);
             try self.record(items[0].peer, items[0].data);
             if (self.exhaust_retry_on) |ep| {
                 // Concurrent scheduling may consume the slots vacated by the
@@ -166,6 +167,54 @@ test "paced timers deliver a complete batch exactly once" {
 
 test "paced timers retain the unsent suffix after partial batch send and WouldBlock" {
     try pacedBatchRetainsAcceptedPayloads(true);
+}
+
+test "paced suffix retries preserve every timer across multiple transport batches" {
+    var allocator = std.testing.allocator;
+    var backend = PacedBatchTransport{ .partial = true, .expected_first_batch_len = 16 };
+    const cfg = api.QuicConfig{ .alpn = &.{"h3"}, .enable_pacing = true };
+    var ep = try Endpoint.initWithTransport(&allocator, backend.transport(), &cfg, .Client);
+    defer ep.deinit();
+    const conn = try ep.connectClient("127.0.0.1:4433");
+    backend.expected_peer = conn.peer;
+    conn.address_validated = true;
+    conn.rec.cc.cwnd = 12_000;
+    conn.rec.cc.bytes_in_flight = 7_200;
+    conn.rec.rtt.smoothed_rtt_ns = 100 * std.time.ns_per_ms;
+    conn.rec.refreshAtomicMirrors();
+
+    // Three transport batches share one timer-expiration pass. The first
+    // native send accepts one item and blocks all remaining payloads.
+    const count = 35;
+    for (0..count) |i| {
+        const payload = [_]u8{'A' + @as(u8, @intCast(i % 3))};
+        try std.testing.expectEqual(@as(usize, 1), try conn.send(&payload));
+    }
+    try std.testing.expectEqual(@as(usize, count), ep.timers.items.len);
+    var originals: [count]struct { id: u64, payload: []u8 } = undefined;
+    for (ep.timers.items, &originals) |timer, *original| {
+        original.* = .{ .id = timer.id, .payload = timer.payload.? };
+    }
+    ep.forceExpireAllTimers();
+    try std.testing.expectEqual([3]usize{ 1, 0, 0 }, backend.delivered);
+    try std.testing.expectEqual(@as(usize, count - 1), ep.timers.items.len);
+    var retained = std.AutoHashMap(u64, void).init(allocator);
+    defer retained.deinit();
+    for (ep.timers.items) |timer| {
+        const entry = try retained.getOrPut(timer.id);
+        try std.testing.expect(!entry.found_existing);
+        const original = for (originals) |original| {
+            if (original.id == timer.id) break original;
+        } else return error.UnexpectedRetryTimer;
+        try std.testing.expectEqual(original.payload.ptr, timer.payload.?.ptr);
+        try std.testing.expectEqual(original.payload.len, timer.payload.?.len);
+        try std.testing.expectEqual(conn, timer.conn.?);
+        try std.testing.expectEqualDeep(backend.expected_peer.?, timer.paced_peer.?);
+    }
+    backend.blocked = false;
+    ep.forceExpireAllTimers();
+    try std.testing.expectEqual([3]usize{ 12, 12, 11 }, backend.delivered);
+    try std.testing.expectEqual(@as(usize, 0), ep.timers.items.len);
 }
 
 fn initPacedFixture(ep: *Endpoint, backend: *PacedBatchTransport) !*conn_mod.Connection {

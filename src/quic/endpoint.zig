@@ -3013,7 +3013,9 @@ pub const Endpoint = struct {
         // once (Linux).
         const transport_mod_ns = @import("endpoint/transport.zig");
         var paced_batch: [16]transport_mod_ns.SendBatchItem = undefined;
-        var paced_timers: [16]Timer = undefined;
+        // References remain valid in expired_buf until the final flush. Only
+        // a failed send copies its timer back into the heap.
+        var paced_timers: [16]*const Timer = undefined;
         var paced_count: usize = 0;
         const flushBatch = struct {
             fn retain(ep: *Endpoint, timer: Timer) void {
@@ -3047,7 +3049,7 @@ pub const Endpoint = struct {
                 ep.timer_mu.unlock(io);
             }
 
-            fn call(ep: *Endpoint, batch: []const transport_mod_ns.SendBatchItem, timers: []const Timer, count: *usize) void {
+            fn call(ep: *Endpoint, batch: []const transport_mod_ns.SendBatchItem, timers: []const *const Timer, count: *usize) void {
                 if (count.* == 0) return;
                 var sent: usize = 0;
                 // The generic sendBatch fallback loses its prefix count on a
@@ -3074,11 +3076,11 @@ pub const Endpoint = struct {
                     }
                     const n = ep.sendTo(batch[i].peer, bytes) catch |err| {
                         logger.debugPrint("[ENDPOINT] paced fallback send failed: {s}\n", .{@errorName(err)});
-                        retain(ep, timer);
+                        retain(ep, timer.*);
                         continue;
                     };
                     if (n != bytes.len) {
-                        retain(ep, timer);
+                        retain(ep, timer.*);
                         continue;
                     }
                     ep.allocator.free(bytes);
@@ -3086,7 +3088,7 @@ pub const Endpoint = struct {
                 count.* = 0;
             }
         }.call;
-        for (expired_buf[0..expired_count]) |t| {
+        for (expired_buf[0..expired_count]) |*t| {
             switch (t.kind) {
                 .Generic => {
                     if (t.paced) {
