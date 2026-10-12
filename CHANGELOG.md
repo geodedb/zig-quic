@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Honor `-Dwith_otel=true` through the shared observability module instead of
+  silently keeping instrumentation disabled. Run the existing real in-memory
+  exporter regression in a required enabled-mode CI job (SONNY-4829).
 - Require complete payload and FIN acknowledgment in the datagram RX benchmark
   (SONNY-4792). Exclude handshake setup and teardown from its measurement window,
   retain partial writes, reject incomplete/corrupt transfers, and count received

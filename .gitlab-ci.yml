@@ -245,6 +245,12 @@ test:
     # the 32-client regression and every workload deadline stay unchanged.
     - zig build test -j2 --summary all
 
+# Exercise the public opt-in as well as the default no-op instrumentation.
+test-otel:
+  extends: test
+  script:
+    - zig build test -j2 -Dwith_otel=true --summary all
+
 # FIPS-140-3 dual-mode gate (-Dfips=true), same pattern as devnw/zig/fts-storage.
 #
 # The explicit provisioning step uses the manifest's hash-pinned dependency,
