@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Exercise paired capture provenance and source boundaries with real Git trees."""
 
-import importlib.util
 import hashlib
+import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
-
+from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location(
@@ -134,9 +134,10 @@ class HarnessTests(unittest.TestCase):
         # Run every command, including its PATH export and `zig version`, so
         # installer side effects cannot be omitted from the clean-source test.
         yaml = (SCRIPTS.parent / ".gitlab-ci.yml").read_text()
-        anchor = yaml.split(".install-zig: &install-zig\n", 1)[1].split(
-            "\n# zig-format component", 1
-        )[0]
+        # End at the next top-level YAML key, rather than a later comment:
+        # unrelated job overrides may appear between the installer and format.
+        anchor = yaml.split(".install-zig: &install-zig\n", 1)[1]
+        anchor = re.split(r"(?m)^[^\s#][^\n]*:", anchor, maxsplit=1)[0]
         commands = []
         in_block = False
         for line in anchor.splitlines():
@@ -165,6 +166,7 @@ class HarnessTests(unittest.TestCase):
         result = subprocess.run(
             ["sh", "-eu", "-c", "\n".join(commands)],
             cwd=self.repo,
+            check=False,
             env=env,
             text=True,
             capture_output=True,
@@ -307,6 +309,7 @@ else:
         result = subprocess.run(
             ["bash", "scripts/ci-perf-gate.sh"],
             cwd=self.repo,
+            check=False,
             env=dict(
                 self.env,
                 ZIG=str(fake),
@@ -324,6 +327,92 @@ else:
         self.assertEqual(provenance["benchmark_commit"], self.head)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
         self.assertFalse(self.git("status", "--porcelain"))
+
+    def run_rounds(self, current_rows):
+        # Deterministic compiler fixtures test the shell driver's evidence
+        # handling. These values are not performance measurements.
+        compiler = self.directory / "rounds-zig"
+        compiler.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, re, sys
+args = sys.argv[1:]
+def argument(name):
+    return next(a.split("=", 1)[1] for a in args if a.startswith(name + "="))
+if args[:2] == ["build", "bench"]:
+    output = pathlib.Path(argument("--output"))
+    match = re.search(r"\\.r([0-9]+)\\.json$", output.name)
+    round_index = int(match[1]) - 1 if match else 0
+    current = pathlib.Path("src/runtime").read_text() == "125\\n"
+    throughput, latency = json.loads(os.environ["ROUND_ROWS"])[round_index] if current else [100, 100]
+    output.write_text(json.dumps({"round": round_index + 1, "rows": [{
+        "scenario_name": "micro/fixture", "variant": "fixture",
+        "throughput_ops_per_sec": throughput,
+        "latency_p50_ns": latency, "latency_p95_ns": latency,
+        "latency_p99_ns": latency}]}))
+elif args[:2] == ["build", "bench-compare"]:
+    baseline = pathlib.Path(argument("--baseline"))
+    current = pathlib.Path(argument("--current"))
+    left = json.loads(baseline.read_text())
+    right = json.loads(current.read_text())
+    with open(os.environ["ROUND_COMPARISONS"], "a") as log:
+        log.write(json.dumps([baseline.name, current.name, right]) + "\\n")
+    assert left["round"] == right["round"]
+    row = right["rows"][0]
+    sys.exit(0 if row["throughput_ops_per_sec"] >= 80 and row["latency_p99_ns"] <= 120 else 1)
+else:
+    sys.exit(99)
+""")
+        compiler.chmod(0o755)
+        comparisons = self.directory / "comparisons.jsonl"
+        result = subprocess.run(
+            [
+                "bash",
+                "scripts/perf-gate.sh",
+                f"--baseline-commit={self.parent}",
+                "--suite=micro",
+            ],
+            cwd=self.repo,
+            check=False,
+            env=dict(
+                self.env,
+                ZIG=str(compiler),
+                PERF_GATE_ROUNDS=str(len(current_rows)),
+                ROUND_ROWS=json.dumps(current_rows),
+                ROUND_COMPARISONS=str(comparisons),
+            ),
+            text=True,
+            capture_output=True,
+        )
+        receipts = [json.loads(line) for line in comparisons.read_text().splitlines()]
+        return result, receipts
+
+    def test_multiround_gate_keeps_a_failing_pair_after_a_passing_pair(self):
+        result, comparisons = self.run_rounds([[100, 100], [10, 100]])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(len(comparisons), 2)
+        self.assertEqual([row[2]["round"] for row in comparisons], [1, 2])
+
+    def test_multiround_gate_cannot_synthesize_a_row_from_incompatible_rounds(self):
+        result, comparisons = self.run_rounds([[100, 400], [50, 100]])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(len(comparisons), 2)
+        self.assertEqual(
+            [
+                (
+                    row[2]["rows"][0]["throughput_ops_per_sec"],
+                    row[2]["rows"][0]["latency_p99_ns"],
+                )
+                for row in comparisons
+            ],
+            [(100, 400), (50, 100)],
+        )
+
+    def test_multiround_gate_compares_every_pair_when_all_pass(self):
+        result, comparisons = self.run_rounds([[100, 100], [90, 110]])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(comparisons), 2)
+        for index, (baseline, current, _) in enumerate(comparisons, 1):
+            self.assertTrue(baseline.endswith(f"-baseline.r{index}.json"))
+            self.assertEqual(current, f"HEAD-current.r{index}.json")
 
 
 if __name__ == "__main__":

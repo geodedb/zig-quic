@@ -24,7 +24,7 @@ func main() {
 		log.Fatalf("load cert: %v", err)
 	}
 	conf := &tls.Config{Certificates: []tls.Certificate{certPair}, NextProtos: []string{*alpn}}
-	qconf := &quic.Config{}
+	qconf := &quic.Config{TLSConfig: conf}
 	if *retry {
 		qconf.RequireAddressValidation = true
 	}
@@ -42,7 +42,6 @@ func main() {
 		}
 		go handleConn(conn)
 	}
-	_ = conf // keep reference (TLS currently unused until full integration)
 }
 
 func handleConn(c *quic.Conn) {

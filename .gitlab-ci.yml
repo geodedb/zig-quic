@@ -24,27 +24,35 @@ default:
   # whose PowerShell shell-executor then tries to run our bash scripts and
   # fails. All Linux runners (Company Cluster, OVH Dedicated, Lab Servers)
   # carry both `company` and `linux`; the Windows runner does not.
+  #
+  # `x86` keeps every job on the x86_64 Linux pools (OVH Dedicated, AWS Spot).
+  # The ARM lab runner also carries `company,linux`, and when `build` and its
+  # consumers landed on different architectures the e2e jobs got binaries
+  # they could not execute (`quic-client: Syntax error: ")" unexpected`) and
+  # the perf gate compared aarch64 numbers to the x86_64 baseline
+  # (`ENV MISMATCH`). Same tag devnw/zig/ldap uses.
   tags:
     - company
     - linux
+    - x86
 
 include:
   # Security scanning
-  - component: gitlab.com/devnw/ci-catalog/security-sast@v1.7.1
-  - component: gitlab.com/devnw/ci-catalog/security-dependency-scanning@v1.7.1
-  - component: gitlab.com/devnw/ci-catalog/security-secrets@v1.7.1
-  - component: gitlab.com/devnw/ci-catalog/security-gitleaks@v1.7.1
+  - component: gitlab.com/devnw/ci-catalog/security-sast@v1.55.8
+  - component: gitlab.com/devnw/ci-catalog/security-dependency-scanning@v1.55.8
+  - component: gitlab.com/devnw/ci-catalog/security-secrets@v1.55.8
+  - component: gitlab.com/devnw/ci-catalog/security-gitleaks@v1.55.8
 
   # Code quality
-  - component: gitlab.com/devnw/ci-catalog/zig-format@v1.2.1
+  - component: gitlab.com/devnw/ci-catalog/zig-format@v1.55.8
 
   # SBOM
-  - component: gitlab.com/devnw/ci-catalog/sbom-generate@v1.7.1
-  - component: gitlab.com/devnw/ci-catalog/sbom-scan@v1.7.1
+  - component: gitlab.com/devnw/ci-catalog/sbom-generate@v1.55.8
+  - component: gitlab.com/devnw/ci-catalog/sbom-scan@v1.55.8
 
   # Release
-  - component: gitlab.com/devnw/ci-catalog/release-semantic@v1.7.1
-  - component: gitlab.com/devnw/ci-catalog/zig-version-tag-check@v1.27.0
+  - component: gitlab.com/devnw/ci-catalog/release-semantic@v1.55.8
+  - component: gitlab.com/devnw/ci-catalog/zig-version-tag-check@v1.55.8
 
 stages:
   - lint
@@ -119,6 +127,20 @@ variables:
     print("CI resources: " + json.dumps(resources))
     PY
 
+# GitLab Advanced SAST: download no artifacts. With no `needs`, these
+# test-stage jobs pulled every earlier artifact, including the
+# security-policy jobs' own gl-sast-report.json (gitlab-advanced-sast-profile-0
+# and -ext-profile-0). The analyzer runs as a non-root user and then failed
+# with "open .../gl-sast-report.json: permission denied" whenever the
+# root-owned copy landed last (pipelines 2933883902, 2936039032).
+# It also wasted scan time on .openssl-fips/ and zig-out/ binaries. The
+# analyzer only needs the checked-out source.
+gitlab-advanced-sast:
+  dependencies: []
+
+gitlab-advanced-sast-ext:
+  dependencies: []
+
 # zig-format component override: inject Zig install before format check
 zig-format:
   rules: *component-verification-rules
@@ -146,6 +168,15 @@ sbom-scan:
   - bash scripts/generate_interop_certs.sh tests/certs
 
 # Generate test certificates for E2E tests
+# GitLab only uploads artifacts from inside $CI_PROJECT_DIR, so the e2e jobs'
+# /tmp/{server,client}.log were never kept ("artifact path is not a subpath of
+# project directory"). Copy them into the project dir and print the tail of
+# the server log so a server crash is diagnosable from the job trace.
+.collect-e2e-logs: &collect-e2e-logs
+  - mkdir -p "$CI_PROJECT_DIR/e2e-logs"
+  - cp /tmp/server.log /tmp/client.log "$CI_PROJECT_DIR/e2e-logs/" 2>/dev/null || true
+  - echo "--- tail of server.log ---"; tail -n 100 "$CI_PROJECT_DIR/e2e-logs/server.log" 2>/dev/null || true
+
 .generate-test-certs: &generate-test-certs
   - bash scripts/generate_interop_certs.sh .interop-certs
   - cp .interop-certs/cert.pem server-cert.pem
@@ -208,10 +239,7 @@ test:
     # the 32-client regression and every workload deadline stay unchanged.
     - zig build test -j2 --summary all
 
-# FIPS-140-3 dual-mode gate. Builds the OpenSSL 3.x FIPS provider into
-# /usr/local/ssl (the same script the `fips` package ships), then runs the
-# QUIC test suite with -Dfips=true so the AES-GCM-forced / ChaCha-rejected
-# crypto path is exercised under the linked FIPS provider.
+# FIPS-140-3 dual-mode gate (-Dfips=true), same pattern as devnw/zig/fts-storage.
 #
 # The explicit provisioning step uses the manifest's hash-pinned dependency,
 # verifies the OpenSSL release signature, and fails if setup/provider checks fail.
@@ -335,7 +363,7 @@ test-release-small:
 
 e2e-test-python:
   stage: e2e
-  image: python:3.12-slim
+  image: python:3.14-slim
   tags:
     - company
     - linux
@@ -371,7 +399,7 @@ e2e-test-python:
 
 e2e-test-go:
   stage: e2e
-  image: golang:1.26.9
+  image: golang:1.27.2
   tags:
     - company
     - linux
@@ -497,9 +525,9 @@ e2e-test-zig:
 # Uses GitLab shared runners which support Docker-in-Docker
 interop-test:
   stage: test
-  image: docker:27
+  image: docker:29
   services:
-    - docker:27-dind
+    - docker:29-dind
   tags:
     - company
     - linux
@@ -521,8 +549,8 @@ interop-test:
   before_script:
     - apk add --no-cache bash git curl
     - mkdir -p "$HOME/.docker/cli-plugins"
-    - DOCKER_COMPOSE_VERSION="v2.32.4"
-    - DOCKER_COMPOSE_SHA256="ed1917fb54db184192ea9d0717bcd59e3662ea79db48bff36d3475516c480a6b"
+    - DOCKER_COMPOSE_VERSION="v5.5.1"
+    - DOCKER_COMPOSE_SHA256="db1889184726840f75c4f9c001048430d4f25b3be3cb084d3ddd762bc0aed576"
     - curl -fsSL "https://github.com/docker/compose/releases/download/${DOCKER_COMPOSE_VERSION}/docker-compose-linux-x86_64" -o "$HOME/.docker/cli-plugins/docker-compose"
     - echo "${DOCKER_COMPOSE_SHA256}  $HOME/.docker/cli-plugins/docker-compose" | sha256sum -c -
     - chmod +x "$HOME/.docker/cli-plugins/docker-compose"
@@ -628,6 +656,7 @@ quality-zig-gates:
   tags:
     - company
     - linux
+    - x86
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -681,6 +710,7 @@ stress-integration-20x:
   tags:
     - company
     - linux
+    - x86
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -797,6 +827,7 @@ fuzz:
   tags:
     - company
     - linux
+    - x86
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -823,6 +854,7 @@ security-rust-cargo-audit:
   tags:
     - company
     - linux
+    - x86
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -830,7 +862,7 @@ security-rust-cargo-audit:
   script:
     - |
       for attempt in 1 2 3; do
-        cargo install cargo-audit --locked --version 0.22.0 && break
+        cargo install cargo-audit --locked --version 0.22.2 && break
         if [ "$attempt" -eq 3 ]; then
           echo "cargo-audit install failed after retries" >&2
           exit 1
@@ -846,6 +878,7 @@ security-repo-hygiene:
   tags:
     - company
     - linux
+    - x86
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -857,17 +890,18 @@ security-repo-hygiene:
 
 security-python-safety:
   stage: security
-  image: python:3.13-slim
+  image: python:3.14-slim
   tags:
     - company
     - linux
+    - x86
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
   before_script:
     - python -m pip install --upgrade pip
-    - python -m pip install 'safety==3.7.0'
+    - python -m pip install 'safety==3.8.1'
   script:
     - safety check --full-report -r clients/python/requirements.txt
     - safety check --full-report -r test-clients/aioquic-client/requirements.txt
@@ -875,16 +909,17 @@ security-python-safety:
 
 security-go-govulncheck:
   stage: security
-  image: golang:1.26.9
+  image: golang:1.27.2
   tags:
     - company
     - linux
+    - x86
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
   variables:
-    GOTOOLCHAIN: "go1.26.9"
+    GOTOOLCHAIN: "go1.27.2"
   script:
     - go version
     - sh scripts/check-client-security.sh go
@@ -892,7 +927,7 @@ security-go-govulncheck:
 # Scheduled job to update Go dependencies for interop testing
 update-go-dependencies:
   stage: maintenance
-  image: golang:1.26.9
+  image: golang:1.27.2
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule" && $UPDATE_GO_DEPS == "true"
   before_script:

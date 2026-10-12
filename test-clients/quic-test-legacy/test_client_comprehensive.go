@@ -352,9 +352,9 @@ func testStreamInterleaving(ctx context.Context, conn *quic.Conn, numStreams int
 }
 
 func printTestSummary(results []TestResult) {
-	log.Printf("\n" + strings.Repeat("=", 60))
+	log.Print("\n" + strings.Repeat("=", 60))
 	log.Printf("📊 TEST SUMMARY")
-	log.Printf(strings.Repeat("=", 60))
+	log.Print(strings.Repeat("=", 60))
 
 	passed := 0
 	failed := 0
@@ -376,9 +376,9 @@ func printTestSummary(results []TestResult) {
 		}
 	}
 
-	log.Printf("\n" + strings.Repeat("=", 60))
+	log.Print("\n" + strings.Repeat("=", 60))
 	log.Printf("RESULTS: %d passed, %d failed, %d total", passed, failed, len(results))
-	log.Printf(strings.Repeat("=", 60))
+	log.Print(strings.Repeat("=", 60))
 
 	if failed > 0 {
 		log.Fatalf("\n❌ Some tests failed")

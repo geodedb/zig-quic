@@ -19,6 +19,8 @@
 #        Cleans up the worktree on exit.
 #        --harness-commit=<HEAD-sha> applies the committed benchmark sources
 #        to the baseline too and records the separate measurement provenance.
+#        PERF_GATE_ROUNDS=N (default 1) captures N interleaved pairs.
+#        Every pair must pass; individual measurements are never combined.
 #
 #   2. Manual (two pre-captured JSONs):
 #      scripts/perf-gate.sh --baseline=<path.json> --current=<path.json>
@@ -206,11 +208,37 @@ mode_paired_commit() {
             --manifest "$PROJECT_ROOT/$PAIRED_DIR/$short_sha-harness.json"
     fi
 
-    log "capturing baseline ($short_sha) — suite=$suite"
-    (cd "$worktree" && "${ZIG_RUNNER[@]}" build bench -- --suite="$suite" --output="$PROJECT_ROOT/$baseline_json")
+    # Keep each round as a paired observation. Selecting the best throughput
+    # and lowest latency across different rounds can invent a measurement
+    # that never occurred, or hide a failure behind another passing round.
+    # All requested pairs use the unchanged comparator and ratio gates.
+    local rounds="${PERF_GATE_ROUNDS:-1}"
+    [[ "$rounds" =~ ^[1-9][0-9]*$ ]] || die_invoke "PERF_GATE_ROUNDS must be a positive integer, got '$rounds'."
 
-    log "capturing current (HEAD) — suite=$suite"
-    run_bench "$suite" "$current_json"
+    if [[ "$rounds" -eq 1 ]]; then
+        log "capturing baseline ($short_sha) — suite=$suite"
+        (cd "$worktree" && "${ZIG_RUNNER[@]}" build bench -- --suite="$suite" --output="$PROJECT_ROOT/$baseline_json")
+
+        log "capturing current (HEAD) — suite=$suite"
+        run_bench "$suite" "$current_json"
+    else
+        local r gate_rc=0 pair_rc round_baseline round_current
+        for ((r = 1; r <= rounds; r++)); do
+            round_baseline="$PAIRED_DIR/$short_sha-baseline.r$r.json"
+            round_current="$PAIRED_DIR/HEAD-current.r$r.json"
+            log "round $r/$rounds: capturing baseline ($short_sha) — suite=$suite"
+            (cd "$worktree" && "${ZIG_RUNNER[@]}" build bench -- --suite="$suite" --output="$PROJECT_ROOT/$round_baseline")
+
+            log "round $r/$rounds: capturing current (HEAD) — suite=$suite"
+            run_bench "$suite" "$round_current"
+            pair_rc=0
+            run_compare "$round_baseline" "$round_current" || pair_rc=$?
+            if [[ "$gate_rc" -eq 0 && "$pair_rc" -ne 0 ]]; then
+                gate_rc=$pair_rc
+            fi
+        done
+        return "$gate_rc"
+    fi
 
     run_compare "$baseline_json" "$current_json"
 }
