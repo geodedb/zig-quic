@@ -271,3 +271,80 @@ test "SONNY-4784 SONNY-4798 retained raw batch percentiles keep fractional preci
         try std.testing.expectEqual(@as(u64, 3000), row.wall_time_ns);
     }
 }
+
+const CoverageScenario = struct {
+    var calls: usize = 0;
+    var counts: []const usize = &.{6};
+
+    fn run(allocator: std.mem.Allocator, _: common.ScenarioSpec) !common.RunOutput {
+        const index = calls;
+        calls += 1;
+        // A huge warmup must not satisfy the retained-sample floor or dominate
+        // contribution checks. Every retained run has a distinct value.
+        const n = if (index == 0) 10_000 else counts[(index - 1) % counts.len];
+        const samples = try allocator.alloc(u64, n);
+        @memset(samples, if (index == 0) 999_999 else index);
+        return .{ .iterations = 1, .wall_time_ns = 1000, .cpu_time_ns = 1000, .latencies_ns = samples };
+    }
+};
+
+test "SONNY-4887 sparse repeated bursts retain enough independent observations" {
+    try prewarmBenchmarkEnv();
+    var report = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer report.deinit();
+    CoverageScenario.calls = 0;
+    CoverageScenario.counts = &.{6};
+    const row = try common.runRepeated(report.allocator(), std.testing.allocator, std.testing.io, .{
+        .name = "sparse-burst",
+        .retained_runs = 192,
+        .min_latency_samples = 1000,
+        .min_latency_samples_per_run = 5,
+        .max_run_sample_share_percent = 5,
+    }, CoverageScenario.run);
+    try std.testing.expectEqual(@as(usize, 193), CoverageScenario.calls);
+    try std.testing.expectEqual(@as(u16, 192), row.retained_run_count);
+    try std.testing.expectEqual(@as(u64, 1152), row.latency_sample_count);
+    try std.testing.expectEqual(@as(usize, 192), row.latency_samples_per_run.?.len);
+    for (row.latency_samples_per_run.?) |n| try std.testing.expectEqual(@as(u64, 6), n);
+    try std.testing.expectEqual(@as(u64, 183), row.latency_p95_ns);
+}
+
+test "SONNY-4887 warmup and uneven contributions cannot disguise inadequate sampling" {
+    try prewarmBenchmarkEnv();
+    const cases = [_]struct {
+        counts: []const usize,
+        minimum_total: u32,
+        minimum_run: u32,
+        maximum_share: u8,
+        expected: anyerror,
+    }{
+        .{ .counts = &.{7}, .minimum_total = 1000, .minimum_run = 5, .maximum_share = 25, .expected = error.InsufficientLatencySamples },
+        .{ .counts = &.{ 0, 250 }, .minimum_total = 500, .minimum_run = 5, .maximum_share = 50, .expected = error.InsufficientLatencySamples },
+        .{ .counts = &.{ 1001, 7, 7, 7, 7, 7 }, .minimum_total = 1000, .minimum_run = 5, .maximum_share = 25, .expected = error.UnbalancedLatencySamples },
+    };
+    for (cases) |case| {
+        var report = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer report.deinit();
+        CoverageScenario.calls = 0;
+        CoverageScenario.counts = case.counts;
+        try std.testing.expectError(case.expected, common.runRepeated(report.allocator(), std.testing.allocator, std.testing.io, .{
+            .name = "invalid-coverage",
+            .min_latency_samples = case.minimum_total,
+            .min_latency_samples_per_run = case.minimum_run,
+            .max_run_sample_share_percent = case.maximum_share,
+        }, CoverageScenario.run));
+        try std.testing.expectEqual(@as(usize, 7), CoverageScenario.calls);
+    }
+}
+
+test "SONNY-4887 invalid sampling plans cannot execute a workload" {
+    for ([_]common.ScenarioSpec{
+        .{ .name = "empty", .retained_runs = 0 },
+        .{ .name = "unbounded", .retained_runs = 257 },
+        .{ .name = "invalid-share", .max_run_sample_share_percent = 101 },
+    }) |spec| {
+        CoverageScenario.calls = 0;
+        try std.testing.expectError(error.InvalidSamplingPlan, common.runRepeated(std.testing.allocator, std.testing.allocator, std.testing.io, spec, CoverageScenario.run));
+        try std.testing.expectEqual(@as(usize, 0), CoverageScenario.calls);
+    }
+}

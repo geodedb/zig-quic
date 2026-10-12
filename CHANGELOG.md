@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Require adequate, balanced retained latency observations for concurrent
+  datagram benchmarks without changing burst sizes, completion checks, or
+  performance limits; reject comparisons with incompatible sampling plans
+  (SONNY-4887).
 - Measure transport timeout tests with the monotonic clock used by endpoint
   deadlines, and print the measured duration when the existing bound fails.
 - Converge the optional instrumentation dependency on OTEL v0.1.27, including

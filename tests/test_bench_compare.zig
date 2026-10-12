@@ -76,6 +76,45 @@ test "SONNY-4798 legacy comparisons work and positive latency cannot hide behind
     try std.testing.expectEqual(std.math.inf(f64), try compare.latencyChangePercent(latencyRow(0, null), latencyRow(1, null)));
 }
 
+test "SONNY-4887 incompatible or corrupt sampling coverage cannot pass comparison" {
+    const legacy = latencyRow(100, null);
+    var covered = legacy;
+    covered.retained_run_count = 192;
+    covered.latency_sample_count = 1152;
+    const counts = [_]u64{6} ** 192;
+    covered.latency_samples_per_run = &counts;
+    covered.sampling_policy = .{ .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 5 };
+    try std.testing.expectEqual(@as(f64, 0), try compare.latencyChangePercent(covered, covered));
+    try std.testing.expectError(error.IncompatibleSamplingPlans, compare.latencyChangePercent(legacy, covered));
+    try std.testing.expectError(error.IncompatibleSamplingPlans, compare.latencyChangePercent(covered, legacy));
+    try checkComparatorCli(legacy, covered, 1, "IncompatibleSamplingPlans");
+    var corrupt = covered;
+    corrupt.latency_sample_count += 1;
+    try std.testing.expectError(error.InvalidLatencySampleCounts, compare.latencyChangePercent(covered, corrupt));
+    corrupt = covered;
+    corrupt.latency_samples_per_run = null;
+    try checkComparatorCli(covered, corrupt, 1, "InvalidLatencySampleCounts");
+    corrupt = covered;
+    corrupt.retained_run_count = 191;
+    try std.testing.expectError(error.InvalidLatencySampleCounts, compare.latencyChangePercent(covered, corrupt));
+    corrupt = covered;
+    corrupt.sampling_policy.?.min_latency_samples = 999;
+    try std.testing.expectError(error.IncompatibleSamplingPlans, compare.latencyChangePercent(covered, corrupt));
+    corrupt = covered;
+    const empty = [_]u64{0} ** 192;
+    corrupt.latency_samples_per_run = &empty;
+    corrupt.latency_sample_count = 0;
+    try checkComparatorCli(covered, corrupt, 1, "InsufficientLatencySamples");
+    var six_runs = legacy;
+    six_runs.latency_sample_count = 1200;
+    six_runs.latency_samples_per_run = &.{ 200, 200, 200, 200, 200, 200 };
+    six_runs.sampling_policy = .{ .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 25 };
+    try std.testing.expectError(error.IncompatibleSamplingPlans, compare.latencyChangePercent(legacy, six_runs));
+    var dominated = six_runs;
+    dominated.latency_samples_per_run = &.{ 1150, 10, 10, 10, 10, 10 };
+    try checkComparatorCli(six_runs, dominated, 1, "UnbalancedLatencySamples");
+}
+
 fn checkComparatorCli(base: common.ResultRow, cur: common.ResultRow, expected: u8, marker: []const u8) !void {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

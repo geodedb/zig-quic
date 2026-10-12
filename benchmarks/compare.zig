@@ -60,9 +60,40 @@ fn validateLatencyBatch(row: common.ResultRow) !void {
         return error.InvalidLatencyBatch;
 }
 
+fn validateSampling(row: common.ResultRow) !void {
+    if (row.retained_run_count == 0 or row.retained_run_count > 256)
+        return error.InvalidSamplingPlan;
+    const policy = row.sampling_policy orelse {
+        // Legacy captures used six retained runs and omitted all coverage data.
+        if (row.retained_run_count != 6 or row.latency_sample_count != 0 or
+            row.latency_samples_per_run != null) return error.InvalidLatencySampleCounts;
+        return;
+    };
+    if (policy.max_run_sample_share_percent > 100) return error.InvalidSamplingPlan;
+    const counts = row.latency_samples_per_run orelse return error.InvalidLatencySampleCounts;
+    if (counts.len != row.retained_run_count) return error.InvalidLatencySampleCounts;
+    var total: u128 = 0;
+    for (counts) |count| {
+        if (count < policy.min_latency_samples_per_run) return error.InsufficientLatencySamples;
+        total += count;
+    }
+    if (total != row.latency_sample_count) return error.InvalidLatencySampleCounts;
+    if (total < policy.min_latency_samples) return error.InsufficientLatencySamples;
+    for (counts) |count| {
+        if (policy.max_run_sample_share_percent != 0 and
+            @as(u128, count) * 100 > total * policy.max_run_sample_share_percent)
+            return error.UnbalancedLatencySamples;
+    }
+}
+
 /// Compare raw durations when both captures retain batch precision. Mixing
 /// old rounded data with new raw data requires a fresh paired capture.
 pub fn latencyChangePercent(base: common.ResultRow, cur: common.ResultRow) !f64 {
+    try validateSampling(base);
+    try validateSampling(cur);
+    if (base.retained_run_count != cur.retained_run_count or
+        !std.meta.eql(base.sampling_policy, cur.sampling_policy))
+        return error.IncompatibleSamplingPlans;
     try validateLatencyBatch(base);
     try validateLatencyBatch(cur);
     var before = base.latency_p95_ns;

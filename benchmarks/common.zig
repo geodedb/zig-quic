@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Shared benchmark harness for zig-quic performance work.
-// Adapted from ../../thread-pool/benchmarks/common.zig — same median-of-6
+// Adapted from ../../thread-pool/benchmarks/common.zig — median-of-N
 // sampling + CPU pinning helpers + JSON schema, restructured so benchmarks
 // supply their own measurement functions.
 
@@ -17,6 +17,12 @@ pub const ScenarioSpec = struct {
     payload_bytes: u32 = 0,
     connection_count: u32 = 1,
     streams_count: u32 = 1,
+    /// One additional warmup is always discarded. Sparse poll-based scenarios
+    /// need more repetitions without changing the individual burst workload.
+    retained_runs: u16 = 6,
+    min_latency_samples: u32 = 0,
+    min_latency_samples_per_run: u32 = 0,
+    max_run_sample_share_percent: u8 = 0,
     extra: ?*const anyopaque = null,
 };
 
@@ -27,6 +33,12 @@ pub const LatencyBatch = struct {
     p50_ns: u64,
     p95_ns: u64,
     p99_ns: u64,
+};
+
+pub const SamplingPolicy = struct {
+    min_latency_samples: u32,
+    min_latency_samples_per_run: u32,
+    max_run_sample_share_percent: u8,
 };
 
 pub const ResultRow = struct {
@@ -47,6 +59,10 @@ pub const ResultRow = struct {
     latency_p95_ns: u64,
     latency_p99_ns: u64,
     latency_batch: ?LatencyBatch = null,
+    retained_run_count: u16 = 6,
+    latency_sample_count: u64 = 0,
+    latency_samples_per_run: ?[]const u64 = null,
+    sampling_policy: ?SamplingPolicy = null,
     cpu_time_ns: u64,
     wall_time_ns: u64,
     alloc_count: u64 = 0,
@@ -143,7 +159,8 @@ pub fn parseSuiteArg(args: []const []const u8) ?[]const u8 {
     return null;
 }
 
-/// Run `runFn` 7 times, discard run #1, return ResultRow with median-of-6 + stddev.
+/// Discard one warmup, retain every configured run, report median throughput
+/// and pooled latency percentiles. Reject inadequate sampling before reporting.
 pub fn runRepeated(
     allocator: std.mem.Allocator,
     workload_allocator: std.mem.Allocator,
@@ -151,13 +168,16 @@ pub fn runRepeated(
     spec: ScenarioSpec,
     runFn: RunFn,
 ) !ResultRow {
-    const RUN_COUNT: usize = 7;
+    if (spec.retained_runs == 0 or spec.retained_runs > 256 or
+        spec.max_run_sample_share_percent > 100) return error.InvalidSamplingPlan;
+    const RUN_COUNT: usize = @as(usize, spec.retained_runs) + 1;
     const WARMUP: usize = 1;
     const SAMPLES: usize = RUN_COUNT - WARMUP;
 
     // Results may live in an arena until JSON serialization, but connection
     // teardown must release workload memory between samples and scenarios.
-    var outputs: [RUN_COUNT]RunOutput = undefined;
+    const outputs = try workload_allocator.alloc(RunOutput, RUN_COUNT);
+    defer workload_allocator.free(outputs);
     var completed: usize = 0;
     defer {
         for (outputs[0..completed]) |o| {
@@ -166,7 +186,7 @@ pub fn runRepeated(
             if (o.external_impl) |label| workload_allocator.free(label);
         }
     }
-    for (&outputs) |*o| {
+    for (outputs) |*o| {
         o.* = try runFn(workload_allocator, spec);
         completed += 1;
     }
@@ -178,12 +198,27 @@ pub fn runRepeated(
         if (sample.latency_sample_operations != sample_operations)
             return error.InconsistentLatencySampleOperations;
     }
-    var throughputs: [SAMPLES]f64 = undefined;
+    var sample_count: u64 = 0;
+    for (warm_samples) |sample| {
+        if (sample.latencies_ns.len < spec.min_latency_samples_per_run)
+            return error.InsufficientLatencySamples;
+        sample_count += sample.latencies_ns.len;
+    }
+    if (sample_count < spec.min_latency_samples) return error.InsufficientLatencySamples;
+    if (spec.max_run_sample_share_percent != 0) {
+        for (warm_samples) |sample| {
+            if (@as(u128, sample.latencies_ns.len) * 100 >
+                @as(u128, sample_count) * spec.max_run_sample_share_percent)
+                return error.UnbalancedLatencySamples;
+        }
+    }
+    const throughputs = try workload_allocator.alloc(f64, SAMPLES);
+    defer workload_allocator.free(throughputs);
     for (warm_samples, 0..) |o, i| {
         throughputs[i] = @as(f64, @floatFromInt(o.iterations)) /
             (@as(f64, @floatFromInt(o.wall_time_ns)) / std.time.ns_per_s);
     }
-    std.sort.heap(f64, &throughputs, {}, comptime std.sort.asc(f64));
+    std.sort.heap(f64, throughputs, {}, comptime std.sort.asc(f64));
     const median_throughput = throughputs[SAMPLES / 2];
     var sum_sq: f64 = 0;
     for (throughputs) |t| {
@@ -206,10 +241,12 @@ pub fn runRepeated(
     const rep = outputs[median_idx];
 
     // Preserve every retained observation. Selecting the median-throughput
-    // run for latency would discard five sixths of the measured samples.
+    // run for latency would discard observations from every other run.
     const summary = try summarizeRetainedLatencies(workload_allocator, warm_samples, .operation);
     const retained_handshakes = try summarizeRetainedLatencies(workload_allocator, warm_samples, .handshake);
     const handshake_summary: ?LatencySummary = if (retained_handshakes.count == 0) null else retained_handshakes;
+    const per_run = try allocator.alloc(u64, SAMPLES);
+    for (warm_samples, per_run) |sample, *count| count.* = sample.latencies_ns.len;
 
     return ResultRow{
         .git_sha = try gitSha(allocator, io),
@@ -228,6 +265,14 @@ pub fn runRepeated(
         .latency_p50_ns = summary.p50_ns / sample_operations,
         .latency_p95_ns = summary.p95_ns / sample_operations,
         .latency_p99_ns = summary.p99_ns / sample_operations,
+        .retained_run_count = spec.retained_runs,
+        .latency_sample_count = sample_count,
+        .latency_samples_per_run = per_run,
+        .sampling_policy = .{
+            .min_latency_samples = spec.min_latency_samples,
+            .min_latency_samples_per_run = spec.min_latency_samples_per_run,
+            .max_run_sample_share_percent = spec.max_run_sample_share_percent,
+        },
         .latency_batch = if (sample_operations == 1) null else .{
             .operations = sample_operations,
             .p50_ns = summary.p50_ns,
