@@ -325,9 +325,11 @@ pub const scenarios = [_]common.ScenarioSpec{
     // repetitions provided fewer than 50 batch_16 samples, making p95 roughly
     // the third-largest observation. Keep each original burst intact and
     // collect enough independent repetitions for at least 1,000 observations.
-    // Refuse insufficient/one-run-dominated captures; never discard slow runs.
-    .{ .name = "integration/datagram_batch", .variant = "batch_1", .iterations = 1024, .warmup_iterations = 0, .connection_count = 1, .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 25 },
-    .{ .name = "integration/datagram_batch", .variant = "batch_16", .iterations = 1024, .warmup_iterations = 0, .connection_count = 16, .retained_runs = 192, .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 5 },
-    .{ .name = "integration/datagram_batch", .variant = "batch_64", .iterations = 1024, .warmup_iterations = 0, .connection_count = 64, .retained_runs = 192, .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 5 },
-    .{ .name = "integration/datagram_batch", .variant = "concurrent_independent_progress", .iterations = 4096, .warmup_iterations = 0, .connection_count = 32, .retained_runs = 192, .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 5 },
+    // Use the versioned equal-run empirical CDF so a poll-heavy burst cannot
+    // gain extra distribution mass. Retain raw samples and pooled tails for
+    // diagnostics; refuse insufficient coverage and never discard slow runs.
+    .{ .name = "integration/datagram_batch", .latency_estimator = .equal_run_ecdf_v1, .variant = "batch_1", .iterations = 1024, .warmup_iterations = 0, .connection_count = 1, .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 25 },
+    .{ .name = "integration/datagram_batch", .latency_estimator = .equal_run_ecdf_v1, .variant = "batch_16", .iterations = 1024, .warmup_iterations = 0, .connection_count = 16, .retained_runs = 192, .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 5 },
+    .{ .name = "integration/datagram_batch", .latency_estimator = .equal_run_ecdf_v1, .variant = "batch_64", .iterations = 1024, .warmup_iterations = 0, .connection_count = 64, .retained_runs = 192, .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 5 },
+    .{ .name = "integration/datagram_batch", .latency_estimator = .equal_run_ecdf_v1, .variant = "concurrent_independent_progress", .iterations = 4096, .warmup_iterations = 0, .connection_count = 32, .retained_runs = 192, .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 5 },
 };

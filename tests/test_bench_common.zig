@@ -348,3 +348,7 @@ test "SONNY-4887 invalid sampling plans cannot execute a workload" {
         try std.testing.expectEqual(@as(usize, 0), CoverageScenario.calls);
     }
 }
+
+test {
+    _ = @import("bench_sampling_cases.zig");
+}

@@ -446,3 +446,17 @@ Evidence: `quic-pacing-pair-973.json`, `quic-pacing-harness-973.json`, and
 
 - baseline: `a80e9cc01079071beb26cd772bae5971310616d977658feeb8ac72621691305e`
 - current: `4c930681569305ea7a16b9c683fa13ac5511c9f6fc1685d75ce4453e4d63bc5d`
+
+### 2026-10-12 — SONNY-4887 explicit burst weighting and failure evidence
+
+Datagram latency reporting now distinguishes a uniform complete burst from a
+uniform pooled poll through a versioned, exact equal-run empirical CDF. Raw
+observations, the old pooled tails and maxima remain in each version2 result.
+Failed captures preserve structured sidecars and retain their original nonzero
+errors. Workloads and numerical performance thresholds are unchanged.
+
+See [the sampling contract](BENCHMARK_SAMPLING.md) for the changed estimand,
+coverage semantics, exact arithmetic and comparator requirements. Earlier
+failed captures remain failed; this implementation and its synthetic regression
+tests do not claim a performance acceptance result. A fresh same-harness cohort
+requires independent review and prospective declaration.

@@ -64,12 +64,19 @@ fn validateSampling(row: common.ResultRow) !void {
     if (row.retained_run_count == 0 or row.retained_run_count > 256)
         return error.InvalidSamplingPlan;
     const policy = row.sampling_policy orelse {
+        if (row.pooled_latency != null or row.latency_runs != null)
+            return error.InvalidLatencyEvidence;
         // Legacy captures used six retained runs and omitted all coverage data.
         if (row.retained_run_count != 6 or row.latency_sample_count != 0 or
             row.latency_samples_per_run != null) return error.InvalidLatencySampleCounts;
         return;
     };
-    if (policy.max_run_sample_share_percent > 100) return error.InvalidSamplingPlan;
+    if (policy.max_run_sample_share_percent > 100 or
+        (policy.version != 1 and policy.version != 2) or
+        (policy.version == 1 and policy.estimator != .pooled_lower_v1) or
+        (policy.version == 2 and policy.estimator != .equal_run_ecdf_v1)) return error.InvalidSamplingPlan;
+    if (policy.version == 1 and (row.pooled_latency != null or row.latency_runs != null))
+        return error.InvalidLatencyEvidence;
     const counts = row.latency_samples_per_run orelse return error.InvalidLatencySampleCounts;
     if (counts.len != row.retained_run_count) return error.InvalidLatencySampleCounts;
     var total: u128 = 0;
@@ -79,9 +86,12 @@ fn validateSampling(row: common.ResultRow) !void {
     }
     if (total != row.latency_sample_count) return error.InvalidLatencySampleCounts;
     if (total < policy.min_latency_samples) return error.InsufficientLatencySamples;
+    if (policy.estimator == .equal_run_ecdf_v1) try common.validateEqualRunEvidence(std.heap.page_allocator, row);
     for (counts) |count| {
+        const numerator: u128 = if (policy.estimator == .equal_run_ecdf_v1) 1 else count;
+        const denominator: u128 = if (policy.estimator == .equal_run_ecdf_v1) counts.len else total;
         if (policy.max_run_sample_share_percent != 0 and
-            @as(u128, count) * 100 > total * policy.max_run_sample_share_percent)
+            numerator * 100 > denominator * policy.max_run_sample_share_percent)
             return error.UnbalancedLatencySamples;
     }
 }

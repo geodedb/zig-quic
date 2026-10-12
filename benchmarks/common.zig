@@ -8,6 +8,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+pub const equal_run = @import("equal_run.zig");
+
+pub const LatencyEstimator = enum { pooled_lower_v1, equal_run_ecdf_v1 };
 
 pub const ScenarioSpec = struct {
     name: []const u8,
@@ -20,6 +23,7 @@ pub const ScenarioSpec = struct {
     /// One additional warmup is always discarded. Sparse poll-based scenarios
     /// need more repetitions without changing the individual burst workload.
     retained_runs: u16 = 6,
+    latency_estimator: LatencyEstimator = .pooled_lower_v1,
     min_latency_samples: u32 = 0,
     min_latency_samples_per_run: u32 = 0,
     max_run_sample_share_percent: u8 = 0,
@@ -36,6 +40,8 @@ pub const LatencyBatch = struct {
 };
 
 pub const SamplingPolicy = struct {
+    version: u8 = 1,
+    estimator: LatencyEstimator = .pooled_lower_v1,
     min_latency_samples: u32,
     min_latency_samples_per_run: u32,
     max_run_sample_share_percent: u8,
@@ -63,6 +69,9 @@ pub const ResultRow = struct {
     latency_sample_count: u64 = 0,
     latency_samples_per_run: ?[]const u64 = null,
     sampling_policy: ?SamplingPolicy = null,
+    // Raw measured durations, before latency_sample_operations division.
+    pooled_latency: ?LatencySummary = null,
+    latency_runs: ?[]const RunDiagnostic = null,
     cpu_time_ns: u64,
     wall_time_ns: u64,
     alloc_count: u64 = 0,
@@ -141,6 +150,130 @@ pub const RunOutput = struct {
 
 pub const RunFn = *const fn (allocator: std.mem.Allocator, spec: ScenarioSpec) anyerror!RunOutput;
 
+pub const RunDiagnostic = struct {
+    index: usize,
+    warmup: bool,
+    latency_sample_operations: u32,
+    latency: LatencySummary,
+    latencies_ns: []const u64,
+    wall_time_ns: u64,
+    packets_transferred: u64,
+    bytes_transferred: u64,
+};
+
+pub const FailureSink = struct {
+    path: []const u8,
+    completed_rows: []const ResultRow = &.{},
+};
+
+pub const SamplingViolation = struct {
+    run_index: ?usize,
+    kind: enum { minimum_total, minimum_per_run, maximum_contribution },
+    actual: u128,
+    limit: u128,
+};
+
+pub const SamplingFailure = struct {
+    schema: []const u8 = "quic-benchmark-failure/v1",
+    status: []const u8 = "failed",
+    error_name: []const u8,
+    runtime_commit: []const u8,
+    sampler_sha256: []const u8,
+    estimator_sha256: []const u8,
+    scenario_name: []const u8,
+    variant: []const u8,
+    expected_retained_runs: u16,
+    sampling_policy: SamplingPolicy,
+    completed_rows: []const ResultRow,
+    runs: []const RunDiagnostic,
+    retained_sample_count: u128,
+    violations: []const SamplingViolation,
+};
+
+pub fn samplingPolicy(spec: ScenarioSpec) SamplingPolicy {
+    return .{
+        .version = if (spec.latency_estimator == .equal_run_ecdf_v1) 2 else 1,
+        .estimator = spec.latency_estimator,
+        .min_latency_samples = spec.min_latency_samples,
+        .min_latency_samples_per_run = spec.min_latency_samples_per_run,
+        .max_run_sample_share_percent = spec.max_run_sample_share_percent,
+    };
+}
+
+fn runDiagnostics(allocator: std.mem.Allocator, outputs: []const RunOutput, includes_warmup: bool) ![]const RunDiagnostic {
+    const result = try allocator.alloc(RunDiagnostic, outputs.len);
+    for (outputs, result, 0..) |sample, *diagnostic, index| {
+        const values = try allocator.dupe(u64, sample.latencies_ns);
+        const sorted = try allocator.dupe(u64, sample.latencies_ns);
+        defer allocator.free(sorted);
+        diagnostic.* = .{
+            .index = index,
+            .warmup = includes_warmup and index == 0,
+            .latency_sample_operations = sample.latency_sample_operations,
+            .latency = summarizeLatencies(sorted),
+            .latencies_ns = values,
+            .wall_time_ns = sample.wall_time_ns,
+            .packets_transferred = sample.packets_transferred,
+            .bytes_transferred = sample.bytes_transferred,
+        };
+    }
+    return result;
+}
+
+fn writeSamplingFailure(io: std.Io, sink: FailureSink, spec: ScenarioSpec, outputs: []const RunOutput, failure: anyerror) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(@embedFile("common.zig"), &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    var estimator_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(@embedFile("equal_run.zig"), &estimator_digest, .{});
+    const estimator_hex = std.fmt.bytesToHex(estimator_digest, .lower);
+    var violations: std.ArrayList(SamplingViolation) = .empty;
+    const retained = if (outputs.len > 0) outputs[1..] else outputs;
+    var total: u128 = 0;
+    for (retained) |sample| total += sample.latencies_ns.len;
+    if (total < spec.min_latency_samples) try violations.append(allocator, .{ .run_index = null, .kind = .minimum_total, .actual = total, .limit = spec.min_latency_samples });
+    for (retained, 1..) |sample, index| {
+        if (sample.latencies_ns.len < spec.min_latency_samples_per_run) try violations.append(allocator, .{ .run_index = index, .kind = .minimum_per_run, .actual = sample.latencies_ns.len, .limit = spec.min_latency_samples_per_run });
+        const numerator: u128 = if (spec.latency_estimator == .equal_run_ecdf_v1) 1 else sample.latencies_ns.len;
+        const denominator: u128 = if (spec.latency_estimator == .equal_run_ecdf_v1) retained.len else total;
+        if (spec.max_run_sample_share_percent != 0 and numerator * 100 > denominator * spec.max_run_sample_share_percent) try violations.append(allocator, .{ .run_index = index, .kind = .maximum_contribution, .actual = numerator * 100, .limit = denominator * spec.max_run_sample_share_percent });
+    }
+    const document = SamplingFailure{
+        .error_name = @errorName(failure),
+        .runtime_commit = try gitSha(allocator, io),
+        .sampler_sha256 = &hex,
+        .estimator_sha256 = &estimator_hex,
+        .scenario_name = spec.name,
+        .variant = spec.variant,
+        .expected_retained_runs = spec.retained_runs,
+        .sampling_policy = samplingPolicy(spec),
+        .completed_rows = sink.completed_rows,
+        .runs = try runDiagnostics(allocator, outputs, true),
+        .retained_sample_count = total,
+        .violations = violations.items,
+    };
+    const json = try std.json.Stringify.valueAlloc(allocator, document, .{ .whitespace = .indent_2 });
+    // Never overwrite prior failure evidence or create a success-shaped result.
+    // If the sidecar cannot be written, retain the complete record in stderr.
+    writeFailureFile(io, sink.path, json) catch |write_error| {
+        const stderr = std.Io.File.stderr();
+        stderr.writeStreamingAll(io, "BENCHMARK_FAILURE_JSON\n") catch {};
+        stderr.writeStreamingAll(io, json) catch {};
+        stderr.writeStreamingAll(io, "\n") catch {};
+        return write_error;
+    };
+}
+
+fn writeFailureFile(io: std.Io, path: []const u8, json: []const u8) !void {
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, json);
+    try file.writeStreamingAll(io, "\n");
+}
+
 pub fn parseOutputArg(args: []const []const u8) ?[]const u8 {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -159,8 +292,8 @@ pub fn parseSuiteArg(args: []const []const u8) ?[]const u8 {
     return null;
 }
 
-/// Discard one warmup, retain every configured run, report median throughput
-/// and pooled latency percentiles. Reject inadequate sampling before reporting.
+/// Discard one warmup and retain every configured run. Report median throughput
+/// and the explicitly selected latency estimator; reject inadequate coverage.
 pub fn runRepeated(
     allocator: std.mem.Allocator,
     workload_allocator: std.mem.Allocator,
@@ -168,8 +301,25 @@ pub fn runRepeated(
     spec: ScenarioSpec,
     runFn: RunFn,
 ) !ResultRow {
+    return runRepeatedWithDiagnostics(allocator, workload_allocator, io, spec, runFn, null);
+}
+
+pub fn runRepeatedWithDiagnostics(
+    allocator: std.mem.Allocator,
+    workload_allocator: std.mem.Allocator,
+    io: std.Io,
+    spec: ScenarioSpec,
+    runFn: RunFn,
+    diagnostics: ?FailureSink,
+) !ResultRow {
     if (spec.retained_runs == 0 or spec.retained_runs > 256 or
-        spec.max_run_sample_share_percent > 100) return error.InvalidSamplingPlan;
+        spec.max_run_sample_share_percent > 100)
+    {
+        if (diagnostics) |sink| writeSamplingFailure(io, sink, spec, &.{}, error.InvalidSamplingPlan) catch |write_error| {
+            std.debug.print("benchmark invalid sampling plan; failure sidecar {s}: {s}\n", .{ sink.path, @errorName(write_error) });
+        };
+        return error.InvalidSamplingPlan;
+    }
     const RUN_COUNT: usize = @as(usize, spec.retained_runs) + 1;
     const WARMUP: usize = 1;
     const SAMPLES: usize = RUN_COUNT - WARMUP;
@@ -186,6 +336,11 @@ pub fn runRepeated(
             if (o.external_impl) |label| workload_allocator.free(label);
         }
     }
+    errdefer |failure| if (diagnostics) |sink| {
+        writeSamplingFailure(io, sink, spec, outputs[0..completed], failure) catch |write_error| {
+            std.debug.print("benchmark {s}/{s} failed with {s}; failure sidecar {s}: {s}\n", .{ spec.name, spec.variant, @errorName(failure), sink.path, @errorName(write_error) });
+        };
+    };
     for (outputs) |*o| {
         o.* = try runFn(workload_allocator, spec);
         completed += 1;
@@ -207,8 +362,9 @@ pub fn runRepeated(
     if (sample_count < spec.min_latency_samples) return error.InsufficientLatencySamples;
     if (spec.max_run_sample_share_percent != 0) {
         for (warm_samples) |sample| {
-            if (@as(u128, sample.latencies_ns.len) * 100 >
-                @as(u128, sample_count) * spec.max_run_sample_share_percent)
+            const numerator: u128 = if (spec.latency_estimator == .equal_run_ecdf_v1) 1 else sample.latencies_ns.len;
+            const denominator: u128 = if (spec.latency_estimator == .equal_run_ecdf_v1) SAMPLES else sample_count;
+            if (numerator * 100 > denominator * spec.max_run_sample_share_percent)
                 return error.UnbalancedLatencySamples;
         }
     }
@@ -242,7 +398,17 @@ pub fn runRepeated(
 
     // Preserve every retained observation. Selecting the median-throughput
     // run for latency would discard observations from every other run.
-    const summary = try summarizeRetainedLatencies(workload_allocator, warm_samples, .operation);
+    const pooled = try summarizeRetainedLatencies(workload_allocator, warm_samples, .operation);
+    var summary = pooled;
+    if (spec.latency_estimator == .equal_run_ecdf_v1) {
+        const runs = try workload_allocator.alloc([]const u64, warm_samples.len);
+        defer workload_allocator.free(runs);
+        for (warm_samples, runs) |sample, *run| run.* = sample.latencies_ns;
+        const quantiles = try equal_run.quantiles(workload_allocator, runs);
+        summary.p50_ns = quantiles.p50_ns;
+        summary.p95_ns = quantiles.p95_ns;
+        summary.p99_ns = quantiles.p99_ns;
+    }
     const retained_handshakes = try summarizeRetainedLatencies(workload_allocator, warm_samples, .handshake);
     const handshake_summary: ?LatencySummary = if (retained_handshakes.count == 0) null else retained_handshakes;
     const per_run = try allocator.alloc(u64, SAMPLES);
@@ -268,11 +434,9 @@ pub fn runRepeated(
         .retained_run_count = spec.retained_runs,
         .latency_sample_count = sample_count,
         .latency_samples_per_run = per_run,
-        .sampling_policy = .{
-            .min_latency_samples = spec.min_latency_samples,
-            .min_latency_samples_per_run = spec.min_latency_samples_per_run,
-            .max_run_sample_share_percent = spec.max_run_sample_share_percent,
-        },
+        .sampling_policy = samplingPolicy(spec),
+        .pooled_latency = if (spec.latency_estimator == .equal_run_ecdf_v1) pooled else null,
+        .latency_runs = if (spec.latency_estimator == .equal_run_ecdf_v1) try runDiagnostics(allocator, warm_samples, false) else null,
         .latency_batch = if (sample_operations == 1) null else .{
             .operations = sample_operations,
             .p50_ns = summary.p50_ns,
@@ -331,6 +495,41 @@ pub fn writeDocument(
         const out = std.Io.File.stdout();
         try out.writeStreamingAll(io, json);
         try out.writeStreamingAll(io, "\n");
+    }
+}
+
+/// Verify the complete raw evidence of a version2 row before comparing it.
+/// This is outside every measured workload and prevents a partial or mismatched
+/// sidecar/row from silently supplying an unrelated weighted percentile.
+pub fn validateEqualRunEvidence(allocator: std.mem.Allocator, row: ResultRow) !void {
+    const runs = row.latency_runs orelse return error.InvalidLatencyEvidence;
+    const counts = row.latency_samples_per_run orelse return error.InvalidLatencyEvidence;
+    const pooled = row.pooled_latency orelse return error.InvalidLatencyEvidence;
+    if (runs.len != row.retained_run_count or counts.len != runs.len) return error.InvalidLatencyEvidence;
+    const operations = if (row.latency_batch) |batch| batch.operations else 1;
+    if (operations == 0) return error.InvalidLatencyBatch;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const samples = try a.alloc([]const u64, runs.len);
+    var combined: std.ArrayList(u64) = .empty;
+    for (runs, counts, samples, 0..) |run, count, *sample, index| {
+        if (run.index != index or run.warmup or run.latencies_ns.len != count or
+            run.latency_sample_operations != operations) return error.InvalidLatencyEvidence;
+        const copy = try a.dupe(u64, run.latencies_ns);
+        if (!std.meta.eql(summarizeLatencies(copy), run.latency)) return error.InvalidLatencyEvidence;
+        try combined.appendSlice(a, run.latencies_ns);
+        sample.* = run.latencies_ns;
+    }
+    if (!std.meta.eql(summarizeLatencies(combined.items), pooled) or
+        combined.items.len != row.latency_sample_count) return error.InvalidLatencyEvidence;
+    const quantiles = try equal_run.quantiles(a, samples);
+    if (row.latency_p50_ns != quantiles.p50_ns / operations or
+        row.latency_p95_ns != quantiles.p95_ns / operations or
+        row.latency_p99_ns != quantiles.p99_ns / operations) return error.InvalidLatencyEvidence;
+    if (row.latency_batch) |batch| {
+        if (batch.p50_ns != quantiles.p50_ns or batch.p95_ns != quantiles.p95_ns or
+            batch.p99_ns != quantiles.p99_ns) return error.InvalidLatencyEvidence;
     }
 }
 

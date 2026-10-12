@@ -119,13 +119,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    const failure_path = if (output) |path| try std.fmt.allocPrint(allocator, "{s}.failure.json", .{path}) else "benchmark.failure.json";
     var rows: std.ArrayList(common.ResultRow) = .empty;
     defer rows.deinit(allocator);
 
     for (registry) |entry| {
         if (!matches(suite, entry)) continue;
         for (entry.scenarios) |spec| {
-            const row = try common.runRepeated(allocator, std.heap.smp_allocator, init.io, spec, entry.runFn);
+            const row = try common.runRepeatedWithDiagnostics(allocator, std.heap.smp_allocator, init.io, spec, entry.runFn, .{ .path = failure_path, .completed_rows = rows.items });
             try rows.append(allocator, row);
         }
     }

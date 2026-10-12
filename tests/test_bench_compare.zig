@@ -115,6 +115,56 @@ test "SONNY-4887 incompatible or corrupt sampling coverage cannot pass compariso
     try checkComparatorCli(six_runs, dominated, 1, "UnbalancedLatencySamples");
 }
 
+test "equal-run comparisons reject mixed estimands and inconsistent raw evidence" {
+    var weighted = latencyRow(100, null);
+    weighted.retained_run_count = 192;
+    weighted.latency_sample_count = 1152;
+    const counts = [_]u64{6} ** 192;
+    weighted.latency_samples_per_run = &counts;
+    weighted.sampling_policy = .{ .version = 2, .estimator = .equal_run_ecdf_v1, .min_latency_samples = 1000, .min_latency_samples_per_run = 5, .max_run_sample_share_percent = 5 };
+    const summary = common.LatencySummary{ .count = 6, .min_ns = 100, .mean_ns = 100, .p50_ns = 100, .p95_ns = 100, .p99_ns = 100, .max_ns = 100 };
+    weighted.pooled_latency = summary;
+    weighted.pooled_latency.?.count = 1152;
+    var runs: [192]common.RunDiagnostic = undefined;
+    for (&runs, 0..) |*run, index| run.* = .{ .index = index, .warmup = false, .latency_sample_operations = 1, .latency = summary, .latencies_ns = &.{ 100, 100, 100, 100, 100, 100 }, .wall_time_ns = 1000, .packets_transferred = 6, .bytes_transferred = 1024 };
+    weighted.latency_runs = &runs;
+    try std.testing.expectEqual(@as(f64, 0), try compare.latencyChangePercent(weighted, weighted));
+    try checkComparatorCli(weighted, weighted, 0, "+0.00%");
+    var pooled = weighted;
+    pooled.sampling_policy.?.version = 1;
+    pooled.sampling_policy.?.estimator = .pooled_lower_v1;
+    pooled.pooled_latency = null;
+    pooled.latency_runs = null;
+    try checkComparatorCli(pooled, weighted, 1, "IncompatibleSamplingPlans");
+    try std.testing.expectError(error.IncompatibleSamplingPlans, compare.latencyChangePercent(weighted, pooled));
+    // Relabeling BOTH identifiers must not reinterpret weighted p95 values as
+    // pooled while silently retaining the version2-only raw evidence.
+    var downgraded = weighted;
+    downgraded.sampling_policy.?.version = 1;
+    downgraded.sampling_policy.?.estimator = .pooled_lower_v1;
+    try std.testing.expectError(error.InvalidLatencyEvidence, compare.latencyChangePercent(downgraded, downgraded));
+    try checkComparatorCli(downgraded, downgraded, 1, "InvalidLatencyEvidence");
+    downgraded.sampling_policy = null;
+    downgraded.retained_run_count = 6;
+    downgraded.latency_sample_count = 0;
+    downgraded.latency_samples_per_run = null;
+    try std.testing.expectError(error.InvalidLatencyEvidence, compare.latencyChangePercent(downgraded, downgraded));
+    var invalid = weighted;
+    invalid.sampling_policy.?.version = 1;
+    try std.testing.expectError(error.InvalidSamplingPlan, compare.latencyChangePercent(weighted, invalid));
+    invalid = weighted;
+    invalid.latency_runs = null;
+    try checkComparatorCli(weighted, invalid, 1, "InvalidLatencyEvidence");
+    invalid = weighted;
+    invalid.pooled_latency.?.max_ns = 99;
+    try std.testing.expectError(error.InvalidLatencyEvidence, compare.latencyChangePercent(weighted, invalid));
+    invalid = weighted;
+    invalid.latency_p95_ns += 1;
+    try std.testing.expectError(error.InvalidLatencyEvidence, compare.latencyChangePercent(weighted, invalid));
+    runs[0].warmup = true;
+    try std.testing.expectError(error.InvalidLatencyEvidence, compare.latencyChangePercent(weighted, weighted));
+}
+
 fn checkComparatorCli(base: common.ResultRow, cur: common.ResultRow, expected: u8, marker: []const u8) !void {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
