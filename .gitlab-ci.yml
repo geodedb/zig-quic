@@ -45,6 +45,8 @@ include:
 
   # Code quality
   - component: gitlab.com/devnw/ci-catalog/zig-format@v1.55.8
+    inputs:
+      zig_version: "0.16.0"
 
   # SBOM
   - component: gitlab.com/devnw/ci-catalog/sbom-generate@v1.55.8
@@ -942,3 +944,24 @@ test-perf-rounds:
     - python3 scripts/test_perf_rounds.py
     - python3 scripts/test_hook_env.py
   allow_failure: false
+
+# Exercise exact primary-key verification, including revoked/expired/bad signatures.
+fips-release-signature:
+  stage: lint
+  image: debian:bookworm-slim
+  rules: *component-verification-rules
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends python3 gnupg
+  script:
+    - python3 scripts/test_release_signature.py
+
+# Consumers receive the .paths-filtered archive, not the repository checkout.
+test-source-package:
+  stage: test
+  image: debian:bookworm-slim
+  rules: *component-verification-rules
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils git python3 openssl
+    - *install-zig
+  script:
+    - python3 scripts/check_source_package.py --jobs 2
