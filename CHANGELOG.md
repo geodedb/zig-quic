@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Measure transport timeout tests with the monotonic clock used by endpoint
+  deadlines, and print the measured duration when the existing bound fails.
+- Converge the optional instrumentation dependency on OTEL v0.1.27, including
+  its vendored gRPC/zlib header linkage repair.
+
 - Honor `-Dwith_otel=true` through the shared observability module instead of
   silently keeping instrumentation disabled. Run the existing real in-memory
   exporter regression in a required enabled-mode CI job (SONNY-4829).

@@ -12,10 +12,10 @@ fn allocatePort() u16 {
     return next_port.fetchAdd(1, .seq_cst);
 }
 
-/// Zig 0.16.0 compat: compat.milliTimestamp() was removed.
+/// Measure waits with the same monotonic clock as the endpoint deadlines.
 fn milliTimestamp() i64 {
     var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
@@ -467,6 +467,9 @@ test "transport geode compat: waitForAccepted returns null on timeout" {
 
     try testing.expect(result == null);
     // Should block for roughly the timeout period (plus/minus 30ms for scheduling).
+    if (elapsed < 20 or elapsed >= 200) {
+        std.debug.print("waitForAccepted(50) elapsed {d}ms; expected [20, 200)ms\n", .{elapsed});
+    }
     try testing.expect(elapsed >= 20);
     try testing.expect(elapsed < 200);
 }
