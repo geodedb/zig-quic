@@ -26,6 +26,14 @@ const per_ack_work_slack: u64 = 64;
 /// Mirrors the recovery module's hard cap on tracked packets per space.
 const max_tracked_packets: usize = 4096;
 
+/// Amortized bound on recovery's per-entry work: each packet is recorded,
+/// acknowledged or declared lost, and compacted away a constant number of
+/// times, plus a constant per ACK. Work proportional to the packets in
+/// flight on every send or ACK exceeds it by orders of magnitude.
+fn recoveryWorkBound(packets: u64, acks: u64) u64 {
+    return 16 * packets + 16 * acks;
+}
+
 fn initConn(conn: *conn_mod.Connection, allocator: *std.mem.Allocator) void {
     conn.init(allocator, .Server, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
     conn.app_tx_keys = app_keys;
@@ -203,6 +211,7 @@ test "SONNY-6434 packets past the recovery tracking cap are acked and retransmit
     defer rx.deinit(allocator);
     var max_work: u64 = 0;
     var since_ack: u64 = 0;
+    var acks: u64 = 0;
     var pn: u64 = 0;
     while (pn < packets) : (pn += 1) {
         if (pn != lost_pn) {
@@ -211,6 +220,7 @@ test "SONNY-6434 packets past the recovery tracking cap are acked and retransmit
         }
         if (since_ack == 32 or pn == packets - 1) {
             try deliverAck(&conn, rx.ack().?, since_ack, &max_work);
+            acks += 1;
             since_ack = 0;
         }
     }
@@ -229,6 +239,34 @@ test "SONNY-6434 packets past the recovery tracking cap are acked and retransmit
     try std.testing.expectEqual(@as(usize, 0), conn.rec.getBytesInFlight());
     // Every tracked packet was acknowledged: no loss event (RFC 9002 §6.1).
     try std.testing.expectEqual(@as(?u64, null), conn.rec.congestion_recovery_start_time);
+    const rec_work = conn.rec.entriesVisited(.Application);
+    if (rec_work > recoveryWorkBound(conn.pn_app_tx, acks + 1)) {
+        std.debug.print("SONNY-6434: recovery visited {} entries for {} packets and {} ACKs\n", .{ rec_work, conn.pn_app_tx, acks + 1 });
+        return error.RecoveryWorkNotAmortized;
+    }
+}
+
+// Recording a packet once recovery tracks its 4096-packet cap must cost
+// amortized constant work: the writer holds the connection lock while it
+// records each packet, so per-send work proportional to the tracked set
+// starves ACK processing on the receive path.
+test "SONNY-6434 recording packets past the tracking cap costs amortized constant work" {
+    var rec = recovery.Recovery.init(std.testing.allocator);
+    defer rec.deinit();
+    const packets: u64 = 20_000;
+    var pn: u64 = 0;
+    while (pn < packets) : (pn += 1) try rec.onPacketSent(.Application, pn, 1200, true, pn);
+
+    try std.testing.expect(rec.sentLen(.Application) <= max_tracked_packets);
+    try std.testing.expectEqual(.in_flight, rec.getPacketDeliveryState(.Application, packets - 1));
+    try std.testing.expectEqual(.unknown, rec.getPacketDeliveryState(.Application, 0));
+    // Dropped packets leave bytes in flight; the retained ones remain.
+    try std.testing.expectEqual(rec.sentLen(.Application) * 1200, rec.getBytesInFlight());
+    const work = rec.entriesVisited(.Application);
+    if (work > recoveryWorkBound(packets, 0)) {
+        std.debug.print("SONNY-6434: recording {} packets visited {} entries\n", .{ packets, work });
+        return error.RecoveryWorkNotAmortized;
+    }
 }
 
 // RFC 9002 §6.1.1: a packet is lost once kPacketThreshold (3) newer packets
@@ -523,6 +561,11 @@ test "SONNY-6434 lossy 24 MiB stream transfer completes with bounded per-ACK wor
     try std.testing.expectEqual(@as(usize, 0), conn.app_stream_retx.count());
     try std.testing.expect(max_tracked <= max_tracked_packets);
     try std.testing.expect(acks > 100);
+    const rec_work = conn.rec.entriesVisited(.Application);
+    if (rec_work > recoveryWorkBound(conn.pn_app_tx, acks)) {
+        std.debug.print("SONNY-6434: recovery visited {} entries for {} packets and {} ACKs\n", .{ rec_work, conn.pn_app_tx, acks });
+        return error.RecoveryWorkNotAmortized;
+    }
     // Sanity bound only (Debug build, shared CI host): the stall this test
     // reproduces takes far longer than this; a healthy run takes seconds.
     try std.testing.expect(elapsed_ns < 300 * std.time.ns_per_s);

@@ -79,6 +79,10 @@ const SpaceState = struct {
     // Last observed ECN counters from peer's ACK_ECN for this space
     ecn_last: frame.EcnCounts = .{ .ect0 = 0, .ect1 = 0, .ce = 0 },
     ecn_seen_any: bool = false,
+    /// Diagnostic counter (SONNY-6434): sent-packet entries examined one by
+    /// one (index rebuilds included) by ACK marking, loss detection,
+    /// compaction and capacity enforcement. Bulk moves are not counted.
+    entries_visited: u64 = 0,
 
     fn init(alloc: std.mem.Allocator) SpaceState {
         return .{
@@ -96,6 +100,7 @@ const SpaceState = struct {
     fn compact(self: *SpaceState) void {
         var write_idx: usize = 0;
         for (self.sent.items) |sp| {
+            self.entries_visited +%= 1;
             if (!sp.acked and !sp.declared_lost) {
                 self.sent.items[write_idx] = sp;
                 write_idx += 1;
@@ -105,6 +110,7 @@ const SpaceState = struct {
         // Rebuild sent_index after compaction
         self.sent_index.clearRetainingCapacity();
         for (self.sent.items, 0..) |sp, i| {
+            self.entries_visited +%= 1;
             self.sent_index.put(sp.pn, i) catch |err| {
                 logger.err("sent_index rebuild put failed (OOM): {s}", .{@errorName(err)});
             };
@@ -117,6 +123,7 @@ const SpaceState = struct {
         const excess = self.sent.items.len - max_sent_packets;
         // Remove index entries for dropped packets and adjust bytes_in_flight
         for (self.sent.items[0..excess]) |sp| {
+            self.entries_visited +%= 1;
             _ = self.sent_index.remove(sp.pn);
             // Subtract orphaned packet bytes from congestion accounting
             if (sp.ack_eliciting) {
@@ -133,6 +140,7 @@ const SpaceState = struct {
         // Rebuild index with corrected positions
         self.sent_index.clearRetainingCapacity();
         for (self.sent.items, 0..) |sp, i| {
+            self.entries_visited +%= 1;
             self.sent_index.put(sp.pn, i) catch |err| {
                 logger.err("sent_index rebuild put failed (OOM): {s}", .{@errorName(err)});
             };
@@ -344,6 +352,7 @@ pub const Recovery = struct {
     /// Mark the tracked packet `pn` acknowledged (direct index lookup).
     fn markAckedPn(sstate: *SpaceState, pn: u64, mark: *AckMark) void {
         const sent_slot = sstate.sent_index.get(pn) orelse return;
+        sstate.entries_visited +%= 1;
         _ = sstate.sent_index.remove(pn);
         if (sent_slot >= sstate.sent.items.len) return;
         mark.add(&sstate.sent.items[sent_slot]);
@@ -412,6 +421,7 @@ pub const Recovery = struct {
             // Wide ranges (they usually span long-acknowledged packets):
             // test each tracked packet for membership instead.
             for (sstate.sent.items) |*sp| {
+                sstate.entries_visited +%= 1;
                 if (sp.acked or sp.declared_lost) continue;
                 if (!pnInAckedRanges(ranges, sp.pn)) continue;
                 _ = sstate.sent_index.remove(sp.pn);
@@ -473,6 +483,7 @@ pub const Recovery = struct {
         // Count unprocessed packets to decide parallel vs sequential
         var unprocessed_count: usize = 0;
         for (sstate.sent.items) |sp| {
+            sstate.entries_visited +%= 1;
             if (!sp.acked and !sp.declared_lost) unprocessed_count += 1;
         }
 
@@ -480,6 +491,7 @@ pub const Recovery = struct {
             // Parallel path: build SentPacketInfo array, run parallel scan, then cleanup
             var par_infos: [4096]parallel.SentPacketInfo = undefined;
             const count = @min(sstate.sent.items.len, par_infos.len);
+            sstate.entries_visited +%= 2 * @as(u64, count); // copy-out + parallel scan
             for (sstate.sent.items[0..count], 0..) |sp, i| {
                 par_infos[i] = .{
                     .packet_number = sp.pn,
@@ -502,6 +514,7 @@ pub const Recovery = struct {
 
             // Map parallel results back and do sequential cleanup (index removal, stats, logging)
             for (sstate.sent.items[0..count], 0..) |*sp, i| {
+                sstate.entries_visited +%= 1;
                 if (sp.acked or sp.declared_lost) continue;
                 if (!par_infos[i].declared_lost) {
                     // Not marked lost by parallel scan — check earliest_loss_time for timer
@@ -544,6 +557,7 @@ pub const Recovery = struct {
         } else {
             // Sequential path: original merged single-pass for small windows
             for (sstate.sent.items) |*sp| {
+                sstate.entries_visited +%= 1;
                 if (sp.acked or sp.declared_lost) continue;
 
                 const pkt_lost = if (sstate.largest_acked) |la| self.loss.isPacketThresholdLost(la, sp.pn) else false;
@@ -786,6 +800,7 @@ pub const Recovery = struct {
                     const tt_base = LossDetector.timeThresholdNs(self.rtt.smoothed_rtt_ns, self.rtt.latest_rtt_ns);
                     var next_loss: ?u64 = null;
                     for (sstate.sent.items) |*sp| {
+                        sstate.entries_visited +%= 1;
                         if (!sp.acked and !sp.declared_lost and sp.ack_eliciting) {
                             const deadline = deadlineAfter(sp.time_ns, tt_base);
                             if (now_ns >= deadline) {
@@ -957,6 +972,15 @@ pub const Recovery = struct {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         return self.spaces[spaceIdx(space)].sent.items.len;
+    }
+
+    /// Cumulative sent-packet entries visited by ACK marking, loss detection,
+    /// compaction and capacity enforcement in `space` (SONNY-6434
+    /// diagnostic; lets tests bound amortized recovery work per packet).
+    pub fn entriesVisited(self: *Recovery, space: PacketNumberSpace) u64 {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.spaces[spaceIdx(space)].entries_visited;
     }
 
     /// Cumulative sent-packet entries examined by getPacketDeliveryState()
