@@ -409,6 +409,32 @@ test "SONNY-6434 recovery ACK ranges acknowledge exactly the covered packets" {
     try std.testing.expectEqual(@as(usize, 200), rec.getBytesInFlight());
 }
 
+// RFC 9002 Appendix A.10: after an ACK the loss timer is the earliest
+// time-threshold deadline among packets not declared lost.
+test "SONNY-6434 loss timer tracks the oldest packet not declared lost" {
+    var rec = recovery.Recovery.init(std.testing.allocator);
+    defer rec.deinit();
+    rec.rtt.have_sample = true;
+    rec.rtt.smoothed_rtt_ns = 60 * std.time.ns_per_s;
+    rec.rtt.latest_rtt_ns = 60 * std.time.ns_per_s;
+    var pn: u64 = 0;
+    while (pn < 10) : (pn += 1) try rec.onPacketSent(.Application, pn, 100, true, 1_000_000 + pn * 1000);
+
+    // Only PN 9 is acknowledged: 0..6 are lost by packet threshold, 7 and 8
+    // stay in flight and the timer is PN 7's deadline.
+    const res = rec.onAckRangesReceivedWithEcn(.Application, &.{.{ .lo = 9, .hi = 9 }}, 0, 2_000_000, null);
+    try std.testing.expectEqual(@as(usize, 700), res.bytes_lost);
+    const tt = recovery.LossDetector.timeThresholdNs(rec.rtt.smoothed_rtt_ns, rec.rtt.latest_rtt_ns);
+    const app = @intFromEnum(recovery.PacketNumberSpace.Application);
+    try std.testing.expectEqual(@as(?u64, 1_000_000 + 7 * 1000 + tt), rec.spaces[app].loss_time_ns);
+
+    // Once 7 and 8 are lost too, no packet is left to time out.
+    const later = rec.onAckRangesReceivedWithEcn(.Application, &.{.{ .lo = 9, .hi = 9 }}, 0, 1_000_000 + 8 * 1000 + tt, null);
+    try std.testing.expectEqual(@as(usize, 200), later.bytes_lost);
+    try std.testing.expectEqual(@as(?u64, null), rec.spaces[app].loss_time_ns);
+    try std.testing.expectEqual(@as(usize, 0), rec.sentLen(.Application));
+}
+
 /// In-memory peer for the bulk-transfer test: captures every datagram the
 /// connection sends, decrypts it with the real packet decoder, and
 /// reassembles the stream.
