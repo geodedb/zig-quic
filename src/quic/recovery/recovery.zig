@@ -318,50 +318,126 @@ pub const Recovery = struct {
     /// Result of ACK/loss processing with aggregate counters.
     pub const AckResult = struct { bytes_acked: usize = 0, bytes_lost: usize = 0 };
 
+    /// Inclusive packet-number interval acknowledged by one ACK range
+    /// (RFC 9000 §19.3.1).
+    pub const AckedRange = struct { lo: u64, hi: u64 };
+
+    /// Packets newly acknowledged by one ACK frame, accumulated while marking.
+    const AckMark = struct {
+        bytes_acked: usize = 0,
+        ack_eliciting_acked: bool = false,
+        largest_pn: u64,
+        largest_acked_pkt_time: ?u64 = null,
+
+        fn add(self: *AckMark, sp: *SentPacket) void {
+            if (sp.acked or sp.declared_lost) return;
+            sp.acked = true;
+            self.bytes_acked = addSaturatingUsize(self.bytes_acked, sp.size);
+            if (sp.ack_eliciting) self.ack_eliciting_acked = true;
+            if (sp.pn > self.largest_pn) {
+                self.largest_pn = sp.pn;
+                self.largest_acked_pkt_time = sp.time_ns;
+            }
+        }
+    };
+
+    /// Mark the tracked packet `pn` acknowledged (direct index lookup).
+    fn markAckedPn(sstate: *SpaceState, pn: u64, mark: *AckMark) void {
+        const sent_slot = sstate.sent_index.get(pn) orelse return;
+        _ = sstate.sent_index.remove(pn);
+        if (sent_slot >= sstate.sent.items.len) return;
+        mark.add(&sstate.sent.items[sent_slot]);
+    }
+
+    /// True if `pn` lies in one of `ranges` (sorted by descending packet
+    /// number and disjoint, as an ACK frame lists them). O(log ranges).
+    fn pnInAckedRanges(ranges: []const AckedRange, pn: u64) bool {
+        // First range (in descending order) whose low end is <= pn.
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (ranges[mid].lo <= pn) hi = mid else lo = mid + 1;
+        }
+        return lo < ranges.len and pn <= ranges[lo].hi;
+    }
+
     /// Handle ACK frames (no ECN) for a given space, update RTT/loss/cc, and return summary.
     pub fn onAckReceived(self: *Recovery, space: PacketNumberSpace, acked: []const u64, ack_delay_ns: u64, now_ns: u64) AckResult {
         return self.onAckReceivedWithEcn(space, acked, ack_delay_ns, now_ns, null);
     }
 
     /// Handle ACK frames for a given space with optional ECN counters.
+    /// `acked` enumerates acknowledged packet numbers; prefer
+    /// onAckRangesReceivedWithEcn(), which takes the ACK frame's ranges and
+    /// so is not bounded by how many packet numbers a caller enumerates.
     pub fn onAckReceivedWithEcn(self: *Recovery, space: PacketNumberSpace, acked: []const u64, ack_delay_ns: u64, now_ns: u64, ecn: ?frame.EcnCounts) AckResult {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         defer self.refreshAtomicMirrors(); // runs before unlock (LIFO defer)
-        const idx = spaceIdx(space);
-        var sstate = &self.spaces[idx];
-        var bytes_acked: usize = 0;
-        var ack_eliciting_acked = false;
-        var largest_pn: u64 = sstate.largest_acked orelse 0;
-        var largest_acked_pkt_time: ?u64 = null;
+        const sstate = &self.spaces[spaceIdx(space)];
+        var mark: AckMark = .{ .largest_pn = sstate.largest_acked orelse 0 };
+        for (acked) |pn| markAckedPn(sstate, pn, &mark);
+        return self.finishAckLocked(space, &mark, ack_delay_ns, now_ns, ecn);
+    }
+
+    /// Handle an ACK frame given as inclusive packet-number ranges, sorted
+    /// by descending packet number (ACK frame order, RFC 9000 §19.3.1).
+    /// Every tracked packet in any range is acknowledged, however many
+    /// packet numbers the ranges span. Marking costs
+    /// O(min(packet numbers spanned, tracked packets * log ranges)), so it
+    /// is bounded by the tracked window, never by the packets ever sent.
+    pub fn onAckRangesReceivedWithEcn(self: *Recovery, space: PacketNumberSpace, ranges: []const AckedRange, ack_delay_ns: u64, now_ns: u64, ecn: ?frame.EcnCounts) AckResult {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer self.refreshAtomicMirrors(); // runs before unlock (LIFO defer)
+        const sstate = &self.spaces[spaceIdx(space)];
+        var mark: AckMark = .{ .largest_pn = sstate.largest_acked orelse 0 };
+
+        var spanned: u64 = 0;
+        for (ranges) |r| {
+            if (r.hi >= r.lo) spanned +|= r.hi - r.lo + 1;
+        }
+        if (spanned <= sstate.sent.items.len) {
+            // Narrow ranges: probe each acknowledged packet number.
+            for (ranges) |r| {
+                if (r.hi < r.lo) continue;
+                var pn = r.lo;
+                while (true) : (pn += 1) {
+                    markAckedPn(sstate, pn, &mark);
+                    if (pn == r.hi) break;
+                }
+            }
+        } else {
+            // Wide ranges (they usually span long-acknowledged packets):
+            // test each tracked packet for membership instead.
+            for (sstate.sent.items) |*sp| {
+                if (sp.acked or sp.declared_lost) continue;
+                if (!pnInAckedRanges(ranges, sp.pn)) continue;
+                _ = sstate.sent_index.remove(sp.pn);
+                mark.add(sp);
+            }
+        }
+        return self.finishAckLocked(space, &mark, ack_delay_ns, now_ns, ecn);
+    }
+
+    /// RTT update, loss detection and congestion control for one ACK frame
+    /// whose newly acknowledged packets are summarized in `mark`. Caller
+    /// holds `mutex`.
+    fn finishAckLocked(self: *Recovery, space: PacketNumberSpace, mark: *const AckMark, ack_delay_ns: u64, now_ns: u64, ecn: ?frame.EcnCounts) AckResult {
+        var sstate = &self.spaces[spaceIdx(space)];
+        const bytes_acked = mark.bytes_acked;
+        const ack_eliciting_acked = mark.ack_eliciting_acked;
+        const largest_pn = mark.largest_pn;
+        const largest_acked_pkt_time = mark.largest_acked_pkt_time;
 
         // PHASE 42 PART 22: Log ACK reception
-        logger.debugPrint("[P42-22-ACK-RX] 📥 space={s} acked_count={d} prev_largest={d}\n", .{
+        logger.debugPrint("[P42-22-ACK-RX] 📥 space={s} acked_bytes={d} prev_largest={d}\n", .{
             @tagName(space),
-            acked.len,
+            bytes_acked,
             sstate.largest_acked orelse 0,
         });
 
-        // Mark acked packets using direct PN index lookups instead of nested scans.
-        for (acked) |pn| {
-            if (sstate.sent_index.get(pn)) |sent_slot| {
-                if (sent_slot >= sstate.sent.items.len) {
-                    _ = sstate.sent_index.remove(pn);
-                    continue;
-                }
-                const sp = &sstate.sent.items[sent_slot];
-                if (!sp.acked and !sp.declared_lost) {
-                    sp.acked = true;
-                    bytes_acked = addSaturatingUsize(bytes_acked, sp.size);
-                    if (sp.ack_eliciting) ack_eliciting_acked = true;
-                    if (pn > largest_pn) {
-                        largest_pn = pn;
-                        largest_acked_pkt_time = sp.time_ns;
-                    }
-                }
-                _ = sstate.sent_index.remove(pn);
-            }
-        }
         if (largest_acked_pkt_time) |t_ack| {
             const measured = if (now_ns > t_ack) now_ns - t_ack else 0;
             const old_smoothed = self.rtt.smoothed_rtt_ns;
@@ -810,25 +886,19 @@ pub const Recovery = struct {
         const idx = spaceIdx(space);
         const sstate = &self.spaces[idx];
 
-        if (sstate.sent_index.get(pn)) |sent_slot| {
-            if (sent_slot < sstate.sent.items.len) {
-                self.delivery_lookup_entries_visited +%= 1;
-                const sp = sstate.sent.items[sent_slot];
-                if (sp.acked) return .acked;
-                if (sp.declared_lost) return .lost;
-                return .in_flight;
-            }
-        }
-
-        for (sstate.sent.items) |sp| {
-            self.delivery_lookup_entries_visited +%= 1;
-            if (sp.pn != pn) continue;
-            if (sp.acked) return .acked;
-            if (sp.declared_lost) return .lost;
-            return .in_flight;
-        }
-
-        return .unknown;
+        // `sent_index` covers every tracked packet: onPacketSent() indexes
+        // each one and every removal from `sent` (ACK, loss, compaction,
+        // capacity drop) updates it. A packet absent from the index is not
+        // tracked, so there is nothing to scan for (SONNY-6434: the former
+        // linear fallback ran on every ACK for every retransmission entry).
+        const sent_slot = sstate.sent_index.get(pn) orelse return .unknown;
+        if (sent_slot >= sstate.sent.items.len) return .unknown;
+        self.delivery_lookup_entries_visited +%= 1;
+        const sp = sstate.sent.items[sent_slot];
+        if (sp.pn != pn) return .unknown;
+        if (sp.acked) return .acked;
+        if (sp.declared_lost) return .lost;
+        return .in_flight;
     }
 
     // Thread-safe accessors for congestion control state

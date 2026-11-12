@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- ACK processing no longer does work proportional to the packets in flight, which stalled bulk transfers of more than about 11 MB (Geode remote `backup create` stopped at about 46%, with the server's network thread down to about 80 packets/s). Every application-space ACK walked the whole STREAM retransmit map, and for every entry recovery no longer tracked, `Recovery.getPacketDeliveryState` scanned every sent packet: millions of steps per ACK once thousands of packets were in flight. The retransmit map now keeps its packet numbers in ascending order, so an ACK visits only the entries its ranges cover plus at most the two it retransmits, oldest first, below the largest acknowledged (RFC 9002 §6.1). `getPacketDeliveryState` uses its index only. Recovery takes the ACK frame's ranges (`Recovery.onAckRangesReceivedWithEcn`) instead of at most 256 enumerated packet numbers, so an ACK covering more packets no longer leaves the rest to be declared lost and cut the congestion window. A retransmission whose send fails now stops that ACK's retransmit pass instead of re-encoding every remaining lost packet; the data stays tracked for the next ACK or PTO (SONNY-6434).
+
 ## [0.1.48] - 2026-10-28
 
 ### Fixed

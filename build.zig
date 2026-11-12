@@ -983,6 +983,7 @@ pub fn build(b: *std.Build) void {
     test_ack_path_scaling.root_module.addImport("quic_conn", quic_conn_mod);
     test_ack_path_scaling.root_module.addImport("quic_packet", quic_packet_mod);
     test_ack_path_scaling.root_module.addImport("quic_frame", quic_frame_mod);
+    test_ack_path_scaling.root_module.addImport("quic_recovery", quic_recovery_mod);
     const run_test_ack_path_scaling = b.addRunArtifact(test_ack_path_scaling);
     const ack_path_scaling_step = b.step("test-ack-path-scaling", "Test that ACK processing work is bounded independent of packets sent");
     ack_path_scaling_step.dependOn(&run_test_ack_path_scaling.step);

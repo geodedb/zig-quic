@@ -14,6 +14,7 @@ const compat = @import("compat");
 const conn_mod = @import("quic_conn");
 const packet = @import("quic_packet");
 const frame = @import("quic_frame");
+const recovery = @import("quic_recovery");
 
 const app_keys: packet.AeadKeys = .{ .key = .{0} ** 16, .iv = .{0} ** 12, .hp = .{0} ** 16 };
 
@@ -269,6 +270,105 @@ test "SONNY-6434 ACK retransmits only packet-threshold losses, oldest first" {
     try std.testing.expect(conn.app_stream_retx.contains(8));
     try std.testing.expect(conn.app_stream_retx.contains(9));
     try std.testing.expect(conn.app_stream_retx.contains(13));
+}
+
+// A send that would block must not drop lost STREAM data or skip ahead: the
+// walk stops, the entries stay tracked, and the next ACK retries them oldest
+// first.
+test "SONNY-6434 ACK-path retransmit send failure keeps lost data tracked" {
+    var allocator = std.testing.allocator;
+    const FlakySender = struct {
+        fail: bool = false,
+        sends: usize = 0,
+
+        fn send(ctx: *anyopaque, _: *conn_mod.Connection, bytes: []const u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return error.WouldBlock;
+            self.sends += 1;
+            return bytes.len;
+        }
+    };
+    var conn: conn_mod.Connection = undefined;
+    initConn(&conn, &allocator);
+    defer conn.deinit();
+    var sender: FlakySender = .{};
+    conn.setSender(&sender, FlakySender.send);
+    conn.rec.rtt.have_sample = true;
+    conn.rec.rtt.smoothed_rtt_ns = 60 * std.time.ns_per_s;
+    conn.rec.rtt.latest_rtt_ns = 60 * std.time.ns_per_s;
+    conn.rec.refreshAtomicMirrors();
+
+    var i: u64 = 0;
+    while (i < 8) : (i += 1) _ = try conn.writeStream(0, "DATA", false);
+
+    sender.fail = true;
+    conn.onAckReceivedSpace(.Application, 7, 0, &.{}, null); // 0..4 lost
+    try std.testing.expectEqual(@as(u64, 8), conn.pn_app_tx);
+    try std.testing.expectEqual(@as(usize, 7), conn.app_stream_retx.count());
+
+    sender.fail = false;
+    conn.onAckReceivedSpace(.Application, 7, 0, &.{}, null);
+    try std.testing.expectEqual(@as(u64, 10), conn.pn_app_tx);
+    try std.testing.expectEqual(@as(u64, 0), conn.app_stream_retx.get(8).?.offset);
+    try std.testing.expectEqual(@as(u64, 4), conn.app_stream_retx.get(9).?.offset);
+    for ([_]u64{ 2, 3, 4, 5, 6 }) |pn| try std.testing.expect(conn.app_stream_retx.contains(pn));
+}
+
+fn sendPackets(rec: *recovery.Recovery, count: u64) !void {
+    rec.rtt.have_sample = true;
+    rec.rtt.smoothed_rtt_ns = 60 * std.time.ns_per_s;
+    rec.rtt.latest_rtt_ns = 60 * std.time.ns_per_s;
+    const now: u64 = @intCast(compat.nanoTimestamp());
+    var pn: u64 = 0;
+    while (pn < count) : (pn += 1) try rec.onPacketSent(.Application, pn, 100, true, now);
+}
+
+// RFC 9002 §6.1.1 via the range API, on both marking strategies (probe each
+// PN for narrow ranges, test each tracked packet for wide ones), against the
+// packet-number-list API. Time threshold (§6.1.2) is held off by a long RTT.
+test "SONNY-6434 recovery ACK ranges acknowledge exactly the covered packets" {
+    const Case = struct { ranges: []const recovery.Recovery.AckedRange, pns: []const u64 };
+    const narrow: Case = .{
+        .ranges = &.{ .{ .lo = 15, .hi = 19 }, .{ .lo = 5, .hi = 9 } },
+        .pns = &.{ 19, 18, 17, 16, 15, 9, 8, 7, 6, 5 },
+    };
+    // Same packets, but the ranges also span packet numbers never sent.
+    const wide: Case = .{
+        .ranges = &.{ .{ .lo = 15, .hi = 100_000 }, .{ .lo = 5, .hi = 9 } },
+        .pns = narrow.pns,
+    };
+    for ([_]Case{ narrow, wide }) |case| {
+        var by_range = recovery.Recovery.init(std.testing.allocator);
+        defer by_range.deinit();
+        var by_pn = recovery.Recovery.init(std.testing.allocator);
+        defer by_pn.deinit();
+        try sendPackets(&by_range, 20);
+        try sendPackets(&by_pn, 20);
+        const now: u64 = @intCast(compat.nanoTimestamp());
+
+        const r = by_range.onAckRangesReceivedWithEcn(.Application, case.ranges, 0, now, null);
+        const p = by_pn.onAckReceivedWithEcn(.Application, case.pns, 0, now, null);
+        // 10 packets acked; 0..4 and 10..14 are >= 3 below largest (19): lost.
+        try std.testing.expectEqual(@as(usize, 1000), r.bytes_acked);
+        try std.testing.expectEqual(@as(usize, 1000), r.bytes_lost);
+        try std.testing.expectEqual(p.bytes_acked, r.bytes_acked);
+        try std.testing.expectEqual(p.bytes_lost, r.bytes_lost);
+        try std.testing.expectEqual(@as(usize, 0), by_range.sentLen(.Application));
+        try std.testing.expectEqual(@as(usize, 0), by_range.getBytesInFlight());
+    }
+
+    // Only the largest acknowledged: packets within kPacketThreshold of it
+    // stay in flight, older ones are lost.
+    var rec = recovery.Recovery.init(std.testing.allocator);
+    defer rec.deinit();
+    try sendPackets(&rec, 20);
+    const res = rec.onAckRangesReceivedWithEcn(.Application, &.{.{ .lo = 19, .hi = 19 }}, 0, @intCast(compat.nanoTimestamp()), null);
+    try std.testing.expectEqual(@as(usize, 100), res.bytes_acked);
+    try std.testing.expectEqual(@as(usize, 1700), res.bytes_lost);
+    try std.testing.expectEqual(.in_flight, rec.getPacketDeliveryState(.Application, 17));
+    try std.testing.expectEqual(.in_flight, rec.getPacketDeliveryState(.Application, 18));
+    try std.testing.expectEqual(.unknown, rec.getPacketDeliveryState(.Application, 16));
+    try std.testing.expectEqual(@as(usize, 200), rec.getBytesInFlight());
 }
 
 /// In-memory peer for the bulk-transfer test: captures every datagram the
