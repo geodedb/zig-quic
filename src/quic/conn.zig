@@ -847,6 +847,10 @@ pub const Connection = struct {
     // STREAM frames tracked by packet number for loss-triggered retransmission.
     app_stream_retx: std.AutoHashMap(u64, StreamTxPacket) = undefined,
     app_stream_retx_init: bool = false,
+    /// Diagnostic counter (SONNY-6434): cumulative STREAM retransmission
+    /// tracking entries examined while processing app-space ACK frames.
+    /// Lets tests bound the per-ACK work of the retransmission path.
+    ack_retx_entries_visited: u64 = 0,
     // Queue of incoming peer-initiated streams waiting to be accepted
     incoming_stream_queue: std.ArrayList(u64) = .empty,
     // CANARY: REQ=REQ-QUIC-HC-037; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PerConnectionRxWake; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -1313,6 +1317,7 @@ pub const Connection = struct {
         self.stream_txs_init = true;
         self.app_stream_retx = std.AutoHashMap(u64, StreamTxPacket).init(alloc.*);
         self.app_stream_retx_init = true;
+        self.ack_retx_entries_visited = 0;
         self.stream_send_state = .Ready;
         self.stream_recv_state = .Recv;
         self.stream_send_aborted = false;

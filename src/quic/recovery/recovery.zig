@@ -180,6 +180,9 @@ pub const Recovery = struct {
     /// RFC 9002 S7.3.2: start of the current congestion recovery period (sent_time of trigger).
     /// cwnd is only reduced once per recovery period.
     congestion_recovery_start_time: ?u64 = null,
+    /// Diagnostic counter (SONNY-6434): cumulative sent-packet entries
+    /// examined by getPacketDeliveryState(). Guarded by `mutex`.
+    delivery_lookup_entries_visited: u64 = 0,
 
     // Lock-free reader mirrors (#160). Updated with .release ordering at the
     // tail of every mutating method while the mutex is still held.
@@ -809,6 +812,7 @@ pub const Recovery = struct {
 
         if (sstate.sent_index.get(pn)) |sent_slot| {
             if (sent_slot < sstate.sent.items.len) {
+                self.delivery_lookup_entries_visited +%= 1;
                 const sp = sstate.sent.items[sent_slot];
                 if (sp.acked) return .acked;
                 if (sp.declared_lost) return .lost;
@@ -817,6 +821,7 @@ pub const Recovery = struct {
         }
 
         for (sstate.sent.items) |sp| {
+            self.delivery_lookup_entries_visited +%= 1;
             if (sp.pn != pn) continue;
             if (sp.acked) return .acked;
             if (sp.declared_lost) return .lost;
@@ -882,6 +887,14 @@ pub const Recovery = struct {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         return self.spaces[spaceIdx(space)].sent.items.len;
+    }
+
+    /// Cumulative sent-packet entries examined by getPacketDeliveryState()
+    /// (SONNY-6434 diagnostic; lets tests bound per-ACK lookup work).
+    pub fn deliveryLookupEntriesVisited(self: *Recovery) u64 {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.delivery_lookup_entries_visited;
     }
 };
 

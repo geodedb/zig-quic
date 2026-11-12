@@ -104,6 +104,7 @@ pub fn bind(comptime Connection: type) type {
             defer acked_pns.deinit(self.allocator.*);
             var it = self.app_stream_retx.iterator();
             while (it.next()) |entry| {
+                self.ack_retx_entries_visited +%= 1;
                 const pn = entry.key_ptr.*;
                 if (pnInAckedIntervals(intervals, pn)) {
                     acked_pns.append(self.allocator.*, pn) catch break;
@@ -132,6 +133,7 @@ pub fn bind(comptime Connection: type) type {
 
             var it = self.app_stream_retx.iterator();
             while (it.next()) |entry| {
+                self.ack_retx_entries_visited +%= 1;
                 const pn = entry.key_ptr.*;
                 const rec_lost = (self.rec.getPacketDeliveryState(.Application, pn) == .lost);
                 const ack_gap_lost = if (largest_acked_opt) |largest_acked|
