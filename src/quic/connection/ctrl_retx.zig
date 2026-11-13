@@ -182,6 +182,21 @@ pub fn bind(comptime Connection: type) type {
             };
         }
 
+        /// RFC 9000 §4.1/§19.13: the peer is blocked on stream `stream_id`
+        /// at `limit`. If more credit exists than it saw (the update may
+        /// have been lost or not yet sent), send the current limit now
+        /// (SONNY-6486).
+        pub fn onStreamDataBlocked(self: *Connection, stream_id: u64, limit: u64) void {
+            if (!self.streams_rx_init) return;
+            const rx = self.streams_rx.getPtr(stream_id) orelse return;
+            if (rx.state != .Recv or rx.local_max_stream_data <= limit) return;
+            var buf: [32]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            _ = (frame.Frame{ .max_stream_data = .{ .stream_id = stream_id, .max = rx.local_max_stream_data } }).write(&w) catch return;
+            self.sendControlFrames(buf[0..w.end]);
+            rx.last_sent_max_stream_data = @max(rx.last_sent_max_stream_data, rx.local_max_stream_data);
+        }
+
         pub fn deinitControlTracking(self: *Connection) void {
             const alloc = self.allocator.*;
             var it = self.ctrl_retx.valueIterator();

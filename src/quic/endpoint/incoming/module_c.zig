@@ -586,7 +586,8 @@ pub fn processShortHeaderResolved(
         );
         if (!send_immediate_ack) {
             if (conn.app_ack_delay_timer_id == 0) {
-                const delay_ms: u32 = @max(@as(u32, 1), @as(u32, conn.max_ack_delay_ms));
+                // Our own maximum ACK delay, which the peer budgets for.
+                const delay_ms: u32 = @max(@as(u32, 1), @as(u32, conn.local_max_ack_delay_ms));
                 conn.app_ack_delay_timer_id = ctx.schedule_timer_fn(conn, .AppAckDelay, delay_ms) catch 0;
             }
             return;

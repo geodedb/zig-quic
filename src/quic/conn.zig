@@ -1042,6 +1042,12 @@ pub const Connection = struct {
     transport_params_applied: bool = false,
     ack_delay_exponent: u8 = 3, // RFC 9000 default when absent
     max_ack_delay_ms: u16 = 25, // RFC 9000 default (25 ms)
+    /// Our own ACK Delay exponent and maximum ACK delay (RFC 9000 §18.2),
+    /// advertised when not the defaults. `ack_delay_exponent` and
+    /// `max_ack_delay_ms` above are the PEER's values (SONNY-6486: our ACK
+    /// Delay used to be encoded with the peer's exponent).
+    local_ack_delay_exponent: u8 = 3,
+    local_max_ack_delay_ms: u16 = 25,
     peer_max_udp_payload_size: u16 = 1200, // enforce <= path_mtu
     active_connection_id_limit: u64 = 2, // minimum permitted (RFC 9000 §18.2)
     // Count of locally issued connection IDs (includes initial our_scid as 1)
@@ -1133,9 +1139,10 @@ pub const Connection = struct {
         if (origin_ns == 0 or now_ns <= origin_ns) return 0;
         const delta_ns: u64 = now_ns - origin_ns;
         var delay_us: u64 = delta_ns / 1000;
-        const max_us: u64 = @as(u64, self.max_ack_delay_ms) * 1000;
+        const max_us: u64 = @as(u64, self.local_max_ack_delay_ms) * 1000;
         if (delay_us > max_us) delay_us = max_us;
-        const shift: u6 = @intCast(self.ack_delay_exponent);
+        // The peer decodes with the exponent WE advertise.
+        const shift: u6 = @intCast(@min(self.local_ack_delay_exponent, 20));
         return delay_us >> shift;
     }
 
@@ -1511,6 +1518,8 @@ pub const Connection = struct {
         self.transport_params_applied = false;
         self.ack_delay_exponent = 3;
         self.max_ack_delay_ms = 25;
+        self.local_ack_delay_exponent = 3;
+        self.local_max_ack_delay_ms = 25;
         self.peer_max_udp_payload_size = 1200;
         self.active_connection_id_limit = 2;
         // Initialize ACK timing
@@ -2353,6 +2362,7 @@ pub const Connection = struct {
     pub const noteControlPacket = methods_ctrl.noteControlPacket;
     pub const onAckControlFrames = methods_ctrl.onAckControlFrames;
     pub const deinitControlTracking = methods_ctrl.deinitControlTracking;
+    pub const onStreamDataBlocked = methods_ctrl.onStreamDataBlocked;
 };
 
 /// Local CID entry (minimal for now). Will be expanded with expiration/retire markers.

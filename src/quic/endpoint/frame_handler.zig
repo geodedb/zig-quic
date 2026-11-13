@@ -477,13 +477,18 @@ pub fn handleDataBlocked(ctx: *FrameContext, db: frame.DataBlocked) FrameResult 
 /// that it has data to send but is unable to do so due to stream-level
 /// flow control."
 ///
-/// NOTE: This implementation currently ignores STREAM_DATA_BLOCKED.
-/// Future enhancement: Could trigger proactive MAX_STREAM_DATA increase.
+/// The frame is ack-eliciting (RFC 9002 §2). It used to be ignored and
+/// never acknowledged, so a blocked sender whose last data packets were
+/// lost got no ACK that could reveal the loss (SONNY-6486). A frame for a
+/// stream we cannot receive on is STREAM_STATE_ERROR (§19.13); otherwise any
+/// credit the peer has not seen is sent again.
 pub fn handleStreamDataBlocked(ctx: *FrameContext, sdb: frame.StreamDataBlocked) FrameResult {
-    _ = ctx;
-    _ = sdb;
-    // No action taken - informational only
-    return .{ .saw_ack_eliciting = false };
+    const is_uni = (sdb.stream_id & 0x2) != 0;
+    if (is_uni and !ctx.conn.isPeerInitiatedStream(sdb.stream_id)) return closeStreamStateError(ctx);
+    ctx.conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    ctx.conn.onStreamDataBlocked(sdb.stream_id, sdb.limit);
+    return .{ .saw_ack_eliciting = true };
 }
 
 /// Handle PATH_CHALLENGE frame (RFC 9000 §19.17).
