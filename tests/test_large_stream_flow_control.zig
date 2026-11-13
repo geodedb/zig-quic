@@ -10,9 +10,13 @@
 //
 // This test drives a real client and server endpoint over loopback through
 // the public API: the client writes N MiB on one bidi stream with FIN, the
-// server reads it all (verifying content) and answers "OK" with FIN. The
-// throughput floor is far below a healthy Debug-build loopback transfer and
-// far above the broken rate.
+// server reads it all (verifying content) and answers "OK" with FIN. These
+// end-to-end transfers assert completion and content within a generous
+// wall-clock budget; the rate is printed but not asserted, because it is
+// set by how much CPU the runner gives the three threads (under 2-CPU
+// contention even a fixed ReleaseSafe build ran at 1.2-1.6 MiB/s). The
+// regression guard for the crawl itself is the deterministic
+// reassembly-work test below, which does not depend on timing.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -32,9 +36,9 @@ const test_alpn = [_][]const u8{"h3"};
 const SERVER_SNI = "localhost";
 const HANDSHAKE_TIMEOUT_MS: i64 = 5_000;
 const MiB: usize = 1024 * 1024;
-// Floor for a Debug build on a loaded CI runner. v0.1.49 managed about
-// 0.1 MiB/s in ReleaseSafe.
-const MIN_MIB_PER_S: f64 = 2.0;
+// Wall-clock budget: 0.25 MiB/s plus slow start. A healthy Debug run takes
+// ~4 s for 16 MiB; geode saw the crawl at ~0.1 MiB/s, which still fails.
+const BUDGET_MIB_PER_S: f64 = 0.25;
 
 var next_port = std.atomic.Value(u16).init(20700);
 
@@ -186,8 +190,7 @@ fn transfer(size: usize) !void {
     defer allocator.free(payload);
     for (payload, 0..) |*b, i| b.* = patternByte(i);
 
-    // Budget: the floor rate plus a fixed allowance for slow-start.
-    const budget_ms: i64 = @intFromFloat(@as(f64, @floatFromInt(size / MiB)) / MIN_MIB_PER_S * 1000.0 + 2000.0);
+    const budget_ms: i64 = @intFromFloat(@as(f64, @floatFromInt(size / MiB)) / BUDGET_MIB_PER_S * 1000.0 + 5000.0);
     var client_done = std.atomic.Value(bool).init(false);
     const cli_thread = try std.Thread.spawn(.{}, clientPollThread, .{ &client_ep, &client_done });
     defer {
@@ -229,9 +232,9 @@ fn transfer(size: usize) !void {
 
     const drops = udpRcvbufErrors() -| drops_before;
     const retx = conn.stream_retx_packets;
-    const ok = reply_fin and delivered == size and !corrupt.load(.acquire) and rate >= MIN_MIB_PER_S;
-    const report_fmt = "\n  SONNY-6475: {d} MiB on one stream: sent={d} delivered={d} in {d:.2}s = {d:.2} MiB/s (floor {d:.1}), blocked writes={d}, reply_fin={}, host UDP rcvbuf drops={d}, client STREAM retransmissions={d}\n";
-    const report_args = .{ size / MiB, sent, delivered, secs, rate, MIN_MIB_PER_S, blocked_writes, reply_fin, drops, retx };
+    const ok = reply_fin and delivered == size and !corrupt.load(.acquire);
+    const report_fmt = "\n  SONNY-6475: {d} MiB on one stream: sent={d} delivered={d} in {d:.2}s = {d:.2} MiB/s, blocked writes={d}, reply_fin={}, host UDP rcvbuf drops={d}, client STREAM retransmissions={d}\n";
+    const report_args = .{ size / MiB, sent, delivered, secs, rate, blocked_writes, reply_fin, drops, retx };
     if (ok) testlog.print(report_fmt, report_args) else std.debug.print(report_fmt, report_args);
 
     try testing.expect(!corrupt.load(.acquire));
@@ -239,7 +242,6 @@ fn transfer(size: usize) !void {
     try testing.expect(finished.load(.acquire));
     try testing.expect(reply_fin);
     try testing.expectEqualStrings("OK", reply[0..reply_len]);
-    try testing.expect(rate >= MIN_MIB_PER_S);
 
     _ = api.close(conn, 0, "done") catch {};
 }

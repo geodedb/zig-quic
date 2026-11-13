@@ -195,6 +195,13 @@ test "SONNY-6486 an acknowledged MAX_DATA is not sent again" {
 const skip_under_fips = build_options.fips;
 const test_alpn = [_][]const u8{"h3"};
 const MiB: usize = 1024 * 1024;
+// Wall-clock budget for the lossy-loopback tests. They finish in ~5-7 s on
+// an idle machine. Recovery from the dropped frames waits for a PTO, and
+// RFC 9002 backs the PTO off exponentially from the smoothed RTT: under
+// 2-CPU contention RTT samples reached 1.5 s and the third probe came ~12 s
+// later, so a 45 s budget failed 2 of 20 runs without any stall. A real
+// stall (frames never resent) never finishes.
+const LOSSY_BUDGET_MS: i64 = 240_000;
 var next_port = std.atomic.Value(u16).init(20900);
 
 fn nowMs() i64 {
@@ -367,7 +374,7 @@ test "SONNY-6486 lossy loopback: a transfer past the stream window survives lost
     var sent: usize = 0;
     var reply: [8]u8 = undefined;
     var fin = false;
-    const deadline = nowMs() + 45_000;
+    const deadline = nowMs() + LOSSY_BUDGET_MS;
     while (nowMs() < deadline and !fin) {
         if (sent < size) {
             const n = api.writeStream(conn, sid, payload[sent..], true) catch |err| switch (err) {
@@ -388,7 +395,7 @@ test "SONNY-6486 lossy loopback: a transfer past the stream window survives lost
             sc.mu.lockUncancelable(io);
             defer sc.mu.unlock(io);
             if (sc.streams_rx.getPtr(0)) |rx| std.debug.print("  server: consumed={d} recv_off={d} lmsd={d} last_sent={d} state={s}\n", .{ rx.bytes_consumed_total, rx.recv_off, rx.local_max_stream_data, rx.last_sent_max_stream_data, @tagName(rx.state) });
-            std.debug.print("  server: ctrl tracked={d} pto_active={} pto_count={d} inflight={d} pn_tx={d}\n", .{ sc.ctrl_retx.count(), sc.pto_app_active, sc.rec.pto_count, sc.rec.cc.bytes_in_flight, sc.pn_app_tx });
+            std.debug.print("  server: ctrl tracked={d} pto_active={} pto_count={d} inflight={d} pn_tx={d} srtt_us={d}\n", .{ sc.ctrl_retx.count(), sc.pto_app_active, sc.rec.pto_count, sc.rec.cc.bytes_in_flight, sc.pn_app_tx, sc.rec.rtt.smoothed_rtt_ns / 1000 });
         }
         conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         std.debug.print("  client: peer limit={d} retx tracked={d} retx sent={d} pto_active={} pto_count={d} inflight={d} largest_acked={?d} pn_tx={d} srtt_us={d}\n", .{ conn.peer_max_stream_data, conn.app_stream_retx.count(), conn.stream_retx_packets, conn.pto_app_active, conn.rec.pto_count, conn.rec.cc.bytes_in_flight, conn.rec.spaces[2].largest_acked, conn.pn_app_tx, conn.rec.rtt.smoothed_rtt_ns / 1000 });
@@ -447,7 +454,7 @@ test "SONNY-6486 lossy loopback: more streams than the initial limit despite los
     const exchanges: usize = 1300;
     var done: usize = 0;
     var buf: [16]u8 = undefined;
-    const deadline = nowMs() + 60_000;
+    const deadline = nowMs() + LOSSY_BUDGET_MS;
     outer: while (done < exchanges) {
         const sid = while (true) {
             if (nowMs() >= deadline) break :outer;
