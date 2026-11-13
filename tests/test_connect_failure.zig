@@ -59,6 +59,21 @@ test "dials to unusable addresses fail cleanly and the endpoint survives" {
     api.destroy(&ep, conn);
 }
 
+test "a host name that is not in /etc/hosts, or a zone id, is a clear error" {
+    // The resolver reads only /etc/hosts (no DNS) and cannot resolve IPv6
+    // zone ids; both used to fail as the generic error.InvalidAddress, the
+    // same error as a malformed address.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var c = clientCfg();
+    var ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &c);
+    defer ep.deinit();
+    try testing.expectError(error.HostNotFound, api.connect(&ep, "no-such-host.invalid:4433", "localhost"));
+    try testing.expectError(error.UnsupportedZoneId, api.connect(&ep, "[fe80::1%eth0]:4433", "localhost"));
+    // Malformed input keeps its own error.
+    try testing.expectError(error.InvalidAddress, api.connect(&ep, "127.0.0.1", "localhost"));
+    try testing.expectError(error.InvalidAddress, api.connect(&ep, "bad host!:4433", "localhost"));
+}
+
 test "allocation failure at every point of endpoint setup and dial leaves nothing behind" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var c = clientCfg();
