@@ -151,6 +151,7 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 | NEWGAP-09 | Low | conformance/code-quality | `pto.zig` `.PtoApp` branch returns "not implemented"; dead module diverges from the live app-PTO path | `src/quic/endpoint/pto.zig` | RFC 9002 §6.2.4 | **Open** |
 | NEWGAP-10 | Medium | conformance | Initial/Handshake PTO fires on every 100 ms timer wake-up regardless of its deadline, and each firing raises the backoff shared with application data | `src/quic/connection/methods_b.zig`, `src/quic/endpoint.zig` | RFC 9002 §6.2.1 | **Fixed** (v0.1.51) |
 | NEWGAP-11 | Medium | conformance | The client takes no RTT sample during the handshake: the server acknowledges its Initial and Handshake packets in separate ACK-only packets that the client never processes | `src/quic/endpoint/incoming.zig`, `src/quic/endpoint/incoming/module_b.zig` | RFC 9002 §5.1 | **Open** |
+| NEWGAP-12 | High | liveness | Under heavy loss a long transfer can stall for good: key-phase desync, PTO probes never received by the connection, accepted connection never reaching `tryAccept` | `src/quic/endpoint/incoming/module_b.zig`, `src/quic/connection/methods_b.zig`, `src/quic/endpoint.zig` | RFC 9001 §6, RFC 9002 §6.2 | **Open** |
 
 ### NEWGAP-01: Received CID transport parameters not authenticated against on-wire CIDs
 
@@ -240,6 +241,19 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 - **RFC:** RFC 9002 §5.1, §6.2.2
 - **Location:** `src/quic/endpoint/incoming.zig` (`processInitial` ACK reply), `src/quic/endpoint/incoming/module_b.zig` (Handshake ACK reply)
 - **Status:** **Open** (found with SONNY-6478, v0.1.51). The server acknowledges the client's Initial and Handshake packets in separate ACK-only packets sent after its own flight. A trace showed the client never processes an Initial or Handshake ACK (probably because they arrive after it has dropped those keys), so it confirms the handshake without an RTT sample. Its first application PTO then uses the 333 ms initial RTT, which is about 1 s (RFC 9002 §6.2.2), not a few milliseconds: on loopback, a lost first request is resent after about 1 s (`zig build test-tail-loss-pto`, "a lost request"). Fix: bundle the ACK in the server's first Initial and Handshake packets, as RFC 9000 §13.2.1 encourages.
+
+### NEWGAP-12: long transfers can stall under heavy loss
+
+- **Severity:** High
+- **Category:** liveness
+- **RFC:** RFC 9001 §6 (key update), RFC 9002 §6.2 (PTO)
+- **Location:** `src/quic/endpoint/incoming/module_b.zig` (key promotion, 16-packet old-key window), `src/quic/connection/methods_b.zig` (`maybeTriggerKeyUpdateOnSend`, every 512 packets or 1 MiB), `src/quic/endpoint.zig` (accept queue)
+- **Status:** **Open** (found with SONNY-6478, v0.1.51). On 2 CPUs shared with 16 busy loops, `zig build test-large-stream-flow-control` stalls in 1/20 (ReleaseSafe) to 10/20 (Debug) runs, and the lossy-loopback MAX_STREAM_DATA test in 1–2/20, with tens of thousands of receive-buffer drops. The failure report (`reportStall`) showed three distinct mechanisms, none in code this release changed:
+  1. **Key-phase desync.** The client sends with key phase 1 while the server is at receive phase 0. The server decrypts none of the client's last ~5,500 packets, so nothing is acknowledged again.
+  2. **Probes never reach the connection,** with no key update involved. After a 391-packet burst was lost, six consecutive client PTO probes produced no ACK, and the server's largest received packet number did not move, although the server was idle and polling every millisecond.
+  3. **Accepted connection never handed to the application.** The server acknowledged every client packet, but `tryAccept` never returned the connection, so no data was read (16 MiB test, 0 bytes delivered).
+
+  These tests could not reach this regime before v0.1.51 (a stream beyond its receive window crawled, SONNY-6475), and the application PTO used to fire every 100 ms, which masked slow recovery. Disabling automatic key updates did not remove the stalls (1 in 9 runs still stalled), so mechanism 1 is not the only cause. Each needs its own investigation; the failure report in the test prints the state needed to tell them apart.
 
 ### Second-pass additions
 
