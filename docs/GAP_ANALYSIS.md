@@ -149,6 +149,8 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 | NEWGAP-07 | Low | missing-feature | Reactive MAX_STREAMS on STREAMS_BLOCKED is log-only despite GAP-0003/#86 marked resolved | `src/quic/endpoint/frame_handler.zig` | RFC 9000 §4.6, §19.14 | **Fixed** (SONNY-6478) |
 | NEWGAP-08 | Low | missing-feature | Server never issues NEW_TOKEN for future address validation | (absent) | RFC 9000 §8.1.3 | **Open** |
 | NEWGAP-09 | Low | conformance/code-quality | `pto.zig` `.PtoApp` branch returns "not implemented"; dead module diverges from the live app-PTO path | `src/quic/endpoint/pto.zig` | RFC 9002 §6.2.4 | **Open** |
+| NEWGAP-10 | Medium | conformance | Initial/Handshake PTO fires on every 100 ms timer wake-up regardless of its deadline, and each firing raises the backoff shared with application data | `src/quic/connection/methods_b.zig`, `src/quic/endpoint.zig` | RFC 9002 §6.2.1 | **Open** |
+| NEWGAP-11 | Medium | conformance | The client takes no RTT sample during the handshake: the server acknowledges its Initial and Handshake packets in separate ACK-only packets that the client never processes | `src/quic/endpoint/incoming.zig`, `src/quic/endpoint/incoming/module_b.zig` | RFC 9002 §5.1 | **Open** |
 
 ### NEWGAP-01: Received CID transport parameters not authenticated against on-wire CIDs
 
@@ -222,6 +224,22 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 - **RFC:** RFC 9002 §6.2.4
 - **Location:** `src/quic/endpoint/pto.zig`
 - **Status:** **Open**. The `.PtoApp` branch returns "not implemented" and the dead module diverges from the live app-PTO path. App PTO IS sent via `connection/methods_b.sendPtoProbeApp`; either implement or delete the dead `pto.zig` branch to avoid a maintainer trap.
+
+### NEWGAP-10: handshake-space PTO ignores its deadline
+
+- **Severity:** Medium
+- **Category:** conformance
+- **RFC:** RFC 9002 §6.2.1
+- **Location:** `src/quic/connection/methods_b.zig` (`computeAndMaybeArmPtoInitial`, `computeAndMaybeArmPtoHandshake`), `src/quic/endpoint.zig` (`processExpiredTimers`)
+- **Status:** **Open** (found with SONNY-6478, v0.1.51). The Initial and Handshake PTO timers are capped at 100 ms and send a probe whenever they fire, without checking the backed-off deadline (the application PTO was changed to check it). A slow handshake on a starved machine sends a probe roughly every 100 ms, and each firing raises `rec.pto_count`, which the application space shares. Since v0.1.51 the backoff is reset when the spaces are discarded (RFC 9002 A.11), so this no longer stalls application data. It still wastes packets during the handshake and delays a lost handshake packet's recovery. Fix: gate the handshake-space expiries the way `appPtoDue` gates the application one.
+
+### NEWGAP-11: no RTT sample from the handshake on the client
+
+- **Severity:** Medium
+- **Category:** conformance
+- **RFC:** RFC 9002 §5.1, §6.2.2
+- **Location:** `src/quic/endpoint/incoming.zig` (`processInitial` ACK reply), `src/quic/endpoint/incoming/module_b.zig` (Handshake ACK reply)
+- **Status:** **Open** (found with SONNY-6478, v0.1.51). The server acknowledges the client's Initial and Handshake packets in separate ACK-only packets sent after its own flight. A trace showed the client never processes an Initial or Handshake ACK (probably because they arrive after it has dropped those keys), so it confirms the handshake without an RTT sample. Its first application PTO then uses the 333 ms initial RTT, which is about 1 s (RFC 9002 §6.2.2), not a few milliseconds: on loopback, a lost first request is resent after about 1 s (`zig build test-tail-loss-pto`, "a lost request"). Fix: bundle the ACK in the server's first Initial and Handshake packets, as RFC 9000 §13.2.1 encourages.
 
 ### Second-pass additions
 
