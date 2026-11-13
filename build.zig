@@ -1091,6 +1091,23 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "control_frame_retransmission")) return;
 
+    const test_tail_loss = addTst(b, testlog_mod, compat_mod, "tests/test_tail_loss_pto.zig", target, optimize);
+    test_tail_loss.root_module.addImport("quic_conn", quic_conn_mod);
+    test_tail_loss.root_module.addImport("quic_frame", quic_frame_mod);
+    test_tail_loss.root_module.addImport("quic_packet", quic_packet_mod);
+    test_tail_loss.root_module.addImport("quic_api", quic_api_mod);
+    test_tail_loss.root_module.addImport("quic_config", quic_config_mod);
+    test_tail_loss.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    test_tail_loss.root_module.addImport("test_certs", test_certs_mod);
+    test_tail_loss.root_module.addImport("quic_build_options", build_options_mod);
+    const run_test_tail_loss = b.addRunArtifact(test_tail_loss);
+    const tail_loss_step = b.step("test-tail-loss-pto", "Test that lost tail packets (no later ACK) are recovered by the PTO probe");
+    tail_loss_step.dependOn(&run_test_tail_loss.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "tail_loss_pto")) {
+        test_step.dependOn(&run_test_tail_loss.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "tail_loss_pto")) return;
+
     // SONNY-6486: STREAM_DATA_BLOCKED is ack-eliciting; ACK delay uses our
     // own exponent.
     const test_ack_frame_conf = addTst(b, testlog_mod, compat_mod, "tests/test_ack_frame_conformance.zig", target, optimize);
