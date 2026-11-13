@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- tls v0.1.26 (client chain completion from configured CAs; a double free on a failed client CertificateVerify is fixed; RFC 8446 exporter and HkdfLabel sizes) (SONNY-6457).
+- tls v0.1.27 (client chain completion from configured CAs; a double free on a failed client CertificateVerify is fixed; RFC 8446 exporter and HkdfLabel sizes) (SONNY-6457).
 
 ### Added
 
