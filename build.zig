@@ -1029,6 +1029,22 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "stream_retirement")) return;
 
+    // SONNY-6475: a single stream carrying more than the receive window must
+    // keep flowing. Keep this regression in the default test graph.
+    const test_large_stream_fc = addTst(b, testlog_mod, compat_mod, "tests/test_large_stream_flow_control.zig", target, optimize);
+    test_large_stream_fc.root_module.addImport("quic_api", quic_api_mod);
+    test_large_stream_fc.root_module.addImport("quic_config", quic_config_mod);
+    test_large_stream_fc.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    test_large_stream_fc.root_module.addImport("test_certs", test_certs_mod);
+    test_large_stream_fc.root_module.addImport("quic_build_options", build_options_mod);
+    const run_test_large_stream_fc = b.addRunArtifact(test_large_stream_fc);
+    const large_stream_fc_step = b.step("test-large-stream-flow-control", "Test that one stream carries more than the receive window at full speed");
+    large_stream_fc_step.dependOn(&run_test_large_stream_fc.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "large_stream_flow_control")) {
+        test_step.dependOn(&run_test_large_stream_fc.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "large_stream_flow_control")) return;
+
     // The native smoke lane exercises the same runtime helpers used by the
     // endpoint, recovery timers, Retry tokens, and non-FIPS crypto backend.
     const portable_runtime_test = addTst(b, testlog_mod, compat_mod, "tests/test_portable_runtime.zig", target, optimize);
