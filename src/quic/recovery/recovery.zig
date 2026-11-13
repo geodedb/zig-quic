@@ -95,6 +95,9 @@ const SpaceState = struct {
     /// one by ACK marking, loss detection, compaction and capacity
     /// enforcement. Bulk moves are not counted.
     entries_visited: u64 = 0,
+    /// Diagnostic counter (SONNY-6434 follow-up): binary-search probes made
+    /// by packet-number lookups.
+    search_probes: u64 = 0,
 
     fn init(alloc: std.mem.Allocator) SpaceState {
         return .{
@@ -107,11 +110,12 @@ const SpaceState = struct {
     }
 
     /// Index of the first entry whose packet number is >= `pn`.
-    fn lowerBound(self: *const SpaceState, pn: u64) usize {
+    fn lowerBound(self: *SpaceState, pn: u64) usize {
         const items = self.sent.items;
         var lo: usize = 0;
         var hi: usize = items.len;
         while (lo < hi) {
+            self.search_probes +%= 1;
             const mid = lo + (hi - lo) / 2;
             if (items[mid].pn < pn) lo = mid + 1 else hi = mid;
         }
@@ -119,11 +123,12 @@ const SpaceState = struct {
     }
 
     /// Index of the first entry whose packet number is > `pn`.
-    fn upperBound(self: *const SpaceState, pn: u64) usize {
+    fn upperBound(self: *SpaceState, pn: u64) usize {
         const items = self.sent.items;
         var lo: usize = 0;
         var hi: usize = items.len;
         while (lo < hi) {
+            self.search_probes +%= 1;
             const mid = lo + (hi - lo) / 2;
             if (items[mid].pn <= pn) lo = mid + 1 else hi = mid;
         }
@@ -131,7 +136,7 @@ const SpaceState = struct {
     }
 
     /// Slot of the most recently recorded entry for `pn`, if tracked.
-    fn find(self: *const SpaceState, pn: u64) ?usize {
+    fn find(self: *SpaceState, pn: u64) ?usize {
         const i = self.upperBound(pn);
         if (i == 0 or self.sent.items[i - 1].pn != pn) return null;
         return i - 1;
@@ -1038,6 +1043,15 @@ pub const Recovery = struct {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         return self.spaces[spaceIdx(space)].sent.items.len;
+    }
+
+    /// Cumulative sent-packet entries visited by ACK marking, loss detection,
+    /// compaction and capacity enforcement in `space` (SONNY-6434
+    /// diagnostic; lets tests bound amortized recovery work per packet).
+    pub fn searchProbes(self: *Recovery, space: PacketNumberSpace) u64 {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        return self.spaces[spaceIdx(space)].search_probes;
     }
 
     /// Cumulative sent-packet entries visited by ACK marking, loss detection,
