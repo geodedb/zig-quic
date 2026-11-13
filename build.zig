@@ -1122,6 +1122,17 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "connect_failure")) return;
 
+    // PEM parsing: no leak on malformed base64, key scratch zeroed.
+    const test_pem = addTst(b, testlog_mod, compat_mod, "tests/test_pem.zig", target, optimize);
+    test_pem.root_module.addImport("quic_api", quic_api_mod);
+    const run_test_pem = b.addRunArtifact(test_pem);
+    const pem_step = b.step("test-pem", "Test PEM parsing failure paths and key zeroing");
+    pem_step.dependOn(&run_test_pem.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "pem")) {
+        test_step.dependOn(&run_test_pem.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "pem")) return;
+
     // The native smoke lane exercises the same runtime helpers used by the
     // endpoint, recovery timers, Retry tokens, and non-FIPS crypto backend.
     const portable_runtime_test = addTst(b, testlog_mod, compat_mod, "tests/test_portable_runtime.zig", target, optimize);
