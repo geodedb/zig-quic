@@ -887,7 +887,8 @@ pub fn bind(comptime Connection: type) type {
 
             logger.debugPrint("[CONN-PTR-PUSH] conn=0x{x} stream_id={}\n", .{ @intFromPtr(self), stream_id });
             logger.debugPrint("[STREAM-RX] id={} off={} len={} fin={} before recv_off={} inbox_len={} bufs={}\n", .{ stream_id, offset, data.len, fin, if (self.streams_rx.getPtr(stream_id)) |sr| sr.recv_off else 0, if (self.streams_rx.getPtr(stream_id)) |sr| sr.inbox.items.len else 0, if (self.streams_rx.getPtr(stream_id)) |sr| sr.bufs.items.len else 0 });
-            if (stream_id == 0 and self.stream_recv_state == .ResetRead) return; // ignore stream 0 data after RESET_STREAM
+            // Stream 0 after RESET_STREAM is handled with every other stream
+            // below, so a final-size violation is still detected (SONNY-6486).
 
             logger.debugPrint("\n=== PUSH_STREAM_FRAME ENTRY ===\n", .{});
             logger.debugPrint("stream_id={}, offset={}, len={}, fin={}, role={}\n", .{ stream_id, offset, data.len, fin, self.role });
@@ -904,6 +905,13 @@ pub fn bind(comptime Connection: type) type {
             logger.debugPrint("Calling ensureStreamRx({})...\n", .{stream_id});
             const s = self.ensureStreamRx(stream_id);
             logger.debugPrint("After ensureStreamRx: streams_rx now has {} entries\n", .{self.streams_rx.count()});
+            // RFC 9000 §4.5: data past a known final size, or a FIN with a
+            // different one, is FINAL_SIZE_ERROR, also once the stream was
+            // reset or fully read (SONNY-6486).
+            if (s.fin_off) |known| {
+                const frame_end = std.math.add(u64, offset, @as(u64, data.len)) catch return error.FinalSizeError;
+                if (frame_end > known or (fin and frame_end != known)) return error.FinalSizeError;
+            }
             if (s.state == .ResetRead or s.state == .DataRead) return;
 
             // RFC 9000 §4.1-§4.2: enforce receive-side flow control. Without this

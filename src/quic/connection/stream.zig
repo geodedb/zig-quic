@@ -140,6 +140,8 @@ pub const StreamRx = struct {
             if (known != final_off) return error.FinalSizeError;
         }
         if (final_off < self.recv_off) return error.FinalSizeError;
+        // RFC 9000 §4.5: below data already received (SONNY-6486).
+        if (final_off < self.highest_off) return error.FinalSizeError;
         self.fin_off = final_off;
         self.refreshState();
     }
@@ -156,6 +158,9 @@ pub const StreamRx = struct {
             if (known != final_size) return error.FinalSizeError;
         }
         if (final_size < self.recv_off) return error.FinalSizeError;
+        // Below data already received, buffered or not (SONNY-6486: a final
+        // size cutting through a buffered segment was accepted).
+        if (final_size < self.highest_off) return error.FinalSizeError;
         self.fin_off = final_size;
         self.state = .ResetRead;
     }

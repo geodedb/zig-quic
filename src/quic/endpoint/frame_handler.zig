@@ -41,6 +41,15 @@ fn closeFrameEncodingError(ctx: *FrameContext) FrameResult {
 }
 
 /// Close the connection with STREAM_STATE_ERROR (0x05) and report the close.
+/// Close the connection with a transport error code and report the close.
+fn closeWithError(ctx: *FrameContext, code: u64, reason: []const u8) FrameResult {
+    ctx.conn.sendConnectionClose(code, reason) catch |err| {
+        logger.debugPrint("Failed to send CONNECTION_CLOSE ({s}): {}\n", .{ reason, err });
+        ctx.conn.markClosed();
+    };
+    return .{ .saw_close = true };
+}
+
 fn closeStreamStateError(ctx: *FrameContext) FrameResult {
     ctx.conn.sendConnectionClose(0x05, "STREAM_STATE_ERROR") catch |err| {
         logger.debugPrint("Failed to send CONNECTION_CLOSE (STREAM_STATE_ERROR): {}\n", .{err});
@@ -179,6 +188,10 @@ pub fn handleStream(
             };
             return .{ .saw_close = true };
         }
+        // RFC 9000 §4.5 / §4.6 (SONNY-6486): these used to drop the packet
+        // without an ACK or a close.
+        if (err == error.FinalSizeError) return closeWithError(ctx, 0x06, "FINAL_SIZE_ERROR");
+        if (err == error.StreamLimitExceeded) return closeWithError(ctx, 0x04, "STREAM_LIMIT_ERROR");
         return err;
     };
     logger.debugPrint("pushStreamFrame returned successfully\n", .{});
@@ -558,6 +571,7 @@ pub fn handleNewToken(
 /// We respond by marking our TX as aborted and sending RESET_STREAM.
 fn handleStopSending(ctx: *FrameContext, ss: frame.StopSending) FrameResult {
     ctx.conn.handleStopSending(ss.stream_id, ss.error_code) catch |err| {
+        if (err == error.StreamStateError) return closeStreamStateError(ctx);
         logger.warn("handleStopSending failed for stream {d}: {s}", .{ ss.stream_id, @errorName(err) });
     };
     return .{ .saw_ack_eliciting = true };
@@ -571,13 +585,10 @@ fn handleResetStreamFrame(ctx: *FrameContext, rs: frame.ResetStream) FrameResult
     // RFC 9000 §4.5 (NEW-SEC-02): an inconsistent RESET_STREAM final size is a
     // FINAL_SIZE_ERROR (0x06).
     ctx.conn.handleResetStream(rs.stream_id, rs.error_code, rs.final_size) catch |err| switch (err) {
-        error.FinalSizeError => {
-            ctx.conn.sendConnectionClose(0x06, "FINAL_SIZE_ERROR") catch |close_err| {
-                logger.debugPrint("Failed to send CONNECTION_CLOSE (FINAL_SIZE_ERROR): {}\n", .{close_err});
-                ctx.conn.markClosed();
-            };
-            return .{ .saw_close = true };
-        },
+        error.FinalSizeError => return closeWithError(ctx, 0x06, "FINAL_SIZE_ERROR"),
+        error.FlowControlError => return closeWithError(ctx, 0x03, "FLOW_CONTROL_ERROR"),
+        error.StreamLimitExceeded => return closeWithError(ctx, 0x04, "STREAM_LIMIT_ERROR"),
+        error.StreamStateError => return closeStreamStateError(ctx),
     };
     return .{ .saw_ack_eliciting = true };
 }

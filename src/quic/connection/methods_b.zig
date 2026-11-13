@@ -906,6 +906,9 @@ pub fn bind(comptime Connection: type) type {
             const tx = self.app_tx_keys.?;
             // Nothing left to stop on a retired stream (SONNY-6478).
             if (self.isStreamRetired(stream_id)) return;
+            // RFC 9000 §19.5: STOP_SENDING for a receive-only stream is
+            // STREAM_STATE_ERROR (SONNY-6486).
+            if (self.isPeerInitiatedStream(stream_id) and (stream_id & 0x2) != 0) return error.StreamStateError;
             // Mark stream as aborted for sending further STREAM frames
             if (stream_id == 0) {
                 if (!self.stream_send_state.canWrite()) return error.StreamStopped;
@@ -917,12 +920,14 @@ pub fn bind(comptime Connection: type) type {
                 }
             }
             // Use per-stream offset as final_size (not always stream 0's offset)
+            // Nothing sent on a stream without send state: final size 0 (it
+            // used to report stream 0's offset).
             const final_size: u64 = if (stream_id == 0)
                 self.stream_send_off
             else if (self.stream_txs_init and self.stream_txs.getPtr(stream_id) != null)
                 self.stream_txs.getPtr(stream_id).?.off
             else
-                self.stream_send_off;
+                0;
             // #163: stack buffer for single RESET_STREAM frame (< 40 bytes).
             var frame_buf: [64]u8 = undefined;
             var fbs = @import("compat").fixedBufWriter(&frame_buf);
@@ -952,12 +957,22 @@ pub fn bind(comptime Connection: type) type {
         /// Handle a received RESET_STREAM for RX-side teardown. Marks RX aborted, caps final size,
         /// discards any buffered segments beyond final_size, and treats the stream as finished.
         /// Process incoming RESET_STREAM updating RX state and freeing buffers.
-        pub fn handleResetStream(self: *Connection, stream_id: u64, app_error_code: u64, final_size: u64) error{FinalSizeError}!void {
+        pub fn handleResetStream(self: *Connection, stream_id: u64, app_error_code: u64, final_size: u64) error{ FinalSizeError, FlowControlError, StreamLimitExceeded, StreamStateError }!void {
             _ = app_error_code; // surfaced to app layer out of scope here
             // Frame dispatch releases mu; take it like pushStreamFrame does.
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
+            // RFC 9000 §19.4: RESET_STREAM on a send-only stream, or on a
+            // locally initiated stream not yet opened, is STREAM_STATE_ERROR;
+            // a peer stream beyond our limit is STREAM_LIMIT_ERROR (§4.6).
+            // The limit check also bounds the implicitly opened ids that
+            // admitStream records (SONNY-6486).
+            if (!self.isPeerInitiatedStream(stream_id)) {
+                if ((stream_id & 0x2) != 0) return error.StreamStateError;
+                if ((stream_id >> 2) >= self.opened_bidi) return error.StreamStateError;
+            }
+            try self.validatePeerStreamLimit(stream_id);
             // A retired stream already finished (SONNY-6478).
             if (!self.admitStream(stream_id)) return;
             // Only stream 0 supported in this slice, but apply generically.
@@ -966,6 +981,15 @@ pub fn bind(comptime Connection: type) type {
             // §4.5). A FINAL_SIZE_ERROR aborts the connection; the dispatcher
             // maps the returned error to CONNECTION_CLOSE 0x06.
             try s.recordReset(final_size);
+            // §4.5: the final size counts against flow control like data.
+            if (final_size > s.highest_off) {
+                const stream_window: u64 = if (s.initial_window_size > 0) s.initial_window_size else self.local_max_stream_data;
+                const stream_limit = @max(@max(s.local_max_stream_data, s.last_sent_max_stream_data), stream_window);
+                const delta = final_size - s.highest_off;
+                if (final_size > stream_limit or self.conn_recv_highest_total + delta > self.local_max_data) return error.FlowControlError;
+                self.conn_recv_highest_total += delta;
+                s.highest_off = final_size;
+            }
             if (stream_id == 0) {
                 self.stream_recv_aborted = true;
                 self.stream_recv_state = .ResetRead;
@@ -981,13 +1005,23 @@ pub fn bind(comptime Connection: type) type {
                     _ = s.bufs.orderedRemove(i);
                     continue;
                 }
-                // If a segment overlaps beyond final_size, trim it
+                // A segment overlapping final_size cannot pass recordReset()
+                // (final_size >= highest received). Trim defensively anyway,
+                // into an allocation of exactly the kept length: segment data
+                // is always freed with its own length (SONNY-6486: the slice
+                // used to be shortened in place, then freed short).
                 const seg_end = seg.off + @as(u64, seg.data.len);
                 if (seg_end > final_size) {
                     const keep_len: usize = @intCast(final_size - seg.off);
-                    // shrinkRetainingCapacity keeps first keep_len bytes
-                    _ = s.bufs.items[i];
-                    s.bufs.items[i].data = s.bufs.items[i].data[0..keep_len];
+                    const kept = self.allocator.dupe(u8, seg.data[0..keep_len]) catch {
+                        self.allocator.free(seg.data);
+                        s.buffered_bytes -|= seg.data.len;
+                        _ = s.bufs.orderedRemove(i);
+                        continue;
+                    };
+                    self.allocator.free(seg.data);
+                    s.buffered_bytes -|= seg.data.len - keep_len;
+                    s.bufs.items[i].data = kept;
                 }
                 i += 1;
             }
