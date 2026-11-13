@@ -359,6 +359,9 @@ pub fn handleMaxStreamData(
         if (isPeerInitiatedUniStream(ctx.conn, m.stream_id)) {
             return closeStreamStateError(ctx);
         }
+        // Credit for a retired stream is moot; do not recreate its state
+        // (SONNY-6478).
+        if (ctx.conn.isStreamRetired(m.stream_id)) return .{ .saw_ack_eliciting = true };
         // QC-05: bound pre-created TX state so a peer cannot grow stream_txs
         // without limit by advertising windows for streams we will never open.
         if (ctx.conn.stream_txs.count() >= max_pre_created_stream_tx) {
@@ -612,16 +615,13 @@ pub fn processFrame(ctx: *FrameContext, fr: frame.Frame) !FrameResult {
         // RFC 9000 §19.4: RESET_STREAM aborts the sending part of a stream.
         .stop_sending => |ss| handleStopSending(ctx, ss),
         .reset_stream => |rs| handleResetStreamFrame(ctx, rs),
-        .streams_blocked_bidi => |sb| {
-            // RFC 9000 S19.14: Peer has reached stream limit.
-            // Log for observability; reactive MAX_STREAMS increase deferred to #25.
-            _ = sb;
-            return .{ .saw_ack_eliciting = true };
-        },
-        .streams_blocked_uni => |su| {
-            // RFC 9000 S19.14: Peer has reached stream limit.
-            // Log for observability; reactive MAX_STREAMS increase deferred to #25.
-            _ = su;
+        .streams_blocked_bidi, .streams_blocked_uni => {
+            // RFC 9000 §19.14: the peer has reached its stream limit. Send any
+            // credit returned by retired streams now rather than waiting for
+            // the batch threshold (SONNY-6478).
+            ctx.conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            ctx.conn.maybeSendMaxStreams(true);
             return .{ .saw_ack_eliciting = true };
         },
         // PADDING (RFC 9000 §19.1): no-op by definition.

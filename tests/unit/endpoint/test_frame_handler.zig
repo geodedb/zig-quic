@@ -56,6 +56,18 @@ fn createTestConnection() !*conn_mod.Connection {
     conn.peer_max_stream_data = 0;
     conn.peer_max_streams_bidi = 0;
     conn.peer_max_streams_uni = 0;
+    // Stream-count and retirement bookkeeping (SONNY-6478): handlers check
+    // whether a stream id is retired before creating state for it.
+    conn.opened_bidi = 0;
+    conn.opened_uni = 0;
+    conn.local_max_streams_bidi = 1000;
+    conn.local_max_streams_uni = 1000;
+    conn.last_sent_max_streams_bidi = 0;
+    conn.last_sent_max_streams_uni = 0;
+    conn.peer_stream_next = .{ 0, 0 };
+    conn.peer_streams_retired = .{ 0, 0 };
+    conn.peer_stream_gaps = .empty;
+    conn.streams_retired = 0;
     conn.pn_app_tx = 0;
     conn.tx_key_phase = false;
     conn.app_tx_keys = null;
@@ -87,6 +99,7 @@ fn createTestConnection() !*conn_mod.Connection {
 
 // Test helper: Cleanup test connection
 fn destroyTestConnection(conn: *conn_mod.Connection) void {
+    conn.peer_stream_gaps.deinit(test_allocator);
     conn.initial_token.deinit(test_allocator);
     conn.reset_tokens.deinit(test_allocator);
     // Clean up datagram inbox

@@ -80,6 +80,10 @@ const SpaceState = struct {
     allocator: std.mem.Allocator,
     largest_acked: ?u64 = null,
     loss_time_ns: ?u64 = null,
+    /// Send time of the most recent ack-eliciting packet in this space
+    /// (RFC 9002 Appendix A.3 time_of_last_ack_eliciting_packet), the base
+    /// of the PTO deadline.
+    last_ack_eliciting_sent_ns: ?u64 = null,
     // Last observed ECN counters from peer's ACK_ECN for this space
     ecn_last: frame.EcnCounts = .{ .ect0 = 0, .ect1 = 0, .ce = 0 },
     ecn_seen_any: bool = false,
@@ -366,6 +370,7 @@ pub const Recovery = struct {
         // O(n^2) cumulative cost. Tracking only ack-eliciting packets keeps
         // `sent` bounded by the in-flight window.
         if (ack_eliciting) {
+            self.spaces[idx].last_ack_eliciting_sent_ns = now_ns;
             try self.spaces[idx].record(.{ .pn = pn, .time_ns = now_ns, .size = bytes, .ack_eliciting = ack_eliciting });
             // Hard capacity cap. ACK and loss processing compact acked and
             // lost entries away before returning, so every entry here is
@@ -988,6 +993,26 @@ pub const Recovery = struct {
         const cur = self.spaces[idx].loss_time_ns;
         if (cur == null or deadline < cur.?) self.spaces[idx].loss_time_ns = deadline;
         return deadline;
+    }
+
+    /// RFC 9002 §6.2.1 / Appendix A.8 PTO deadline for `space`: the send
+    /// time of the most recent ack-eliciting packet plus the PTO period with
+    /// exponential backoff. Null when no ack-eliciting packet is in flight,
+    /// in which case the PTO timer must not be set.
+    pub fn ptoDeadlineNs(self: *Recovery, space: PacketNumberSpace) ?u64 {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        const sstate = &self.spaces[spaceIdx(space)];
+        var any_in_flight = false;
+        for (sstate.sent.items) |sp| {
+            if (sp.ack_eliciting and !sp.acked and !sp.declared_lost) {
+                any_in_flight = true;
+                break;
+            }
+        }
+        if (!any_in_flight) return null;
+        const base = sstate.last_ack_eliciting_sent_ns orelse return null;
+        return deadlineAfter(base, self.rtt.computePtoNsWithBackoff(self.pto_count, self.timer_granularity_ns));
     }
 
     pub const PacketDeliveryState = enum {

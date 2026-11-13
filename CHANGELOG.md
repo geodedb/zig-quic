@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Long-lived connections no longer slow down with every request or keep sending when idle. On v0.1.49, 1100 sequential request/response streams on one loopback connection went from ~14 ms to ~490 ms per exchange and timed out at the 262nd, and the idle connection sent ~4500 packets/s in each direction. Three defects (SONNY-6478):
+  - Every received datagram with an ECN mark, which is nearly all of them, owed an ACK, including datagrams carrying only an ACK, so two endpoints exchanged ACK-only packets forever, one more exchange per request. An ECN mark now only updates the counts reported in the next ACK; RFC 9000 §13.2.1 forbids answering a non-ack-eliciting packet with one.
+  - The Application PTO timer is armed once and not moved on each send or ACK, and on expiry it always sent a probe, even with everything acknowledged. Each probe re-armed it, so an idle connection sent a PING (or the oldest tracked STREAM data) every PTO forever. On expiry the PTO is now checked against its RFC 9002 §6.2.1 deadline, the send time of the most recent ack-eliciting packet plus the backed-off PTO (`Recovery.ptoDeadlineNs`); a timer that is early is re-armed and one with nothing in flight is dropped. Lost STREAM data waiting for retransmission is still probed for. A peer that does not send `max_ack_delay` now gets the RFC 9000 §18.2 default of 25 ms in the PTO, so a request whose ACK the server delays is no longer resent.
+  - Stream state was never released. A stream is now retired once both directions are finished (RFC 9000 §3: all data and the FIN acknowledged or the stream reset, and everything read or the stream reset); `closeStream`'s FIN is tracked and retransmitted like data. A retired peer-initiated stream returns stream-count credit (RFC 9000 §4.6), so a connection is no longer limited to 1000 streams in its lifetime: MAX_STREAMS is sent once half of the initial limit has been returned and immediately on STREAMS_BLOCKED. Late frames for a retired stream are ignored, `readStream` returns 0 and `isStreamFinished` true for it, and writes fail with `StreamStopped`. Applications need not call `teardownStream`.
+
 ## [0.1.50] - 2026-11-13
 
 ### Changed

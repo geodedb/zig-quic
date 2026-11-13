@@ -1020,6 +1020,7 @@ pub fn build(b: *std.Build) void {
     test_stream_retirement.root_module.addImport("quic_endpoint", quic_endpoint_mod);
     test_stream_retirement.root_module.addImport("test_certs", test_certs_mod);
     test_stream_retirement.root_module.addImport("quic_build_options", build_options_mod);
+    test_stream_retirement.root_module.addImport("quic_conn", quic_conn_mod);
     const run_test_stream_retirement = b.addRunArtifact(test_stream_retirement);
     const stream_retirement_step = b.step("test-stream-retirement", "Test that completed streams are retired and never resent on a long-lived connection");
     stream_retirement_step.dependOn(&run_test_stream_retirement.step);

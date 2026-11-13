@@ -917,7 +917,18 @@ pub const Connection = struct {
     local_max_streams_bidi: u64 = 1000,
     local_max_streams_uni: u64 = 1000,
     last_sent_max_streams_bidi: u64 = 0,
+    last_sent_max_streams_uni: u64 = 0,
     opened_uni: u64 = 0,
+    /// Stream retirement (SONNY-6478, see connection/stream_retire.zig).
+    /// Per direction (bidi, uni): one past the highest peer-initiated stream
+    /// number seen, and peer-initiated streams retired so far.
+    peer_stream_next: [2]u64 = .{ 0, 0 },
+    peer_streams_retired: [2]u64 = .{ 0, 0 },
+    /// Peer-initiated stream ids opened implicitly (RFC 9000 §3.2) by a
+    /// higher-numbered stream and not used yet.
+    peer_stream_gaps: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Diagnostic counter: streams whose state has been released.
+    streams_retired: u64 = 0,
     conn_send_off: u64 = 0,
     conn_recv_total: u64 = 0,
     // RFC 9000 §4.1 connection-level receive flow control (QC-01): running sum
@@ -1175,11 +1186,11 @@ pub const Connection = struct {
 
     /// Return true when the receive side of the stream has reached FIN.
     pub fn isStreamFinished(self: *Connection, id: u64) bool {
-        if (!self.streams_rx_init) return false;
-        if (self.streams_rx.getPtr(id)) |rx| {
-            return rx.isFinished();
+        if (self.streams_rx_init) {
+            if (self.streams_rx.getPtr(id)) |rx| return rx.isFinished();
         }
-        return false;
+        // A retired stream was read to its end (SONNY-6478).
+        return self.isStreamRetired(id);
     }
 
     /// Mark stream for deferred MAX_STREAM_DATA emission without scanning all streams.
@@ -1402,6 +1413,11 @@ pub const Connection = struct {
         self.last_sent_max_stream_data = 0;
         self.last_sent_max_data = 0;
         self.last_sent_max_streams_bidi = 0;
+        self.last_sent_max_streams_uni = 0;
+        self.peer_stream_next = .{ 0, 0 };
+        self.peer_streams_retired = .{ 0, 0 };
+        self.peer_stream_gaps = .empty;
+        self.streams_retired = 0;
         self.tx_sent_bytes_since_key = 0;
         self.handshake_done_sent = false;
         self.handshake_done_seen = false;
@@ -1655,6 +1671,7 @@ pub const Connection = struct {
             self.streams_rx.deinit();
         }
         if (self.stream_txs_init) self.stream_txs.deinit();
+        self.peer_stream_gaps.deinit(self.allocator.*);
         if (self.app_stream_retx_init) {
             var retx_it = self.app_stream_retx.iterator();
             while (retx_it.next()) |entry| {
@@ -1966,9 +1983,13 @@ pub const Connection = struct {
             else => {},
         }
         if (b != 0) ctr.seen_any = true;
-        if (space == .Application and b != 0) {
-            self.ecn_app_ack_pending = true;
-        }
+        // The counts ride in the next ACK this endpoint owes. A mark alone
+        // does not owe an ACK: almost every datagram is ECT-marked, including
+        // ACK-only ones, and answering those with an ACK made two endpoints
+        // exchange ACKs forever (RFC 9000 §13.2.1: a non-ack-eliciting packet
+        // MUST NOT be sent in response to a non-ack-eliciting packet;
+        // SONNY-6478). `ecn_app_ack_pending` is only set when an ACK owed for
+        // an ack-eliciting packet could not be sent.
     }
 
     /// Return ECN counts for ACK_ECN emission in the given PN space if any ECN
@@ -2194,6 +2215,7 @@ pub const Connection = struct {
     const methods_a = @import("connection/methods_a.zig").bind(@This());
     const methods_b = @import("connection/methods_b.zig").bind(@This());
     const methods_c = @import("connection/methods_c.zig").bind(@This());
+    const methods_retire = @import("connection/stream_retire.zig").bind(@This());
 
     pub const storeNegotiatedAlpn = methods_a.storeNegotiatedAlpn;
     pub const storePeerTransportParams = methods_a.storePeerTransportParams;
@@ -2268,6 +2290,7 @@ pub const Connection = struct {
     pub const cancelPtoHandshake = methods_b.cancelPtoHandshake;
     pub const cancelPtoApp = methods_b.cancelPtoApp;
     pub const computeAndMaybeArmPto = methods_b.computeAndMaybeArmPto;
+    pub const appPtoDue = methods_b.appPtoDue;
     pub const pmtudStart = methods_b.pmtudStart;
     pub const pmtudArm = methods_b.pmtudArm;
     pub const pmtudOnTimer = methods_b.pmtudOnTimer;
@@ -2312,6 +2335,14 @@ pub const Connection = struct {
     pub const onRetireConnectionId = methods_c.onRetireConnectionId;
     pub const acquireLocalCid = methods_c.acquireLocalCid;
     pub const issueNewConnectionIdRotating = methods_c.issueNewConnectionIdRotating;
+
+    pub const isStreamRetired = methods_retire.isStreamRetired;
+    pub const admitStream = methods_retire.admitStream;
+    pub const maybeRetireStream = methods_retire.maybeRetireStream;
+    pub const releaseStreamState = methods_retire.releaseStreamState;
+    pub const noteStreamPacketTracked = methods_retire.noteStreamPacketTracked;
+    pub const noteStreamPacketReleased = methods_retire.noteStreamPacketReleased;
+    pub const maybeSendMaxStreams = methods_retire.maybeSendMaxStreams;
 };
 
 /// Local CID entry (minimal for now). Will be expanded with expiration/retire markers.

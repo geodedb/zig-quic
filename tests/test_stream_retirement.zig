@@ -30,6 +30,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
+const testlog = @import("testlog");
 const api = @import("quic_api");
 const cfg = @import("quic_config");
 const endpoint_mod = @import("quic_endpoint");
@@ -259,7 +260,7 @@ test "SONNY-6478 completed streams are retired, never resent, and stay fast on a
             break;
         }
         if (i % 100 == 0 and i > 0) {
-            std.debug.print("  exchange {d}: last latency {d}us\n", .{ i, latencies[i - 1] / 1000 });
+            testlog.print("  exchange {d}: last latency {d}us\n", .{ i, latencies[i - 1] / 1000 });
         }
         const t0 = nowNs();
         const deadline = @min(nowMs() + EXCHANGE_TIMEOUT_MS, run_deadline);
@@ -343,24 +344,31 @@ test "SONNY-6478 completed streams are retired, never resent, and stay fast on a
         last_med = median(&last);
     }
 
-    std.debug.print(
-        "\n  SONNY-6478: exchanges={d}/{d} failure={s}\n" ++
-            "  latency median first{d}={d}us last{d}={d}us\n" ++
-            "  idle {d}ms: packets sent client={d} server={d}\n" ++
-            "  STREAM retransmissions: client={d} server={d}; still tracked: client={d} server={d}\n" ++
-            "  stream state: client rx={d} tx={d}; server rx={d} tx={d}\n",
-        .{
-            done_exchanges,                             EXCHANGES,
-            failure orelse "none",                      WINDOW,
-            first_med / 1000,                           WINDOW,
-            last_med / 1000,                            IDLE_MS,
-            cli_after.pn_app_tx - cli_before.pn_app_tx, srv_after.pn_app_tx - srv_before.pn_app_tx,
-            cli_after.stream_retx_packets,              srv_after.stream_retx_packets,
-            cli_after.retx_tracked,                     srv_after.retx_tracked,
-            cli_after.streams_rx,                       cli_after.stream_txs,
-            srv_after.streams_rx,                       srv_after.stream_txs,
-        },
-    );
+    const report_fmt = "\n  SONNY-6478: exchanges={d}/{d} failure={s}\n" ++
+        "  latency median first{d}={d}us last{d}={d}us\n" ++
+        "  idle {d}ms: packets sent client={d} server={d}\n" ++
+        "  STREAM retransmissions: client={d} server={d}; still tracked: client={d} server={d}\n" ++
+        "  stream state: client rx={d} tx={d}; server rx={d} tx={d}\n";
+    const report_args = .{
+        done_exchanges,                             EXCHANGES,
+        failure orelse "none",                      WINDOW,
+        first_med / 1000,                           WINDOW,
+        last_med / 1000,                            IDLE_MS,
+        cli_after.pn_app_tx - cli_before.pn_app_tx, srv_after.pn_app_tx - srv_before.pn_app_tx,
+        cli_after.stream_retx_packets,              srv_after.stream_retx_packets,
+        cli_after.retx_tracked,                     srv_after.retx_tracked,
+        cli_after.streams_rx,                       cli_after.stream_txs,
+        srv_after.streams_rx,                       srv_after.stream_txs,
+    };
+
+    const all_ok = failure == null and done_exchanges == EXCHANGES and
+        cli_after.retx_tracked == 0 and srv_after.retx_tracked == 0 and idle_packets <= 4 and
+        last_med <= 3 * first_med + 2 * std.time.ns_per_ms and
+        cli_after.stream_retx_packets == cli_before.stream_retx_packets and
+        srv_after.stream_retx_packets == srv_before.stream_retx_packets and
+        cli_after.stream_retx_packets + srv_after.stream_retx_packets <= EXCHANGES / 50 and
+        cli_after.streams_rx + cli_after.stream_txs <= 4 and srv_after.streams_rx + srv_after.stream_txs <= 4;
+    if (all_ok) testlog.print(report_fmt, report_args) else std.debug.print(report_fmt, report_args);
 
     // (d) more streams than initial_max_streams_bidi complete.
     try testing.expect(failure == null);
@@ -372,6 +380,9 @@ test "SONNY-6478 completed streams are retired, never resent, and stay fast on a
     try testing.expectEqual(@as(usize, 0), srv_after.retx_tracked);
     try testing.expectEqual(srv_before.stream_retx_packets, srv_after.stream_retx_packets);
     try testing.expectEqual(cli_before.stream_retx_packets, cli_after.stream_retx_packets);
+    // Over the whole run only a PTO after a scheduler stall may resend
+    // (v0.1.49: ~500 per side).
+    try testing.expect(cli_after.stream_retx_packets + srv_after.stream_retx_packets <= EXCHANGES / 50);
 
     // (b) idle connection: at most a handful of ACK-only packets.
     try testing.expect(idle_packets <= 4);
@@ -386,4 +397,109 @@ test "SONNY-6478 completed streams are retired, never resent, and stay fast on a
 
     _ = api.close(conn, 0, "done") catch {};
     _ = client_ep.pollWithStats(1) catch {};
+}
+
+const conn_mod = @import("quic_conn");
+
+fn readyServerConn(conn: *conn_mod.Connection, alloc: *std.mem.Allocator) void {
+    conn.init(alloc, .Server, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
+    conn.app_tx_keys = .{ .key = .{0} ** 16, .iv = .{0} ** 12, .hp = .{0} ** 16 };
+    conn.peer_finished_verified = true;
+    conn.address_validated = true;
+    conn.peer_initial_scid.len = 4;
+    @memcpy(conn.peer_initial_scid.bytes[0..4], "PEER");
+}
+
+/// Acknowledge every packet the connection has sent so far.
+fn ackAll(conn: *conn_mod.Connection) void {
+    const largest = conn.pn_app_tx - 1;
+    conn.onAckReceived(largest, largest, &.{});
+}
+
+test "SONNY-6478 a finished peer stream is retired, returns stream credit and ignores late frames" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    readyServerConn(&conn, &alloc);
+    defer conn.deinit();
+
+    const sid: u64 = 4; // client-initiated bidi
+    const limit_before = conn.local_max_streams_bidi;
+
+    try conn.pushStreamFrame(sid, 0, "request", true);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqual(@as(usize, 7), try conn.readStream(sid, &buf));
+    // Receive side done (Data Read), send side not started: still open.
+    try testing.expect(!conn.isStreamRetired(sid));
+
+    try testing.expectEqual(@as(usize, 8), try conn.writeStream(sid, "response", true));
+    // FIN sent but not acknowledged yet (Data Sent, not Data Recvd).
+    try testing.expect(!conn.isStreamRetired(sid));
+    try testing.expect(conn.stream_txs.contains(sid));
+
+    ackAll(&conn);
+    try testing.expect(conn.isStreamRetired(sid));
+    try testing.expect(!conn.streams_rx.contains(sid));
+    try testing.expect(!conn.stream_txs.contains(sid));
+    try testing.expectEqual(limit_before + 1, conn.local_max_streams_bidi);
+    try testing.expectEqual(@as(usize, 0), conn.app_stream_retx.count());
+
+    // A late retransmission of the request must not resurrect the stream.
+    try conn.pushStreamFrame(sid, 0, "request", true);
+    try testing.expect(!conn.streams_rx.contains(sid));
+    try testing.expect(!conn.hasIncomingStreams() or (conn.acceptStream() catch null) == null);
+
+    // The application sees the end of the stream, and cannot write again.
+    try testing.expectEqual(@as(usize, 0), try conn.readStream(sid, &buf));
+    try testing.expect(conn.isStreamFinished(sid));
+    try testing.expectError(error.StreamStopped, conn.writeStream(sid, "more", false));
+    try testing.expectError(error.StreamStopped, conn.closeStream(sid, 0));
+}
+
+test "SONNY-6478 streams opened implicitly by a higher stream are not mistaken for retired ones" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    readyServerConn(&conn, &alloc);
+    defer conn.deinit();
+
+    // Stream 12 arrives first and implicitly opens 0, 4 and 8 (RFC 9000 §3.2).
+    try conn.pushStreamFrame(12, 0, "c", true);
+    try testing.expect(!conn.isStreamRetired(8));
+    try conn.pushStreamFrame(8, 0, "b", true);
+    try testing.expect(conn.streams_rx.contains(8));
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), try conn.readStream(8, &buf));
+    try testing.expectEqual(@as(u8, 'b'), buf[0]);
+    // Unused implicitly opened streams stay usable.
+    try testing.expect(!conn.isStreamRetired(4));
+}
+
+test "SONNY-6478 a closed local stream is retired once its FIN is acknowledged and the response read" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    conn.init(&alloc, .Client, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
+    defer conn.deinit();
+    conn.app_tx_keys = .{ .key = .{0} ** 16, .iv = .{0} ** 12, .hp = .{0} ** 16 };
+    conn.peer_finished_verified = true;
+    conn.address_validated = true;
+    conn.peer_initial_scid.len = 4;
+    @memcpy(conn.peer_initial_scid.bytes[0..4], "PEER");
+
+    _ = try conn.openStream(true); // stream 0 (legacy single-stream fields)
+    const sid = try conn.openStream(true);
+    try testing.expectEqual(@as(u64, 4), sid);
+    try testing.expectEqual(@as(usize, 3), try conn.writeStream(sid, "req", false));
+    // closeStream's FIN is tracked like data: retransmitted if lost.
+    try conn.closeStream(sid, 0);
+    try testing.expectEqual(@as(usize, 2), conn.app_stream_retx.count());
+
+    try conn.pushStreamFrame(sid, 0, "resp", true);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), try conn.readStream(sid, &buf));
+    try testing.expect(!conn.isStreamRetired(sid)); // FIN not acknowledged yet
+
+    ackAll(&conn);
+    try testing.expect(conn.isStreamRetired(sid));
+    try testing.expectEqual(@as(usize, 0), try conn.readStream(sid, &buf));
+    // Retiring a locally initiated stream returns no credit to the peer.
+    try testing.expectEqual(@as(u64, 1000), conn.local_max_streams_bidi);
 }

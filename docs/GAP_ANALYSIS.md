@@ -146,7 +146,7 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 | NEWGAP-04 | Medium | conformance | Unknown/malformed frames in Initial space silently dropped instead of FRAME_ENCODING_ERROR | `src/quic/endpoint/incoming.zig` | RFC 9000 §12.4 | **Fixed** (commit `2047925`) |
 | NEWGAP-05 | Medium | missing-feature | Server `preferred_address` parsed to raw bytes only; never structurally parsed or migrated to | `src/quic/transport_params.zig` | RFC 9000 §9.6 | **Open** |
 | NEWGAP-06 | Medium | conformance | ECN validation failure does not disable ECN for the path; no ECT-acked vs counter cross-check | `src/quic/recovery/recovery.zig` | RFC 9000 §13.4.2.1 | **Open** |
-| NEWGAP-07 | Low | missing-feature | Reactive MAX_STREAMS on STREAMS_BLOCKED is log-only despite GAP-0003/#86 marked resolved | `src/quic/endpoint/frame_handler.zig` | RFC 9000 §4.6, §19.14 | **Open** |
+| NEWGAP-07 | Low | missing-feature | Reactive MAX_STREAMS on STREAMS_BLOCKED is log-only despite GAP-0003/#86 marked resolved | `src/quic/endpoint/frame_handler.zig` | RFC 9000 §4.6, §19.14 | **Fixed** (SONNY-6478) |
 | NEWGAP-08 | Low | missing-feature | Server never issues NEW_TOKEN for future address validation | (absent) | RFC 9000 §8.1.3 | **Open** |
 | NEWGAP-09 | Low | conformance/code-quality | `pto.zig` `.PtoApp` branch returns "not implemented"; dead module diverges from the live app-PTO path | `src/quic/endpoint/pto.zig` | RFC 9002 §6.2.4 | **Open** |
 
@@ -205,7 +205,7 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 - **Category:** missing-feature
 - **RFC:** RFC 9000 §4.6, §19.14
 - **Location:** `src/quic/endpoint/frame_handler.zig`
-- **Status:** **Open**. Reactive MAX_STREAMS issuance on STREAMS_BLOCKED is log-only despite GAP-0003/#86 being marked resolved. Either implement the reactive grant or correct the GAP-0003 resolution note (tracking-accuracy issue).
+- **Status:** **Fixed** (SONNY-6478). Completed streams are retired (`src/quic/connection/stream_retire.zig`) and each retired peer-initiated stream returns one unit of stream-count credit. MAX_STREAMS goes out once half the initial limit has been returned, with other flow-control frames, and immediately on STREAMS_BLOCKED. Covered by `zig build test-stream-retirement`.
 
 ### NEWGAP-08: Server never issues NEW_TOKEN for future address validation
 

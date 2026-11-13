@@ -434,6 +434,7 @@ pub fn generateAndSendAck(
 
                     var sent_max_data: ?u64 = null;
                     var sent_max_streams_bidi: ?u64 = null;
+                    var sent_max_streams_uni: ?u64 = null;
                     const pending_new_cid_before = conn.pending_new_cid;
 
                     if (conn.local_max_data > conn.last_sent_max_data) {
@@ -448,6 +449,12 @@ pub fn generateAndSendAck(
                             logger.err("MAX_STREAMS_BIDI frame write failed: {s}", .{@errorName(err)});
                         };
                         sent_max_streams_bidi = conn.local_max_streams_bidi;
+                    }
+                    if (conn.local_max_streams_uni > conn.last_sent_max_streams_uni) {
+                        _ = (frame.Frame{ .max_streams_uni = .{ .max = conn.local_max_streams_uni } }).write(w) catch |err| {
+                            logger.err("MAX_STREAMS_UNI frame write failed: {s}", .{@errorName(err)});
+                        };
+                        sent_max_streams_uni = conn.local_max_streams_uni;
                     }
 
                     // Append pending NEW_CONNECTION_ID frames
@@ -504,6 +511,7 @@ pub fn generateAndSendAck(
                         if (sent_ok) {
                             if (sent_max_data) |value| conn.last_sent_max_data = value;
                             if (sent_max_streams_bidi) |value| conn.last_sent_max_streams_bidi = value;
+                            if (sent_max_streams_uni) |value| conn.last_sent_max_streams_uni = value;
                         } else {
                             conn.pending_new_cid = pending_new_cid_before;
                         }

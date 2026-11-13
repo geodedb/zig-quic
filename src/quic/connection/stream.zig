@@ -228,6 +228,19 @@ pub const StreamTx = struct {
     aborted: bool = false,
     // PHASE 42 PART 10: Per-stream send-side flow control (RFC 9000 §4.2)
     peer_max_stream_data: u64 = 0, // Peer's receive window limit for this stream
+    /// Packets carrying this stream's STREAM frames that are tracked for
+    /// retransmission and not yet acknowledged. With the FIN sent, zero means
+    /// the peer has everything: RFC 9000 §3.1 "Data Recvd" (SONNY-6478).
+    retx_outstanding: u32 = 0,
+
+    /// RFC 9000 §3.1: the send side needs no more state once all data and
+    /// the FIN are acknowledged ("Data Recvd") or the stream was reset.
+    /// RESET_STREAM is not tracked for acknowledgement, so "Reset Sent"
+    /// counts as terminal.
+    pub fn sendTerminal(self: *const StreamTx) bool {
+        if (self.aborted) return true;
+        return self.fin_sent and self.retx_outstanding == 0;
+    }
 
     pub fn canWrite(self: *const StreamTx) !void {
         if (!self.state.canWrite()) return error.StreamStopped;
