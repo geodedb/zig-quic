@@ -68,6 +68,13 @@ pub fn endpointDeinit(ep: *QuicEndpoint) void {
 /// RFC 9000 §7.2 requires clients to send an Initial probe sized to the path MTU.
 /// We satisfy this by immediately calling `clientSendInitialProbe`, which pads to
 /// 1200 bytes per §14.1 before any handshake data is exchanged.
+///
+/// `server_addr` is "host:port" ("[v6]:port" for IPv6). Host names are looked
+/// up in /etc/hosts only: there is no DNS resolution, and IPv6 zone ids are
+/// not supported. An unlisted name fails with `error.HostNotFound`, a zone id
+/// with `error.UnsupportedZoneId`, malformed input with `error.InvalidAddress`
+/// (see `endpoint/utils.zig` `resolveAny`). Resolve names yourself and pass a
+/// numeric address when DNS is needed.
 pub fn connect(ep: *QuicEndpoint, server_addr: []const u8, server_name: []const u8) !*Connection {
     const conn = try ep.connectClient(server_addr);
     errdefer {
