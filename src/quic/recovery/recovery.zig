@@ -541,6 +541,11 @@ pub const Recovery = struct {
 
         // Entries compaction must examine; the full scans below may touch any.
         var compact_len: usize = sstate.sent.items.len;
+        // RFC 9002 §7.6.2 run of lost packets, tracked inside the send-order
+        // walk below (see persistentCongestion() for the rule).
+        const pc_period = mulSaturating(self.rtt.computePtoNsWithBackoff(0, self.timer_granularity_ns), @intCast(self.k_pc_threshold));
+        var pc_found = false;
+        var pc_run_start_ns: ?u64 = null;
 
         // Count unprocessed packets to decide parallel vs sequential
         var unprocessed_count: usize = 0;
@@ -557,7 +562,13 @@ pub const Recovery = struct {
             while (i < sstate.sent.items.len) : (i += 1) {
                 const sp = &sstate.sent.items[i];
                 sstate.entries_visited +%= 1;
-                if (sp.acked or sp.declared_lost) continue;
+                if (sp.acked) {
+                    // An acknowledged packet between two lost ones rules
+                    // them out as one persistent-congestion run.
+                    pc_run_start_ns = null;
+                    continue;
+                }
+                if (sp.declared_lost) continue;
                 // RFC 9002 §6.1: only a packet sent before an acknowledged
                 // one can be lost, so the walk ends at the largest
                 // acknowledged; packets above it are left to the PTO.
@@ -579,8 +590,17 @@ pub const Recovery = struct {
                 bytes_lost = addSaturatingUsize(bytes_lost, sp.size);
                 if (pkt_lost) pkt_threshold_lost_count += 1;
                 if (time_lost) time_threshold_lost_count += 1;
-                if (first_lost_time == null or sp.time_ns < first_lost_time.?) first_lost_time = sp.time_ns;
                 if (last_lost_time == null or sp.time_ns > last_lost_time.?) last_lost_time = sp.time_ns;
+                if (!pc_found) {
+                    const above_prev = if (prev_largest_acked) |prev| sp.pn > prev else true;
+                    if (!above_prev) {
+                        pc_run_start_ns = null;
+                    } else {
+                        const start = pc_run_start_ns orelse sp.time_ns;
+                        pc_run_start_ns = start;
+                        if (elapsedSince(sp.time_ns, start) >= pc_period) pc_found = true;
+                    }
+                }
                 if (pkt_lost) {
                     logger.debugPrint("[P42-22-LOSS-PKT] space={s} pn={d} largest_acked={d} gap={d} threshold={d} bytes={d}\n", .{
                         @tagName(space),                                                                              sp.pn,                      sstate.largest_acked orelse 0,
@@ -730,7 +750,8 @@ pub const Recovery = struct {
 
         // RFC 9002 §7.6.2, decided before compaction drops the acknowledged
         // and lost entries it needs.
-        const persistent = bytes_lost > 0 and self.persistentCongestion(sstate, compact_len, prev_largest_acked);
+        const persistent = bytes_lost > 0 and
+            (if (sstate.in_send_order) pc_found else self.persistentCongestion(sstate, compact_len, prev_largest_acked));
 
         // Compact: remove fully-processed entries (acked or declared_lost)
         sstate.compactHead(compact_len);
