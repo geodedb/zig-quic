@@ -9,46 +9,6 @@ const std = @import("std");
 const testing = std.testing;
 const pem = @import("quic_api").pem;
 
-/// Wraps an allocator; while `checking` is set, every buffer freed must be
-/// all zero bytes (no key material left in freed memory).
-const ZeroCheck = struct {
-    child: std.mem.Allocator,
-    checking: bool = false,
-    nonzero_frees: usize = 0,
-
-    fn allocator(self: *ZeroCheck) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *ZeroCheck = @ptrCast(@alignCast(ctx));
-        return self.child.rawAlloc(len, a, ra);
-    }
-
-    fn resize(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const self: *ZeroCheck = @ptrCast(@alignCast(ctx));
-        return self.child.rawResize(mem, a, new_len, ra);
-    }
-
-    fn remap(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const self: *ZeroCheck = @ptrCast(@alignCast(ctx));
-        // A move would drop the old bytes unzeroed: refuse while checking.
-        if (self.checking) return null;
-        return self.child.rawRemap(mem, a, new_len, ra);
-    }
-
-    fn free(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
-        const self: *ZeroCheck = @ptrCast(@alignCast(ctx));
-        if (self.checking) {
-            for (mem) |b| if (b != 0) {
-                self.nonzero_frees += 1;
-                break;
-            };
-        }
-        self.child.rawFree(mem, a, ra);
-    }
-};
-
 const bad_body = "\nMHcCAQEE!!!!not-base64!!!!\n";
 
 test "malformed base64 in a certificate is an error, with nothing leaked" {
@@ -69,18 +29,36 @@ test "malformed base64 in RSA and PKCS#8 keys is an error, with nothing leaked" 
     try testing.expect(std.meta.isError(pem.parsePrivateKey(testing.allocator, p8)));
 }
 
-test "key parsing zeroes every buffer it frees, valid or malformed" {
-    var zc = ZeroCheck{ .child = testing.allocator };
-    const a = zc.allocator();
-    // A long body so the base64 scratch would have to grow.
-    const good = "-----BEGIN EC PRIVATE KEY-----\n" ++ ("QUJDREVGR0hJSktMTU5PUFFSU1RVVldY\n" ** 8) ++ "-----END EC PRIVATE KEY-----\n";
-    const bad = "-----BEGIN EC PRIVATE KEY-----\n" ++ ("QUJDREVGR0hJSktMTU5PUFFSU1RVVldY\n" ** 8) ++ "!!!!\n-----END EC PRIVATE KEY-----\n";
+test "key parsing leaves no key material in memory it frees, valid or malformed" {
+    // Back the parser with a buffer the test owns and scan it afterwards.
+    // (In Debug and ReleaseSafe std.mem.Allocator.free overwrites freed
+    // memory itself, so this catches a missing wipe in ReleaseFast and
+    // ReleaseSmall, where it does not.)
+    var region: [64 * 1024]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&region);
+    const a = fba.allocator();
+    // base64 of "ABCDEFGHIJKLMNOPQRSTUVWX", repeated so the scratch copy is long.
+    const line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldY";
+    const good = "-----BEGIN EC PRIVATE KEY-----\n" ++ ((line ++ "\n") ** 8) ++ "-----END EC PRIVATE KEY-----\n";
+    const bad = "-----BEGIN EC PRIVATE KEY-----\n" ++ ((line ++ "\n") ** 8) ++ "!!!!\n-----END EC PRIVATE KEY-----\n";
 
-    zc.checking = true;
-    const key = try pem.parseECPrivateKey(a, good);
     try testing.expect(std.meta.isError(pem.parseECPrivateKey(a, bad)));
-    try testing.expect(std.meta.isError(pem.parsePrivateKey(a, "-----BEGIN PRIVATE KEY-----" ++ bad_body ++ "-----END PRIVATE KEY-----\n")));
-    zc.checking = false;
-    try testing.expectEqual(@as(usize, 0), zc.nonzero_frees);
-    a.free(key);
+    try testing.expect(std.meta.isError(pem.parsePrivateKey(a, "-----BEGIN PRIVATE KEY-----\n" ++ line ++ "!!!!\n-----END PRIVATE KEY-----\n")));
+    const key = try pem.parseECPrivateKey(a, good);
+    try testing.expectEqualStrings("ABCDEFGHIJKLMNOPQRSTUVWX", key[0..24]);
+
+    // Outside the returned key, neither the base64 text nor the decoded
+    // key bytes may remain anywhere in the memory the parser used.
+    const key_lo = @intFromPtr(key.ptr) - @intFromPtr(&region);
+    const key_hi = key_lo + key.len;
+    for ([_][]const u8{ line, "ABCDEFGHIJKLMNOPQRSTUVWX" }) |needle| {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, &region, from, needle)) |at| : (from = at + 1) {
+            const inside_key = at >= key_lo and at + needle.len <= key_hi;
+            if (!inside_key) {
+                std.debug.print("key material {s} left at offset {d}\n", .{ needle, at });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
 }
