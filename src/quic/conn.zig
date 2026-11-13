@@ -422,6 +422,7 @@ const AckDesc = struct { largest: u64, first_range: u64, ranges: []const frame.A
 // Reassembly support – canonical definitions live in connection/stream.zig
 const stream_mod = @import("connection/stream.zig");
 const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
+pub const retx_diag = @import("connection/retx_diag.zig");
 const Segment = stream_mod.Segment;
 pub const StreamRx = stream_mod.StreamRx;
 pub const StreamReceiveState = stream_mod.ReceiveState;
@@ -863,6 +864,9 @@ pub const Connection = struct {
     /// retransmit tracked STREAM data (ACK-driven loss recovery and PTO
     /// probes). Lets tests assert that delivered data is not resent.
     stream_retx_packets: u64 = 0,
+    /// Opt-in diagnostic (off by default): counts retransmissions of STREAM
+    /// data the peer had already acknowledged (connection/retx_diag.zig).
+    retx_diag: retx_diag.Ledger = .{},
     // Queue of incoming peer-initiated streams waiting to be accepted
     incoming_stream_queue: std.ArrayList(u64) = .empty,
     // CANARY: REQ=REQ-QUIC-HC-037; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PerConnectionRxWake; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -1354,6 +1358,7 @@ pub const Connection = struct {
         self.app_stream_retx_head = 0;
         self.ack_retx_entries_visited = 0;
         self.stream_retx_packets = 0;
+        self.retx_diag = .{};
         self.stream_send_state = .Ready;
         self.stream_recv_state = .Recv;
         self.stream_send_aborted = false;
@@ -1687,6 +1692,7 @@ pub const Connection = struct {
         if (self.stream_txs_init) self.stream_txs.deinit();
         self.peer_stream_gaps.deinit(self.allocator.*);
         self.deinitControlTracking();
+        self.retx_diag.deinit(self.allocator.*);
         if (self.app_stream_retx_init) {
             var retx_it = self.app_stream_retx.iterator();
             while (retx_it.next()) |entry| {

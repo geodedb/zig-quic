@@ -54,7 +54,6 @@ const RUN_BUDGET_MS: i64 = 60_000;
 // More than the server's initial_max_streams_bidi (1000), so the run fails
 // unless stream-count credit is returned as streams complete.
 const EXCHANGES: usize = 1100;
-const WINDOW: usize = 20;
 const IDLE_MS: i64 = 2_000;
 const REQUEST_BYTES: usize = 96;
 const RESPONSE_BYTES: usize = 600;
@@ -80,6 +79,7 @@ const io = std.Io.Threaded.global_single_threaded.io();
 const ConnSnapshot = struct {
     pn_app_tx: u64,
     stream_retx_packets: u64,
+    acked_resent_packets: u64,
     retx_tracked: usize,
     streams_rx: usize,
     stream_txs: usize,
@@ -91,6 +91,7 @@ fn snapshot(conn: *api.Connection) ConnSnapshot {
     return .{
         .pn_app_tx = conn.pn_app_tx,
         .stream_retx_packets = conn.stream_retx_packets,
+        .acked_resent_packets = conn.retx_diag.acked_resent_packets,
         .retx_tracked = if (conn.app_stream_retx_init) conn.app_stream_retx.count() else 0,
         .streams_rx = if (conn.streams_rx_init) conn.streams_rx.count() else 0,
         .stream_txs = if (conn.stream_txs_init) conn.stream_txs.count() else 0,
@@ -125,6 +126,9 @@ fn serverThread(ctx: ServerCtx) void {
         _ = ctx.ep.pollWithStats(1) catch {};
         if (conn == null) {
             if (api.tryAccept(ctx.ep)) |c| {
+                c.mu.lockUncancelable(io);
+                c.retx_diag.enabled = true;
+                c.mu.unlock(io);
                 conn = c;
                 ctx.conn_out.store(c, .release);
             }
@@ -237,6 +241,9 @@ test "SONNY-6478 completed streams are retired, never resent, and stay fast on a
     var target_buf: [32]u8 = undefined;
     const target = try std.fmt.bufPrint(&target_buf, "127.0.0.1:{d}", .{port});
     const conn = try api.connect(&client_ep, target, SERVER_SNI);
+    conn.mu.lockUncancelable(io);
+    conn.retx_diag.enabled = true;
+    conn.mu.unlock(io);
 
     const hs_deadline = nowMs() + HANDSHAKE_TIMEOUT_MS;
     while (nowMs() < hs_deadline and !api.isHandshakeConfirmed(conn)) {
@@ -333,29 +340,31 @@ test "SONNY-6478 completed streams are retired, never resent, and stay fast on a
 
     const idle_packets = (cli_after.pn_app_tx - cli_before.pn_app_tx) + (srv_after.pn_app_tx - srv_before.pn_app_tx);
 
+    // Medians of the first and last quarter of the exchanges (275 each):
+    // a scheduler stall moves a handful of samples, not a median of 275
+    // (20-sample windows flaked on a loaded 2-vCPU runner). The defect grew
+    // latency with every completed stream, roughly linearly, which puts the
+    // last quarter at about 7x the first.
     var first_med: u64 = 0;
     var last_med: u64 = 0;
-    if (done_exchanges >= 2 * WINDOW) {
-        var first: [WINDOW]u64 = undefined;
-        var last: [WINDOW]u64 = undefined;
-        @memcpy(&first, latencies[0..WINDOW]);
-        @memcpy(&last, latencies[done_exchanges - WINDOW .. done_exchanges]);
-        first_med = median(&first);
-        last_med = median(&last);
+    if (done_exchanges >= 4) {
+        const q = done_exchanges / 4;
+        first_med = median(latencies[0..q]);
+        last_med = median(latencies[done_exchanges - q .. done_exchanges]);
     }
 
     const report_fmt = "\n  SONNY-6478: exchanges={d}/{d} failure={s}\n" ++
-        "  latency median first{d}={d}us last{d}={d}us\n" ++
+        "  latency median first quarter={d}us last quarter={d}us\n" ++
         "  idle {d}ms: packets sent client={d} server={d}\n" ++
-        "  STREAM retransmissions: client={d} server={d}; still tracked: client={d} server={d}\n" ++
+        "  STREAM retransmissions: client={d} server={d} (of data already acknowledged: client={d} server={d}); still tracked: client={d} server={d}\n" ++
         "  stream state: client rx={d} tx={d}; server rx={d} tx={d}\n";
     const report_args = .{
         done_exchanges,                             EXCHANGES,
-        failure orelse "none",                      WINDOW,
-        first_med / 1000,                           WINDOW,
+        failure orelse "none",                      first_med / 1000,
         last_med / 1000,                            IDLE_MS,
         cli_after.pn_app_tx - cli_before.pn_app_tx, srv_after.pn_app_tx - srv_before.pn_app_tx,
         cli_after.stream_retx_packets,              srv_after.stream_retx_packets,
+        cli_after.acked_resent_packets,             srv_after.acked_resent_packets,
         cli_after.retx_tracked,                     srv_after.retx_tracked,
         cli_after.streams_rx,                       cli_after.stream_txs,
         srv_after.streams_rx,                       srv_after.stream_txs,
@@ -366,7 +375,7 @@ test "SONNY-6478 completed streams are retired, never resent, and stay fast on a
         last_med <= 3 * first_med + 2 * std.time.ns_per_ms and
         cli_after.stream_retx_packets == cli_before.stream_retx_packets and
         srv_after.stream_retx_packets == srv_before.stream_retx_packets and
-        cli_after.stream_retx_packets + srv_after.stream_retx_packets <= EXCHANGES / 50 and
+        cli_after.acked_resent_packets == 0 and srv_after.acked_resent_packets == 0 and
         cli_after.streams_rx + cli_after.stream_txs <= 4 and srv_after.streams_rx + srv_after.stream_txs <= 4;
     if (all_ok) testlog.print(report_fmt, report_args) else std.debug.print(report_fmt, report_args);
 
@@ -380,9 +389,13 @@ test "SONNY-6478 completed streams are retired, never resent, and stay fast on a
     try testing.expectEqual(@as(usize, 0), srv_after.retx_tracked);
     try testing.expectEqual(srv_before.stream_retx_packets, srv_after.stream_retx_packets);
     try testing.expectEqual(cli_before.stream_retx_packets, cli_after.stream_retx_packets);
-    // Over the whole run only a PTO after a scheduler stall may resend
-    // (v0.1.49: ~500 per side).
-    try testing.expect(cli_after.stream_retx_packets + srv_after.stream_retx_packets <= EXCHANGES / 50);
+    // Data the peer had already acknowledged is never sent again. How many
+    // retransmissions happen at all is not asserted: a PTO after a
+    // scheduler stall legitimately resends data whose ACK has not arrived
+    // yet, so the total depends on the runner (0-12 locally, 26 on a shared
+    // CI runner) and is only reported.
+    try testing.expectEqual(@as(u64, 0), cli_after.acked_resent_packets);
+    try testing.expectEqual(@as(u64, 0), srv_after.acked_resent_packets);
 
     // (b) idle connection: at most a handful of ACK-only packets.
     try testing.expect(idle_packets <= 4);
@@ -502,4 +515,35 @@ test "SONNY-6478 a closed local stream is retired once its FIN is acknowledged a
     try testing.expectEqual(@as(usize, 0), try conn.readStream(sid, &buf));
     // Retiring a locally initiated stream returns no credit to the peer.
     try testing.expectEqual(@as(u64, 1000), conn.local_max_streams_bidi);
+}
+
+test "SONNY-6478 data acknowledged under its original packet number is not sent again" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    conn.init(&alloc, .Client, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
+    defer conn.deinit();
+    conn.app_tx_keys = .{ .key = .{0} ** 16, .iv = .{0} ** 12, .hp = .{0} ** 16 };
+    conn.peer_finished_verified = true;
+    conn.address_validated = true;
+    conn.peer_initial_scid.len = 4;
+    @memcpy(conn.peer_initial_scid.bytes[0..4], "PEER");
+    conn.retx_diag.enabled = true;
+
+    _ = try conn.openStream(true); // stream 0
+    const sid = try conn.openStream(true);
+    try testing.expectEqual(@as(usize, 7), try conn.writeStream(sid, "request", false)); // pn 0
+    // A PTO (e.g. after a scheduler stall) resends it as pn 1.
+    conn.sendPtoProbeApp();
+    try testing.expectEqual(@as(u64, 1), conn.stream_retx_packets);
+    // The ACK for the ORIGINAL packet then arrives: the data is delivered.
+    conn.onAckReceived(0, 0, &.{});
+    // pn 1 is then lost (three later packets acknowledged).
+    for (0..3) |_| conn.sendControlFrames(&[_]u8{0x01});
+    conn.onAckReceived(4, 2, &.{});
+
+    // The delivered data must not be sent a third time, and nothing of it
+    // may stay tracked.
+    try testing.expectEqual(@as(u64, 0), conn.retx_diag.acked_resent_packets);
+    try testing.expectEqual(@as(u64, 1), conn.stream_retx_packets);
+    try testing.expectEqual(@as(usize, 0), conn.app_stream_retx.count());
 }

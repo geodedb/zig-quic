@@ -32,6 +32,7 @@ pub fn bind(comptime Connection: type) type {
             data: []const u8,
         ) void {
             if (!self.app_stream_retx_init) return;
+            self.retx_diag.noteSent(self.allocator.*, pn, stream_id, offset, data.len, fin);
             const owned = self.allocator.dupe(u8, data) catch return;
             if (putAppStreamRetx(self, pn, .{
                 .stream_id = stream_id,
@@ -187,6 +188,7 @@ pub fn bind(comptime Connection: type) type {
         /// unacknowledged data.
         fn dropAckedStreamTracking(self: *Connection, intervals: []const AckedInterval) void {
             if (!self.app_stream_retx_init) return;
+            self.retx_diag.noteAck(self.allocator.*, intervals);
             for (intervals) |iv| {
                 const order = retxOrder(self);
                 if (order.len == 0) break;
@@ -303,6 +305,8 @@ pub fn bind(comptime Connection: type) type {
                 // tracked for the next ACK or PTO. Stop rather than re-encode
                 // every remaining lost packet against a full socket.
                 const pkt_len = sendStreamRetransmission(self, tx, tracked_ptr.*) orelse break;
+                self.retx_diag.noteRetransmit(tracked_ptr.stream_id, tracked_ptr.offset, tracked_ptr.data.len, tracked_ptr.fin);
+                self.retx_diag.noteSent(self.allocator.*, next_pn, tracked_ptr.stream_id, tracked_ptr.offset, tracked_ptr.data.len, tracked_ptr.fin);
                 var tracked = self.app_stream_retx.fetchRemove(lost_pn).?.value;
                 recordAppStreamRetransmitAttempt(&tracked);
                 self.stream_retx_packets +%= 1;
@@ -1618,6 +1622,8 @@ pub fn bind(comptime Connection: type) type {
                                 const pkt = packet_storage[0..pkt_len];
                                 const sent = self.send(pkt) catch 0;
                                 if (sent == pkt.len) {
+                                    self.retx_diag.noteRetransmit(tracked.stream_id, tracked.offset, tracked.data.len, tracked.fin);
+                                    self.retx_diag.noteSent(self.allocator.*, next_pn, tracked.stream_id, tracked.offset, tracked.data.len, tracked.fin);
                                     recordAppStreamRetransmitAttempt(&tracked);
                                     self.stream_retx_packets +%= 1;
                                     self.onShortHeaderPacketSent(pkt.len, true);
