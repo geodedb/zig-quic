@@ -976,7 +976,9 @@ pub fn bind(comptime Connection: type) type {
                 const seg = s.bufs.items[i];
                 if (seg.off >= final_size) {
                     self.allocator.free(seg.data);
-                    _ = s.bufs.swapRemove(i);
+                    s.buffered_bytes -|= seg.data.len;
+                    // Keep the segments sorted by offset (tryDrain relies on it).
+                    _ = s.bufs.orderedRemove(i);
                     continue;
                 }
                 // If a segment overlaps beyond final_size, trim it

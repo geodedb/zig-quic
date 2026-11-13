@@ -1037,6 +1037,7 @@ pub fn build(b: *std.Build) void {
     test_large_stream_fc.root_module.addImport("quic_endpoint", quic_endpoint_mod);
     test_large_stream_fc.root_module.addImport("test_certs", test_certs_mod);
     test_large_stream_fc.root_module.addImport("quic_build_options", build_options_mod);
+    test_large_stream_fc.root_module.addImport("quic_conn", quic_conn_mod);
     const run_test_large_stream_fc = b.addRunArtifact(test_large_stream_fc);
     const large_stream_fc_step = b.step("test-large-stream-flow-control", "Test that one stream carries more than the receive window at full speed");
     large_stream_fc_step.dependOn(&run_test_large_stream_fc.step);

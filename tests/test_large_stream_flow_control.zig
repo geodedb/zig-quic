@@ -251,3 +251,69 @@ test "SONNY-6475 16 MiB on one stream is not throttled by the receive window" {
 test "SONNY-6475 64 MiB on one stream is not throttled by the receive window" {
     try transfer(64 * MiB);
 }
+
+const conn_mod = @import("quic_conn");
+
+test "SONNY-6475 reassembly work per packet does not grow with the data buffered behind a hole" {
+    var alloc = testing.allocator;
+    var rx = conn_mod.StreamRx.init();
+    defer rx.deinit(&alloc);
+
+    // The first packet of a 16 MiB window is lost; the other ~12k arrive
+    // in order and wait behind the hole, as pushStreamFrame delivers them.
+    const seg_len = 1350;
+    const segments: usize = 12_000;
+    var data: [seg_len]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i);
+    for (1..segments + 1) |k| {
+        rx.insert(&alloc, k * seg_len, &data);
+        rx.tryDrain(&alloc);
+    }
+    try testing.expectEqual(@as(u64, 0), rx.recv_off);
+    try testing.expectEqual(segments, rx.bufs.items.len);
+
+    // The retransmission fills the hole and everything drains.
+    rx.insert(&alloc, 0, &data);
+    rx.tryDrain(&alloc);
+    try testing.expectEqual(@as(u64, (segments + 1) * seg_len), rx.recv_off);
+    try testing.expectEqual(@as(usize, 0), rx.bufs.items.len);
+    try testing.expectEqual(@as(u64, 0), rx.buffered_bytes);
+
+    // A binary search per insert plus one visit per segment drained, about
+    // 17 steps per packet here. Sorting and walking every buffered segment on
+    // each packet, as v0.1.49 did, is ~72 million.
+    try testing.expect(rx.reassembly_steps <= 32 * (segments + 1));
+}
+
+test "SONNY-6475 retransmissions re-chunked across buffered segments reassemble exactly" {
+    var alloc = testing.allocator;
+    var rx = conn_mod.StreamRx.init();
+    defer rx.deinit(&alloc);
+
+    var src: [300]u8 = undefined;
+    for (&src, 0..) |*b, i| b.* = @truncate(i *% 7 +% 1);
+
+    // [100, 200) and [250, 300) arrive; [0, 100) and [200, 250) are lost.
+    rx.insert(&alloc, 100, src[100..200]);
+    rx.insert(&alloc, 250, src[250..300]);
+    rx.tryDrain(&alloc);
+    try testing.expectEqual(@as(u64, 0), rx.recv_off);
+    // An exact duplicate is not buffered twice.
+    rx.insert(&alloc, 100, src[100..200]);
+    try testing.expectEqual(@as(usize, 2), rx.bufs.items.len);
+
+    // The peer resends with different boundaries: [0, 150) overlaps the
+    // buffered [100, 200), then [180, 260) overlaps both neighbours.
+    rx.insert(&alloc, 0, src[0..150]);
+    rx.tryDrain(&alloc);
+    try testing.expectEqual(@as(u64, 200), rx.recv_off);
+    rx.insert(&alloc, 180, src[180..260]);
+    rx.tryDrain(&alloc);
+    try testing.expectEqual(@as(u64, 300), rx.recv_off);
+    try testing.expectEqualSlices(u8, &src, rx.inbox.items);
+    try testing.expectEqual(@as(usize, 0), rx.bufs.items.len);
+
+    // Data already delivered is dropped, not buffered.
+    rx.insert(&alloc, 0, src[0..300]);
+    try testing.expectEqual(@as(usize, 0), rx.bufs.items.len);
+}

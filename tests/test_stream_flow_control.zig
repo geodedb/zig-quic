@@ -364,10 +364,11 @@ test "teardownStream clears RX state and flags allowing reopen" {
     // Teardown
     c.teardownStream(0);
 
-    // Reading now should report InvalidStream
+    // The stream is retired: its state is gone and reads report the end of
+    // the stream, as for a stream retired after finishing (SONNY-6478).
     var buf: [8]u8 = undefined;
-    const err = c.readStream(0, &buf) catch |e| e;
-    try std.testing.expect(err == error.InvalidStream);
+    try std.testing.expect(!c.streams_rx.contains(0));
+    try std.testing.expectEqual(@as(usize, 0), try c.readStream(0, &buf));
 
     // Flags reset and counters cleared for stream 0
     try std.testing.expect(!c.stream_opened);
