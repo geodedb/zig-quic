@@ -1091,6 +1091,24 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "control_frame_retransmission")) return;
 
+    // SONNY-6486: STREAM_DATA_BLOCKED is ack-eliciting; ACK delay uses our
+    // own exponent.
+    const test_ack_frame_conf = addTst(b, testlog_mod, compat_mod, "tests/test_ack_frame_conformance.zig", target, optimize);
+    test_ack_frame_conf.root_module.addImport("quic_conn", quic_conn_mod);
+    test_ack_frame_conf.root_module.addImport("quic_frame", quic_frame_mod);
+    test_ack_frame_conf.root_module.addImport("quic_packet", quic_packet_mod);
+    test_ack_frame_conf.root_module.addImport("frame_handler", endpoint_frame_handler_mod);
+    test_ack_frame_conf.root_module.addImport("quic_config", quic_config_mod);
+    test_ack_frame_conf.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    test_ack_frame_conf.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    const run_test_ack_frame_conf = b.addRunArtifact(test_ack_frame_conf);
+    const ack_frame_conf_step = b.step("test-ack-frame-conformance", "Test STREAM_DATA_BLOCKED acknowledgement and ACK delay encoding");
+    ack_frame_conf_step.dependOn(&run_test_ack_frame_conf.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "ack_frame_conformance")) {
+        test_step.dependOn(&run_test_ack_frame_conf.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "ack_frame_conformance")) return;
+
     // The native smoke lane exercises the same runtime helpers used by the
     // endpoint, recovery timers, Retry tokens, and non-FIPS crypto backend.
     const portable_runtime_test = addTst(b, testlog_mod, compat_mod, "tests/test_portable_runtime.zig", target, optimize);
