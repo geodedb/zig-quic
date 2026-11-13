@@ -1072,6 +1072,25 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "final_size")) return;
 
+    // SONNY-6486: lost flow-control and RESET_STREAM frames are sent again
+    // (RFC 9000 §13.3).
+    const test_ctrl_retx = addTst(b, testlog_mod, compat_mod, "tests/test_control_frame_retransmission.zig", target, optimize);
+    test_ctrl_retx.root_module.addImport("quic_conn", quic_conn_mod);
+    test_ctrl_retx.root_module.addImport("quic_frame", quic_frame_mod);
+    test_ctrl_retx.root_module.addImport("quic_packet", quic_packet_mod);
+    test_ctrl_retx.root_module.addImport("quic_api", quic_api_mod);
+    test_ctrl_retx.root_module.addImport("quic_config", quic_config_mod);
+    test_ctrl_retx.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    test_ctrl_retx.root_module.addImport("test_certs", test_certs_mod);
+    test_ctrl_retx.root_module.addImport("quic_build_options", build_options_mod);
+    const run_test_ctrl_retx = b.addRunArtifact(test_ctrl_retx);
+    const ctrl_retx_step = b.step("test-control-frame-retransmission", "Test that lost MAX_* and RESET_STREAM frames are sent again");
+    ctrl_retx_step.dependOn(&run_test_ctrl_retx.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "control_frame_retransmission")) {
+        test_step.dependOn(&run_test_ctrl_retx.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "control_frame_retransmission")) return;
+
     // The native smoke lane exercises the same runtime helpers used by the
     // endpoint, recovery timers, Retry tokens, and non-FIPS crypto backend.
     const portable_runtime_test = addTst(b, testlog_mod, compat_mod, "tests/test_portable_runtime.zig", target, optimize);
