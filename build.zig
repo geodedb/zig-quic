@@ -1109,6 +1109,19 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "ack_frame_conformance")) return;
 
+    // A failed connect must leave no connection registered with the endpoint.
+    const test_connect_failure = addTst(b, testlog_mod, compat_mod, "tests/test_connect_failure.zig", target, optimize);
+    test_connect_failure.root_module.addImport("quic_api", quic_api_mod);
+    test_connect_failure.root_module.addImport("quic_config", quic_config_mod);
+    test_connect_failure.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    const run_test_connect_failure = b.addRunArtifact(test_connect_failure);
+    const connect_failure_step = b.step("test-connect-failure", "Test that failed dials leave the endpoint consistent");
+    connect_failure_step.dependOn(&run_test_connect_failure.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "connect_failure")) {
+        test_step.dependOn(&run_test_connect_failure.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "connect_failure")) return;
+
     // The native smoke lane exercises the same runtime helpers used by the
     // endpoint, recovery timers, Retry tokens, and non-FIPS crypto backend.
     const portable_runtime_test = addTst(b, testlog_mod, compat_mod, "tests/test_portable_runtime.zig", target, optimize);
