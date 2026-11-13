@@ -383,9 +383,10 @@ test "SONNY-6434 packet-number list ACK marks runs without a search per packet" 
     const res2 = rec.onAckReceivedWithEcn(.Application, &descending, 0, @intCast(compat.nanoTimestamp()), null);
     try std.testing.expectEqual(@as(usize, 100 * 100), res2.bytes_acked);
     const probes = rec.searchProbes(.Application) - before;
-    // Two runs (ascending, descending), each one search to start plus
-    // constant work per packet; compaction's bounds add a few more.
-    if (probes > 64) {
+    // A constant number of probes per listed packet (the old hash index
+    // made one) plus one search per run and compaction's bounds; a binary
+    // search per packet takes ~10 each.
+    if (probes > 2 * 600 + 64) {
         std.debug.print("SONNY-6434: {} search probes to mark 600 listed packets\n", .{probes});
         return error.MarkingNotAmortized;
     }
