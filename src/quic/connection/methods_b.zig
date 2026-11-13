@@ -214,7 +214,82 @@ pub fn bind(comptime Connection: type) type {
                     list.items.len -= b - a;
                 }
             }
+            dropAckedRetxAliases(self, intervals);
             pruneAppStreamRetxOrder(self);
+        }
+
+        /// Remember that the data tracked under `old_pn` now lives under
+        /// `new_pn`, so an ACK that covers `old_pn` still acknowledges it.
+        fn noteRekey(self: *Connection, old_pn: u64, new_pn: u64) void {
+            self.app_stream_retx_alias.put(self.allocator.*, old_pn, new_pn) catch return;
+            // Aliases of entries since acknowledged or dropped are dead;
+            // drop them once they outnumber the live entries.
+            if (self.app_stream_retx_alias.count() > 64 + 2 * self.app_stream_retx.count()) pruneRetxAliases(self);
+        }
+
+        /// The current key of the data first sent as `pn`, if still tracked.
+        fn resolveRetxAlias(self: *Connection, pn: u64) ?u64 {
+            var cur = pn;
+            var hops: usize = 0;
+            while (self.app_stream_retx_alias.get(cur)) |next| : (hops += 1) {
+                if (hops >= 64) return null;
+                if (self.app_stream_retx.contains(next)) return next;
+                cur = next;
+            }
+            return null;
+        }
+
+        fn pruneRetxAliases(self: *Connection) void {
+            var dead: std.ArrayList(u64) = .empty;
+            defer dead.deinit(self.allocator.*);
+            var it = self.app_stream_retx_alias.keyIterator();
+            while (it.next()) |k| {
+                if (resolveRetxAlias(self, k.*) == null) dead.append(self.allocator.*, k.*) catch return;
+            }
+            for (dead.items) |k| _ = self.app_stream_retx_alias.remove(k);
+        }
+
+        /// ACKs covering an earlier packet number of re-sent data release
+        /// the data where it lives now. Without this, data re-sent by a PTO
+        /// whose original packet was then acknowledged stayed tracked and
+        /// was sent again if the re-sent copy was lost (SONNY-6478).
+        fn dropAckedRetxAliases(self: *Connection, intervals: []const AckedInterval) void {
+            if (self.app_stream_retx_alias.count() == 0) return;
+            var acked_old: std.ArrayList(u64) = .empty;
+            defer acked_old.deinit(self.allocator.*);
+            // Work is min(packet numbers the ACK covers, aliases), never
+            // proportional to both (SONNY-6434: ACK work stays bounded).
+            const n_alias: u64 = self.app_stream_retx_alias.count();
+            var span: u64 = 0;
+            for (intervals) |iv| span +|= (iv.hi - iv.lo) +| 1;
+            if (span <= n_alias) {
+                for (intervals) |iv| {
+                    var pn = iv.lo;
+                    while (true) : (pn += 1) {
+                        if (self.app_stream_retx_alias.contains(pn)) acked_old.append(self.allocator.*, pn) catch return;
+                        if (pn == iv.hi) break;
+                    }
+                }
+            } else {
+                var it = self.app_stream_retx_alias.keyIterator();
+                while (it.next()) |k| {
+                    for (intervals) |iv| {
+                        if (k.* >= iv.lo and k.* <= iv.hi) {
+                            acked_old.append(self.allocator.*, k.*) catch return;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (acked_old.items) |old| {
+                if (resolveRetxAlias(self, old)) |cur| {
+                    if (self.app_stream_retx.fetchRemove(cur)) |removed| {
+                        self.allocator.free(removed.value.data);
+                        self.noteStreamPacketReleased(removed.value.stream_id);
+                    }
+                }
+                _ = self.app_stream_retx_alias.remove(old);
+            }
         }
 
         fn recordAppStreamRetransmitAttempt(tracked: anytype) void {
@@ -324,6 +399,7 @@ pub fn bind(comptime Connection: type) type {
                 );
                 self.onShortHeaderPacketSent(pkt_len, true);
                 retrackAppStreamRetx(self, next_pn, tracked);
+                noteRekey(self, lost_pn, next_pn);
                 retransmitted += 1;
             }
             pruneAppStreamRetxOrder(self);
@@ -1628,6 +1704,7 @@ pub fn bind(comptime Connection: type) type {
                                     self.stream_retx_packets +%= 1;
                                     self.onShortHeaderPacketSent(pkt.len, true);
                                     retrackAppStreamRetx(self, next_pn, tracked);
+                                    noteRekey(self, probe_pn, next_pn);
                                     return;
                                 }
                             }

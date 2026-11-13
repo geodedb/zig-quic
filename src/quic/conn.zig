@@ -856,6 +856,10 @@ pub const Connection = struct {
     /// entries an ACK can affect instead of the whole map.
     app_stream_retx_order: std.ArrayList(u64) = .empty,
     app_stream_retx_head: usize = 0,
+    /// Earlier packet numbers of re-sent STREAM data: old pn -> the pn it was
+    /// re-sent as. An ACK for the original packet acknowledges the data
+    /// even after it was re-keyed (SONNY-6478 follow-up).
+    app_stream_retx_alias: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     /// Diagnostic counter (SONNY-6434): cumulative STREAM retransmission
     /// tracking entries examined while processing app-space ACK frames.
     /// Lets tests bound the per-ACK work of the retransmission path.
@@ -1356,6 +1360,7 @@ pub const Connection = struct {
         self.app_stream_retx_init = true;
         self.app_stream_retx_order = .empty;
         self.app_stream_retx_head = 0;
+        self.app_stream_retx_alias = .empty;
         self.ack_retx_entries_visited = 0;
         self.stream_retx_packets = 0;
         self.retx_diag = .{};
@@ -1700,6 +1705,7 @@ pub const Connection = struct {
             }
             self.app_stream_retx.deinit();
             self.app_stream_retx_order.deinit(self.allocator.*);
+            self.app_stream_retx_alias.deinit(self.allocator.*);
         }
         // Free incoming stream queue
         if (self.incoming_stream_queue.capacity != 0) self.incoming_stream_queue.deinit(self.allocator.*);
