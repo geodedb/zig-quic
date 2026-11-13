@@ -1057,6 +1057,21 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "recovery_rfc9002_conformance")) return;
 
+    // SONNY-6486: final-size violations from a hostile peer (RFC 9000 §4.5).
+    const test_final_size = addTst(b, testlog_mod, compat_mod, "tests/test_final_size.zig", target, optimize);
+    test_final_size.root_module.addImport("quic_conn", quic_conn_mod);
+    test_final_size.root_module.addImport("quic_frame", quic_frame_mod);
+    test_final_size.root_module.addImport("quic_packet", quic_packet_mod);
+    test_final_size.root_module.addImport("frame_handler", endpoint_frame_handler_mod);
+    test_final_size.root_module.addImport("quic_config", quic_config_mod);
+    const run_test_final_size = b.addRunArtifact(test_final_size);
+    const final_size_step = b.step("test-final-size", "Test RFC 9000 final-size violations from a hostile peer");
+    final_size_step.dependOn(&run_test_final_size.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "final_size")) {
+        test_step.dependOn(&run_test_final_size.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "final_size")) return;
+
     // The native smoke lane exercises the same runtime helpers used by the
     // endpoint, recovery timers, Retry tokens, and non-FIPS crypto backend.
     const portable_runtime_test = addTst(b, testlog_mod, compat_mod, "tests/test_portable_runtime.zig", target, optimize);
