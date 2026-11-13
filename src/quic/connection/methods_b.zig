@@ -289,6 +289,7 @@ pub fn bind(comptime Connection: type) type {
                 const pkt_len = sendStreamRetransmission(self, tx, tracked_ptr.*) orelse break;
                 var tracked = self.app_stream_retx.fetchRemove(lost_pn).?.value;
                 recordAppStreamRetransmitAttempt(&tracked);
+                self.stream_retx_packets +%= 1;
                 logger.debugPrint(
                     "[stream-retx] pn={} -> pn={} stream={} off={} len={} fin={} attempt={}\n",
                     .{
@@ -1516,6 +1517,7 @@ pub fn bind(comptime Connection: type) type {
                                 const sent = self.send(pkt) catch 0;
                                 if (sent == pkt.len) {
                                     recordAppStreamRetransmitAttempt(&tracked);
+                                    self.stream_retx_packets +%= 1;
                                     self.onShortHeaderPacketSent(pkt.len, true);
                                     putAppStreamRetx(self, next_pn, tracked);
                                     return;

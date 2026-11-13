@@ -1010,6 +1010,24 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "server_client_ca")) return;
 
+    // SONNY-6478: completed request/response streams on one long-lived
+    // connection must be retired, must not be resent once acknowledged, and
+    // must return stream-count credit. Keep this regression in the default
+    // test graph.
+    const test_stream_retirement = addTst(b, testlog_mod, compat_mod, "tests/test_stream_retirement.zig", target, optimize);
+    test_stream_retirement.root_module.addImport("quic_api", quic_api_mod);
+    test_stream_retirement.root_module.addImport("quic_config", quic_config_mod);
+    test_stream_retirement.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    test_stream_retirement.root_module.addImport("test_certs", test_certs_mod);
+    test_stream_retirement.root_module.addImport("quic_build_options", build_options_mod);
+    const run_test_stream_retirement = b.addRunArtifact(test_stream_retirement);
+    const stream_retirement_step = b.step("test-stream-retirement", "Test that completed streams are retired and never resent on a long-lived connection");
+    stream_retirement_step.dependOn(&run_test_stream_retirement.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "stream_retirement")) {
+        test_step.dependOn(&run_test_stream_retirement.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "stream_retirement")) return;
+
     // The native smoke lane exercises the same runtime helpers used by the
     // endpoint, recovery timers, Retry tokens, and non-FIPS crypto backend.
     const portable_runtime_test = addTst(b, testlog_mod, compat_mod, "tests/test_portable_runtime.zig", target, optimize);
