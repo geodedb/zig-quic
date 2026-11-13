@@ -260,3 +260,30 @@ test "repeated tail loss is recovered by backed-off PTO probes" {
     try testing.expectEqual(@as(u32, 3), d.dropped.load(.monotonic));
     try testing.expect(o.completed);
 }
+
+test "Initial PTO probes follow the backed-off RFC 9002 deadline, not every timer wake-up" {
+    // NEWGAP-10: the Initial and Handshake PTO timers wake at least every
+    // 100 ms and used to send a probe, raising the backoff shared with
+    // application data, on every wake-up. A slow handshake on a starved
+    // runner then pushed pto_count above 240 and left the application PTO
+    // deadline effectively infinite (high-parallel test, v0.1.51 CI).
+    // With no RTT sample the first PTO is about 1 s (RFC 9002 §6.2.2), so
+    // in 1.5 s a client with no reachable server sends its Initial and at
+    // most one round of probes. A slower scheduler only lowers the count.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (build_options.fips) return error.SkipZigTest;
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
+    defer ep.deinit();
+    const conn = try api.connect(&ep, "127.0.0.1:9", "localhost");
+    const t0 = nowMs();
+    while (nowMs() - t0 < 1_500) _ = ep.pollWithStats(1) catch {};
+    conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    const initials = conn.pn_initial_tx;
+    const pto_count = conn.rec.pto_count;
+    conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    std.debug.print("\n  black-hole dial: {d} Initial packets and pto_count={d} in 1.5 s\n", .{ initials, pto_count });
+    try testing.expect(pto_count <= 2);
+    try testing.expect(initials <= 4);
+    api.destroy(&ep, conn);
+}
