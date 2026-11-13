@@ -78,8 +78,15 @@ pub fn connect(ep: *QuicEndpoint, server_addr: []const u8, server_name: []const 
             observability.endConnectionSpan(conn.obs_span, false, "connect failed");
             conn.obs_span_active = false;
         }
-        conn.deinit();
-        ep.allocator.destroy(conn);
+        // The connection is registered with the endpoint (connection map,
+        // timers, PTO-dirty and pending-handshake sets). Freeing it directly
+        // left those entries pointing at freed memory: the next poll or
+        // endpoint deinit used it after free. Tear it down through the
+        // endpoint, under its mutex like api.destroy.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        ep.mu.lockUncancelable(io);
+        defer ep.mu.unlock(io);
+        ep.destroyConnections(&[_]*Connection{conn});
     }
     // Observability: open one span per client connection. The seam's
     // `enabled = false` path is a comptime no-op; the call below
