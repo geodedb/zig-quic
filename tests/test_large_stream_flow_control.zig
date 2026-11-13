@@ -95,6 +95,13 @@ const ServerCtx = struct {
     received: *std.atomic.Value(u64),
     corrupt: *std.atomic.Value(bool),
     finished: *std.atomic.Value(bool),
+    /// The accepted connection, for the failure report.
+    conn_out: *std.atomic.Value(?*api.Connection),
+    /// Server loop heartbeat for the failure report.
+    polls: *std.atomic.Value(u64),
+    last_poll_ms: *std.atomic.Value(i64),
+    processed: *std.atomic.Value(u64),
+    max_poll_ms: *std.atomic.Value(i64),
 };
 
 fn serverThread(ctx: ServerCtx) void {
@@ -105,8 +112,18 @@ fn serverThread(ctx: ServerCtx) void {
     var scratch: [64 * 1024]u8 = undefined;
 
     while (!ctx.done.load(.acquire)) {
-        _ = ctx.ep.pollWithStats(1) catch {};
-        if (conn == null) conn = api.tryAccept(ctx.ep);
+        const p0 = nowMs();
+        if (ctx.ep.pollWithStats(1)) |st| {
+            _ = ctx.processed.fetchAdd(st.packets_processed, .monotonic);
+        } else |_| {}
+        const p1 = nowMs();
+        if (p1 - p0 > ctx.max_poll_ms.load(.monotonic)) ctx.max_poll_ms.store(p1 - p0, .monotonic);
+        _ = ctx.polls.fetchAdd(1, .monotonic);
+        ctx.last_poll_ms.store(p1, .monotonic);
+        if (conn == null) {
+            conn = api.tryAccept(ctx.ep);
+            if (conn) |c| ctx.conn_out.store(c, .release);
+        }
         const c = conn orelse continue;
         if (sid == null and api.hasIncomingStreams(c)) sid = api.acceptStream(c) catch null;
         const s = sid orelse continue;
@@ -143,6 +160,34 @@ fn sleepUs(us: u64) void {
     _ = std.os.linux.nanosleep(&ts, null);
 }
 
+/// Both ends' recovery and stream state, to tell where a stalled transfer
+/// is stuck (lost data never resent, a lost window update, a lost FIN).
+fn reportStall(conn: *api.Connection, sid: api.QuicStreamId, server: ?*api.Connection) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (server) |sc| {
+        sc.mu.lockUncancelable(io);
+        defer sc.mu.unlock(io);
+        if (sc.streams_rx.getPtr(sid)) |rx| std.debug.print("  server rx: consumed={d} recv_off={d} lmsd={d} last_sent={d} state={s}\n", .{ rx.bytes_consumed_total, rx.recv_off, rx.local_max_stream_data, rx.last_sent_max_stream_data, @tagName(rx.state) });
+        if (sc.stream_txs.getPtr(sid)) |tx| std.debug.print("  server tx: state={s}\n", .{@tagName(tx.state)});
+        std.debug.print("  server keys: rx_phase={} tx_phase={} tx_update_in_progress={} rx_prev_allow={d} largest_rx_pn={d}\n", .{ sc.rx_key_phase, sc.tx_key_phase, sc.tx_update_in_progress, sc.rx_prev_allow, sc.pn_app.max });
+        std.debug.print("  server: ctrl tracked={d} stream retx tracked={d} retx sent={d} pto_active={} pto_count={d} pto_app_count={d} inflight={d} cwnd={d} largest_acked={?d} pn_tx={d} srtt_us={d} rtt_sample={}\n", .{ sc.ctrl_retx.count(), sc.app_stream_retx.count(), sc.stream_retx_packets, sc.pto_app_active, sc.rec.pto_count, sc.pto_app_count, sc.rec.cc.bytes_in_flight, sc.rec.cc.cwnd, sc.rec.spaces[2].largest_acked, sc.pn_app_tx, sc.rec.rtt.smoothed_rtt_ns / 1000, sc.rec.rtt.have_sample });
+    }
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
+    std.debug.print("  client keys: rx_phase={} tx_phase={} tx_update_in_progress={} rx_prev_allow={d} largest_rx_pn={d}\n", .{ conn.rx_key_phase, conn.tx_key_phase, conn.tx_update_in_progress, conn.rx_prev_allow, conn.pn_app.max });
+    if (conn.stream_txs.getPtr(sid)) |tx| std.debug.print("  client tx: peer limit={d} state={s}\n", .{ tx.peer_max_stream_data, @tagName(tx.state) });
+    std.debug.print("  client: conn peer limit={d} retx tracked={d} retx sent={d} pto_active={} pto_count={d} pto_app_count={d} inflight={d} cwnd={d} largest_acked={?d} pn_tx={d} srtt_us={d}\n", .{ conn.peer_max_stream_data, conn.app_stream_retx.count(), conn.stream_retx_packets, conn.pto_app_active, conn.rec.pto_count, conn.pto_app_count, conn.rec.cc.bytes_in_flight, conn.rec.cc.cwnd, conn.rec.spaces[2].largest_acked, conn.pn_app_tx, conn.rec.rtt.smoothed_rtt_ns / 1000 });
+    const now_i = @import("compat").nanoTimestamp();
+    const now_ns: u64 = @intCast(@max(0, now_i));
+    if (conn.rec.ptoDeadlineNs(.Application)) |d| std.debug.print("  client: app PTO due in {d} ms\n", .{if (d > now_ns) (d - now_ns) / 1_000_000 else 0}) else std.debug.print("  client: no app PTO deadline\n", .{});
+    var it = conn.app_stream_retx.iterator();
+    var shown: usize = 0;
+    while (it.next()) |kv| : (shown += 1) {
+        if (shown >= 4) break;
+        std.debug.print("  client retx pn={d} off={d} len={d} attempts={d}\n", .{ kv.key_ptr.*, kv.value_ptr.offset, kv.value_ptr.data.len, kv.value_ptr.retransmit_count });
+    }
+}
+
 fn transfer(size: usize) !void {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
@@ -164,6 +209,11 @@ fn transfer(size: usize) !void {
     var received = std.atomic.Value(u64).init(0);
     var corrupt = std.atomic.Value(bool).init(false);
     var finished = std.atomic.Value(bool).init(false);
+    var server_conn = std.atomic.Value(?*api.Connection).init(null);
+    var server_polls = std.atomic.Value(u64).init(0);
+    var server_last_poll = std.atomic.Value(i64).init(0);
+    var server_processed = std.atomic.Value(u64).init(0);
+    var server_max_poll = std.atomic.Value(i64).init(0);
     const srv_thread = try std.Thread.spawn(.{}, serverThread, .{ServerCtx{
         .ep = &server_ep,
         .done = &server_done,
@@ -171,6 +221,11 @@ fn transfer(size: usize) !void {
         .received = &received,
         .corrupt = &corrupt,
         .finished = &finished,
+        .conn_out = &server_conn,
+        .polls = &server_polls,
+        .last_poll_ms = &server_last_poll,
+        .processed = &server_processed,
+        .max_poll_ms = &server_max_poll,
     }});
     defer {
         server_done.store(true, .release);
@@ -238,7 +293,11 @@ fn transfer(size: usize) !void {
     const ok = reply_fin and delivered == size and !corrupt.load(.acquire);
     const report_fmt = "\n  SONNY-6475: {d} MiB on one stream: sent={d} delivered={d} in {d:.2}s = {d:.2} MiB/s, blocked writes={d}, reply_fin={}, host UDP rcvbuf drops={d}, client STREAM retransmissions={d}\n";
     const report_args = .{ size / MiB, sent, delivered, secs, rate, blocked_writes, reply_fin, drops, retx };
-    if (ok) testlog.print(report_fmt, report_args) else std.debug.print(report_fmt, report_args);
+    if (ok) testlog.print(report_fmt, report_args) else {
+        std.debug.print(report_fmt, report_args);
+        std.debug.print("  server loop: {d} polls, {d} packets processed, longest poll {d} ms, last poll {d} ms ago\n", .{ server_polls.load(.monotonic), server_processed.load(.monotonic), server_max_poll.load(.monotonic), nowMs() - server_last_poll.load(.monotonic) });
+        reportStall(conn, sid, server_conn.load(.acquire));
+    }
 
     try testing.expect(!corrupt.load(.acquire));
     try testing.expectEqual(@as(u64, size), delivered);
