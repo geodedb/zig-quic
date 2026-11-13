@@ -417,17 +417,17 @@ pub const Recovery = struct {
     const AckMark = struct {
         bytes_acked: usize = 0,
         ack_eliciting_acked: bool = false,
-        largest_pn: u64,
-        /// Whether `largest_pn` holds a real packet number: a largest
-        /// acknowledged from an earlier ACK or a packet marked here. Packet
-        /// 0 alone used to leave the largest acknowledged unset (SONNY-6454).
-        have_largest: bool,
+        /// Largest acknowledged packet number plus one; 0 while there is
+        /// none (from an earlier ACK or marked here). Packet 0 alone used to
+        /// leave the largest acknowledged unset (SONNY-6454). Packet numbers
+        /// stay below 2^62, so the +1 cannot overflow.
+        largest_plus1: u64,
         largest_acked_pkt_time: ?u64 = null,
         /// Slot of the previous packet-number-list hit (see findNear).
         hint: usize = std.math.maxInt(usize),
 
         fn init(largest_acked: ?u64) AckMark {
-            return .{ .largest_pn = largest_acked orelse 0, .have_largest = largest_acked != null };
+            return .{ .largest_plus1 = if (largest_acked) |la| la + 1 else 0 };
         }
 
         fn add(self: *AckMark, sp: *SentPacket) void {
@@ -435,9 +435,8 @@ pub const Recovery = struct {
             sp.acked = true;
             self.bytes_acked = addSaturatingUsize(self.bytes_acked, sp.size);
             if (sp.ack_eliciting) self.ack_eliciting_acked = true;
-            if (!self.have_largest or sp.pn > self.largest_pn) {
-                self.largest_pn = sp.pn;
-                self.have_largest = true;
+            if (sp.pn >= self.largest_plus1) {
+                self.largest_plus1 = sp.pn + 1;
                 self.largest_acked_pkt_time = sp.time_ns;
             }
         }
@@ -500,7 +499,7 @@ pub const Recovery = struct {
         var sstate = &self.spaces[spaceIdx(space)];
         const bytes_acked = mark.bytes_acked;
         const ack_eliciting_acked = mark.ack_eliciting_acked;
-        const largest_pn = mark.largest_pn;
+        const largest_pn = mark.largest_plus1 -| 1;
         const largest_acked_pkt_time = mark.largest_acked_pkt_time;
 
         // PHASE 42 PART 22: Log ACK reception
@@ -526,7 +525,7 @@ pub const Recovery = struct {
             });
         }
         const prev_largest_acked = sstate.largest_acked;
-        if (mark.have_largest) sstate.largest_acked = largest_pn;
+        if (mark.largest_plus1 != 0) sstate.largest_acked = largest_pn;
 
         // Loss detection: parallel scan for large windows (PAR-005), sequential for small.
         //
@@ -545,11 +544,6 @@ pub const Recovery = struct {
 
         // Entries compaction must examine; the full scans below may touch any.
         var compact_len: usize = sstate.sent.items.len;
-        // RFC 9002 §7.6.2 run of lost packets, tracked inside the send-order
-        // walk below (see persistentCongestion() for the rule).
-        const pc_period = mulSaturating(self.rtt.computePtoNsWithBackoff(0, self.timer_granularity_ns), @intCast(self.k_pc_threshold));
-        var pc_found = false;
-        var pc_run_start_ns: ?u64 = null;
 
         // Count unprocessed packets to decide parallel vs sequential
         var unprocessed_count: usize = 0;
@@ -562,22 +556,22 @@ pub const Recovery = struct {
             // earliest over packets not declared lost (Appendix A.10). The
             // packets declared lost equal those of the full scans below, at
             // O(lost + acked below them) instead of O(tracked).
+            // Loop invariants, held in registers: the stores to
+            // `declared_lost` below could otherwise force reloads.
+            const la: u64 = sstate.largest_acked orelse 0;
+            const have_la = sstate.largest_acked != null;
+            const items = sstate.sent.items;
+            var visited: u64 = 0;
+            defer sstate.entries_visited +%= visited;
             var i: usize = 0;
-            while (i < sstate.sent.items.len) : (i += 1) {
-                const sp = &sstate.sent.items[i];
-                sstate.entries_visited +%= 1;
-                if (sp.acked) {
-                    // An acknowledged packet between two lost ones rules
-                    // them out as one persistent-congestion run.
-                    pc_run_start_ns = null;
-                    continue;
-                }
-                if (sp.declared_lost) continue;
+            while (i < items.len) : (i += 1) {
+                const sp = &items[i];
+                visited += 1;
+                if (sp.acked or sp.declared_lost) continue;
                 // RFC 9002 §6.1: only a packet sent before an acknowledged
                 // one can be lost, so the walk ends at the largest
                 // acknowledged; packets above it are left to the PTO.
-                const la = sstate.largest_acked orelse break;
-                if (sp.pn > la) break;
+                if (!have_la or sp.pn > la) break;
                 const pkt_lost = self.loss.isPacketThresholdLost(la, sp.pn);
                 var time_lost = false;
                 var deadline: ?u64 = null;
@@ -594,17 +588,9 @@ pub const Recovery = struct {
                 bytes_lost = addSaturatingUsize(bytes_lost, sp.size);
                 if (pkt_lost) pkt_threshold_lost_count += 1;
                 if (time_lost) time_threshold_lost_count += 1;
-                if (last_lost_time == null or sp.time_ns > last_lost_time.?) last_lost_time = sp.time_ns;
-                if (!pc_found) {
-                    const above_prev = if (prev_largest_acked) |prev| sp.pn > prev else true;
-                    if (!above_prev) {
-                        pc_run_start_ns = null;
-                    } else {
-                        const start = pc_run_start_ns orelse sp.time_ns;
-                        pc_run_start_ns = start;
-                        if (elapsedSince(sp.time_ns, start) >= pc_period) pc_found = true;
-                    }
-                }
+                // Send order: send times do not decrease along the walk.
+                if (first_lost_time == null) first_lost_time = sp.time_ns;
+                last_lost_time = sp.time_ns;
                 if (pkt_lost) {
                     logger.debugPrint("[P42-22-LOSS-PKT] space={s} pn={d} largest_acked={d} gap={d} threshold={d} bytes={d}\n", .{
                         @tagName(space),                                                                              sp.pn,                      sstate.largest_acked orelse 0,
@@ -620,7 +606,7 @@ pub const Recovery = struct {
             }
             // Newly acknowledged packets all lie at or below the largest
             // acknowledged; lost ones end at the walk's stop.
-            const acked_end = if (sstate.largest_acked) |la| sstate.upperBound(la) else 0;
+            const acked_end = if (have_la) sstate.upperBound(la) else 0;
             compact_len = @max(i, acked_end);
         } else for (sstate.sent.items) |sp| {
             sstate.entries_visited +%= 1;
@@ -753,9 +739,12 @@ pub const Recovery = struct {
         }
 
         // RFC 9002 §7.6.2, decided before compaction drops the acknowledged
-        // and lost entries it needs.
-        const persistent = bytes_lost > 0 and
-            (if (sstate.in_send_order) pc_found else self.persistentCongestion(sstate, compact_len, prev_largest_acked));
+        // and lost entries it needs. A qualifying run lies within the span
+        // of all packets lost here, so the run check (a second walk over
+        // the touched head) runs only when that span is long enough, which
+        // keeps it off the per-ACK path.
+        const persistent = bytes_lost > 0 and lostSpanReaches(self, first_lost_time, last_lost_time) and
+            self.persistentCongestion(sstate, compact_len, prev_largest_acked);
 
         // Compact: remove fully-processed entries (acked or declared_lost)
         sstate.compactHead(compact_len);
@@ -796,6 +785,13 @@ pub const Recovery = struct {
     /// ACK qualify: an earlier acknowledgement can only cover lower packet
     /// numbers and is no longer visible here (SONNY-6454: the span used to be
     /// taken over every lost packet, across acknowledged ones).
+    fn lostSpanReaches(self: *Recovery, first_lost: ?u64, last_lost: ?u64) bool {
+        const first = first_lost orelse return false;
+        const last = last_lost orelse return false;
+        const pc_period = mulSaturating(self.rtt.computePtoNsWithBackoff(0, self.timer_granularity_ns), @intCast(self.k_pc_threshold));
+        return elapsedSince(last, first) >= pc_period;
+    }
+
     fn persistentCongestion(self: *Recovery, sstate: *SpaceState, head_len: usize, prev_largest_acked: ?u64) bool {
         const pc_period = mulSaturating(self.rtt.computePtoNsWithBackoff(0, self.timer_granularity_ns), @intCast(self.k_pc_threshold));
         var run_start_ns: ?u64 = null;
