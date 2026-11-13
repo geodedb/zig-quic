@@ -149,7 +149,7 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 | NEWGAP-07 | Low | missing-feature | Reactive MAX_STREAMS on STREAMS_BLOCKED is log-only despite GAP-0003/#86 marked resolved | `src/quic/endpoint/frame_handler.zig` | RFC 9000 §4.6, §19.14 | **Fixed** (SONNY-6478) |
 | NEWGAP-08 | Low | missing-feature | Server never issues NEW_TOKEN for future address validation | (absent) | RFC 9000 §8.1.3 | **Open** |
 | NEWGAP-09 | Low | conformance/code-quality | `pto.zig` `.PtoApp` branch returns "not implemented"; dead module diverges from the live app-PTO path | `src/quic/endpoint/pto.zig` | RFC 9002 §6.2.4 | **Open** |
-| NEWGAP-10 | Medium | conformance | Initial/Handshake PTO fires on every 100 ms timer wake-up regardless of its deadline, and each firing raises the backoff shared with application data | `src/quic/connection/methods_b.zig`, `src/quic/endpoint.zig` | RFC 9002 §6.2.1 | **Open** |
+| NEWGAP-10 | Medium | conformance | Initial/Handshake PTO fires on every 100 ms timer wake-up regardless of its deadline, and each firing raises the backoff shared with application data | `src/quic/connection/methods_b.zig`, `src/quic/endpoint.zig` | RFC 9002 §6.2.1 | **Fixed** (v0.1.51) |
 | NEWGAP-11 | Medium | conformance | The client takes no RTT sample during the handshake: the server acknowledges its Initial and Handshake packets in separate ACK-only packets that the client never processes | `src/quic/endpoint/incoming.zig`, `src/quic/endpoint/incoming/module_b.zig` | RFC 9002 §5.1 | **Open** |
 
 ### NEWGAP-01: Received CID transport parameters not authenticated against on-wire CIDs
@@ -231,7 +231,7 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 - **Category:** conformance
 - **RFC:** RFC 9002 §6.2.1
 - **Location:** `src/quic/connection/methods_b.zig` (`computeAndMaybeArmPtoInitial`, `computeAndMaybeArmPtoHandshake`), `src/quic/endpoint.zig` (`processExpiredTimers`)
-- **Status:** **Open** (found with SONNY-6478, v0.1.51). The Initial and Handshake PTO timers are capped at 100 ms and send a probe whenever they fire, without checking the backed-off deadline (the application PTO was changed to check it). A slow handshake on a starved machine sends a probe roughly every 100 ms, and each firing raises `rec.pto_count`, which the application space shares. Since v0.1.51 the backoff is reset when the spaces are discarded (RFC 9002 A.11), so this no longer stalls application data. It still wastes packets during the handshake and delays a lost handshake packet's recovery. Fix: gate the handshake-space expiries the way `appPtoDue` gates the application one.
+- **Status:** **Fixed** (v0.1.51, found with SONNY-6478). The Initial and Handshake PTO timers wake at least every 100 ms and sent a probe on every wake-up without checking the backed-off deadline. A slow handshake on a starved machine therefore probed about ten times a second, and each probe raised `rec.pto_count`, which the application space shares: the high-parallel clients reached 240 and their application PTO deadline saturated. An expiry now probes only once `Connection.handshakePtoDue` reports the deadline has passed; an early wake-up re-arms the timer, as `appPtoDue` does for the application space. Covered by `zig build test-tail-loss-pto` ("Initial PTO probes follow the backed-off RFC 9002 deadline": 3 Initial packets in 1.5 s, previously 29).
 
 ### NEWGAP-11: no RTT sample from the handshake on the client
 

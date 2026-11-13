@@ -1309,6 +1309,18 @@ pub fn bind(comptime Connection: type) type {
             return now_ns +| self.rec.timer_granularity_ns >= deadline;
         }
 
+        /// Whether an expired Initial or Handshake PTO timer should send a
+        /// probe: its RFC 9002 §6.2.1 deadline (last ack-eliciting packet
+        /// in the space plus the backed-off PTO) has passed. The timers
+        /// wake at least every 100 ms; probing on every wake-up raised the
+        /// backoff shared with application data ten times a second
+        /// (NEWGAP-10). No probe when nothing ack-eliciting is in flight.
+        pub fn handshakePtoDue(self: *Connection, space: recovery.PacketNumberSpace, now_ns: u64) bool {
+            std.debug.assert(space != .Application);
+            const deadline = self.rec.ptoDeadlineNs(space) orelse return false;
+            return now_ns +| self.rec.timer_granularity_ns >= deadline;
+        }
+
         /// Begin DPLPMTUD probing from base (1200) upward. Requires app_tx_keys.
         /// Begin DPLPMTUD search phase (send first probe) if enabled.
         pub fn pmtudStart(self: *Connection, ep: anytype) void {

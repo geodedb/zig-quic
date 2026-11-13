@@ -2318,6 +2318,7 @@ pub const Connection = struct {
     pub const cancelPtoHandshake = methods_b.cancelPtoHandshake;
     pub const cancelPtoApp = methods_b.cancelPtoApp;
     pub const discardSpaceRecovery = methods_b.discardSpaceRecovery;
+    pub const handshakePtoDue = methods_b.handshakePtoDue;
     pub const computeAndMaybeArmPto = methods_b.computeAndMaybeArmPto;
     pub const appPtoDue = methods_b.appPtoDue;
     pub const pmtudStart = methods_b.pmtudStart;
