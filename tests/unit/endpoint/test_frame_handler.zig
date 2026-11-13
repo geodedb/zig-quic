@@ -481,7 +481,7 @@ test "QC-05 - MAX_STREAM_DATA for a peer-initiated uni stream is STREAM_STATE_ER
 // STREAM_DATA_BLOCKED Frame Tests (RFC 9000 §19.13)
 // =============================================================================
 
-test "RFC 9000 §19.13 - STREAM_DATA_BLOCKED is no-op" {
+test "RFC 9000 §19.13 - STREAM_DATA_BLOCKED is ack-eliciting and sends nothing for an unknown stream" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
     var ctx = createTestContext(conn);
@@ -491,9 +491,15 @@ test "RFC 9000 §19.13 - STREAM_DATA_BLOCKED is no-op" {
         .limit = 1000,
     };
 
+    const pn_before = conn.pn_app_tx;
     const result = frame_handler.handleStreamDataBlocked(&ctx, sdb);
 
-    try testing.expect(!result.saw_ack_eliciting);
+    // RFC 9002 §2: every frame but ACK, PADDING and CONNECTION_CLOSE is
+    // ack-eliciting (SONNY-6486: this used to assert the opposite).
+    try testing.expect(result.saw_ack_eliciting);
+    try testing.expect(!result.saw_close);
+    // No receive state for the stream: no MAX_STREAM_DATA to send.
+    try testing.expectEqual(pn_before, conn.pn_app_tx);
 }
 
 // =============================================================================
