@@ -1046,6 +1046,17 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "large_stream_flow_control")) return;
 
+    // SONNY-6454: loss detection and persistent congestion per RFC 9002.
+    const test_recovery_conformance = addTst(b, testlog_mod, compat_mod, "tests/test_recovery_rfc9002_conformance.zig", target, optimize);
+    test_recovery_conformance.root_module.addImport("quic_recovery", quic_recovery_mod);
+    const run_test_recovery_conformance = b.addRunArtifact(test_recovery_conformance);
+    const recovery_conformance_step = b.step("test-recovery-rfc9002-conformance", "Test loss detection and persistent congestion against RFC 9002");
+    recovery_conformance_step.dependOn(&run_test_recovery_conformance.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "recovery_rfc9002_conformance")) {
+        test_step.dependOn(&run_test_recovery_conformance.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "recovery_rfc9002_conformance")) return;
+
     // The native smoke lane exercises the same runtime helpers used by the
     // endpoint, recovery timers, Retry tokens, and non-FIPS crypto backend.
     const portable_runtime_test = addTst(b, testlog_mod, compat_mod, "tests/test_portable_runtime.zig", target, optimize);
