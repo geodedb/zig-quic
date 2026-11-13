@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.51] - 2026-11-13
+
 ### Fixed
 
 - Long-lived connections no longer slow down with every request or keep sending when idle. On v0.1.49, 1100 sequential request/response streams on one loopback connection went from ~14 ms to ~490 ms per exchange and timed out at the 262nd, and the idle connection sent ~4500 packets/s in each direction. Three defects (SONNY-6478):
