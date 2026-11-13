@@ -114,9 +114,12 @@ fn serverThread(ctx: ServerCtx) void {
             const n = api.readStream(c, s, &scratch) catch break;
             if (n == 0) {
                 if (api.isStreamFinished(c, s) and got == ctx.expected) {
+                    // Record it before replying: once the reply is written
+                    // the client can see its FIN and check `finished` while
+                    // this thread is still preempted.
+                    ctx.finished.store(true, .release);
                     _ = api.writeStream(c, s, "OK", true) catch break;
                     responded = true;
-                    ctx.finished.store(true, .release);
                 }
                 break;
             }
