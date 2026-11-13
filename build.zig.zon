@@ -1,6 +1,6 @@
 .{
     .name = .quic,
-    .version = "0.1.49",
+    .version = "0.1.50",
     .fingerprint = 0xc0795252512a1280,
     .minimum_zig_version = "0.16.0",
     .paths = .{
@@ -38,8 +38,8 @@
         //       .hash = "<seam-enabled-tls-hash>",
         //   },
         .tls = .{
-            .url = "git+https://gitlab.com/devnw/zig/tls.git?ref=v0.1.24#9518ef9fa5f2718c523ddccc04d4b68ff8bcb620",
-            .hash = "tls-0.1.24-mtEaLGHFKgC0dE9AXYJJTmRdEwJbG2kcznZmGQbPyrut",
+            .url = "git+https://gitlab.com/devnw/zig/tls.git?ref=v0.1.26#3b18dba2c69c0059b637f48d3f7ae33d0bfbd1ea",
+            .hash = "tls-0.1.26-mtEaLGMyKwBrUFENJgMGYmUyOFdArjrxBUiRUeAmHcb2",
         },
         // Thread pool for parallel operations
         .thread_pool = .{
