@@ -889,7 +889,10 @@ pub fn bind(comptime Connection: type) type {
                 self.tx_key_phase,
             );
             const pkt = packet_storage[0..pkt_len];
+            const sent_pn = self.pn_app_tx;
             _ = try self.send(pkt);
+            // Sent again until acknowledged (RFC 9000 §13.3; SONNY-6486).
+            self.noteControlPacket(sent_pn, fbs.getWritten());
             self.onShortHeaderPacketSent(pkt.len, true);
             self.maybeRetireStream(id);
         }
@@ -946,9 +949,11 @@ pub fn bind(comptime Connection: type) type {
             ) catch 0;
             if (pkt_len != 0) {
                 const pkt = packet_storage[0..pkt_len];
+                const sent_pn = self.pn_app_tx;
                 _ = self.send(pkt) catch |err| {
                     logger.warn("send STOP_SENDING response failed: {s}", .{@errorName(err)});
                 };
+                self.noteControlPacket(sent_pn, fbs.getWritten());
                 self.onShortHeaderPacketSent(pkt.len, true);
             }
             self.maybeRetireStream(stream_id);
@@ -1091,6 +1096,7 @@ pub fn bind(comptime Connection: type) type {
             _ = self.rec.onLossTimeExpired(now_ns);
             if (space == .Application) {
                 retransmitLostStreamPackets(self, largest, res.bytes_lost > 0);
+                self.onAckControlFrames(intervals, largest, res.bytes_lost > 0);
             }
             // Reset per-space PTO backoff if any ack-eliciting was acked
             if (res.bytes_acked > 0) switch (space) {

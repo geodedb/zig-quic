@@ -1225,9 +1225,12 @@ pub fn bind(comptime Connection: type) type {
             ) catch 0;
             if (pkt_len != 0) {
                 const pkt = packet_storage[0..pkt_len];
+                const sent_pn = self.pn_app_tx;
                 _ = self.send(pkt) catch |err| {
                     logger.warn("sendControlFrames send failed: {s}", .{@errorName(err)});
                 };
+                // Resent with current values if lost (RFC 9000 §13.3).
+                self.noteControlPacket(sent_pn, frames_bytes);
                 self.onShortHeaderPacketSent(pkt.len, true);
             }
         }

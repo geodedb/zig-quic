@@ -248,6 +248,7 @@ const Server = struct {
     done: std.atomic.Value(bool) = .init(false),
     dropper: Dropper,
     response: []const u8,
+    conn_out: std.atomic.Value(?*api.Connection) = .init(null),
 
     fn run(self: *Server) void {
         var conn: ?*api.Connection = null;
@@ -262,6 +263,7 @@ const Server = struct {
                     self.dropper.install(c);
                     c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                     conn = c;
+                    self.conn_out.store(c, .release);
                 }
             }
             const c = conn orelse continue;
@@ -379,7 +381,25 @@ test "SONNY-6486 lossy loopback: a transfer past the stream window survives lost
         const r = api.readStream(conn, sid, &reply) catch continue;
         if (r == 0 and api.isStreamFinished(conn, sid)) fin = true;
     }
-    if (!fin) std.debug.print("\n  SONNY-6486: MAX_STREAM_DATA dropped={d}, client wrote {d} of {d} bytes, no reply\n", .{ server.dropper.dropped.load(.monotonic), sent, size });
+    if (!fin) {
+        std.debug.print("\n  SONNY-6486: MAX_STREAM_DATA dropped={d}, client wrote {d} of {d} bytes, no reply\n", .{ server.dropper.dropped.load(.monotonic), sent, size });
+        if (server.conn_out.load(.acquire)) |sc| {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            sc.mu.lockUncancelable(io);
+            defer sc.mu.unlock(io);
+            if (sc.streams_rx.getPtr(0)) |rx| std.debug.print("  server: consumed={d} recv_off={d} lmsd={d} last_sent={d} state={s}\n", .{ rx.bytes_consumed_total, rx.recv_off, rx.local_max_stream_data, rx.last_sent_max_stream_data, @tagName(rx.state) });
+            std.debug.print("  server: ctrl tracked={d} pto_active={} pto_count={d} inflight={d} pn_tx={d}\n", .{ sc.ctrl_retx.count(), sc.pto_app_active, sc.rec.pto_count, sc.rec.cc.bytes_in_flight, sc.pn_app_tx });
+        }
+        conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        std.debug.print("  client: peer limit={d} retx tracked={d} retx sent={d} pto_active={} pto_count={d} inflight={d} largest_acked={?d} pn_tx={d} srtt_us={d}\n", .{ conn.peer_max_stream_data, conn.app_stream_retx.count(), conn.stream_retx_packets, conn.pto_app_active, conn.rec.pto_count, conn.rec.cc.bytes_in_flight, conn.rec.spaces[2].largest_acked, conn.pn_app_tx, conn.rec.rtt.smoothed_rtt_ns / 1000 });
+        var it = conn.app_stream_retx.iterator();
+        var shown: usize = 0;
+        while (it.next()) |kv| : (shown += 1) {
+            if (shown >= 4) break;
+            std.debug.print("  client retx pn={d} off={d} len={d} attempts={d}\n", .{ kv.key_ptr.*, kv.value_ptr.offset, kv.value_ptr.data.len, kv.value_ptr.retransmit_count });
+        }
+        conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    }
     try testing.expect(server.dropper.dropped.load(.monotonic) > 0);
     try testing.expectEqual(size, sent);
     try testing.expect(fin);

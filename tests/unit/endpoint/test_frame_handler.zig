@@ -68,6 +68,7 @@ fn createTestConnection() !*conn_mod.Connection {
     conn.peer_streams_retired = .{ 0, 0 };
     conn.peer_stream_gaps = .empty;
     conn.streams_retired = 0;
+    conn.ctrl_retx = .empty;
     conn.pn_app_tx = 0;
     conn.tx_key_phase = false;
     conn.app_tx_keys = null;
@@ -100,6 +101,7 @@ fn createTestConnection() !*conn_mod.Connection {
 // Test helper: Cleanup test connection
 fn destroyTestConnection(conn: *conn_mod.Connection) void {
     conn.peer_stream_gaps.deinit(test_allocator);
+    conn.deinitControlTracking();
     conn.initial_token.deinit(test_allocator);
     conn.reset_tokens.deinit(test_allocator);
     // Clean up datagram inbox

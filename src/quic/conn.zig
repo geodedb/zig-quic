@@ -421,6 +421,7 @@ const AckDesc = struct { largest: u64, first_range: u64, ranges: []const frame.A
 
 // Reassembly support – canonical definitions live in connection/stream.zig
 const stream_mod = @import("connection/stream.zig");
+const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
 const Segment = stream_mod.Segment;
 pub const StreamRx = stream_mod.StreamRx;
 pub const StreamReceiveState = stream_mod.ReceiveState;
@@ -929,6 +930,9 @@ pub const Connection = struct {
     peer_stream_gaps: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Diagnostic counter: streams whose state has been released.
     streams_retired: u64 = 0,
+    /// Control frames (MAX_*, RESET_STREAM) in flight by packet number, for
+    /// retransmission when lost (SONNY-6486, connection/ctrl_retx.zig).
+    ctrl_retx: std.AutoHashMapUnmanaged(u64, ctrl_retx_mod.Entry) = .empty,
     conn_send_off: u64 = 0,
     conn_recv_total: u64 = 0,
     // RFC 9000 §4.1 connection-level receive flow control (QC-01): running sum
@@ -1418,6 +1422,7 @@ pub const Connection = struct {
         self.peer_streams_retired = .{ 0, 0 };
         self.peer_stream_gaps = .empty;
         self.streams_retired = 0;
+        self.ctrl_retx = .empty;
         self.tx_sent_bytes_since_key = 0;
         self.handshake_done_sent = false;
         self.handshake_done_seen = false;
@@ -1672,6 +1677,7 @@ pub const Connection = struct {
         }
         if (self.stream_txs_init) self.stream_txs.deinit();
         self.peer_stream_gaps.deinit(self.allocator.*);
+        self.deinitControlTracking();
         if (self.app_stream_retx_init) {
             var retx_it = self.app_stream_retx.iterator();
             while (retx_it.next()) |entry| {
@@ -2216,6 +2222,7 @@ pub const Connection = struct {
     const methods_b = @import("connection/methods_b.zig").bind(@This());
     const methods_c = @import("connection/methods_c.zig").bind(@This());
     const methods_retire = @import("connection/stream_retire.zig").bind(@This());
+    const methods_ctrl = ctrl_retx_mod.bind(@This());
 
     pub const storeNegotiatedAlpn = methods_a.storeNegotiatedAlpn;
     pub const storePeerTransportParams = methods_a.storePeerTransportParams;
@@ -2343,6 +2350,9 @@ pub const Connection = struct {
     pub const noteStreamPacketTracked = methods_retire.noteStreamPacketTracked;
     pub const noteStreamPacketReleased = methods_retire.noteStreamPacketReleased;
     pub const maybeSendMaxStreams = methods_retire.maybeSendMaxStreams;
+    pub const noteControlPacket = methods_ctrl.noteControlPacket;
+    pub const onAckControlFrames = methods_ctrl.onAckControlFrames;
+    pub const deinitControlTracking = methods_ctrl.deinitControlTracking;
 };
 
 /// Local CID entry (minimal for now). Will be expanded with expiration/retire markers.

@@ -492,11 +492,18 @@ pub fn generateAndSendAck(
                     if (pkt_len != 0) {
                         const pkt = packet_storage[0..pkt_len];
                         const send_start_ns = compat.nanoTimestamp();
+                        // MAX_* frames make the packet ack-eliciting, and it
+                        // is resent with current values if lost (RFC 9000
+                        // §13.3; SONNY-6486).
+                        const carries_control = fc_frames_sent > 0 or sent_max_data != null or
+                            sent_max_streams_bidi != null or sent_max_streams_uni != null;
+                        const ack_pn = conn.pn_app_tx;
                         // CANARY: REQ=REQ-QUIC-HC-086; FEATURE="QUIC High-Concurrency Requests"; ASPECT=AckOnlySingleSend; STATUS=IMPL; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-27
                         // sendAppPacketAndTrack is the single send/accounting
                         // path. Sending once here and once inside the helper
                         // doubled normal ACK traffic during response fan-out.
-                        const sent_ok = sendAppPacketAndTrack(ack_ctx, pkt, false, "normal ACK");
+                        const sent_ok = sendAppPacketAndTrack(ack_ctx, pkt, carries_control, "normal ACK");
+                        if (sent_ok and carries_control) conn.noteControlPacket(ack_pn, frames_buf.items);
                         const send_end_ns = compat.nanoTimestamp();
                         const send_duration_us = @as(u64, @intCast(@abs(send_end_ns - send_start_ns))) / 1000;
                         const total_delay_us = delay_since_rx_us + send_duration_us;
