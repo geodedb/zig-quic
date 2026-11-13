@@ -1251,6 +1251,27 @@ pub fn bind(comptime Connection: type) type {
             self.resetPtoBackoffApp();
         }
 
+        /// Keys for the Initial or Handshake space were discarded (RFC 9001
+        /// §4.9): drop that space's loss recovery state and stop its PTO
+        /// (RFC 9002 §6.4). Without this its packets stayed in flight for
+        /// ever, and the PTO backoff their probes raised (shared with the
+        /// application space) was never reset.
+        pub fn discardSpaceRecovery(self: *Connection, space: recovery.PacketNumberSpace) void {
+            self.rec.discardSpace(space);
+            switch (space) {
+                .Initial => {
+                    self.pto_initial_active = false;
+                    self.pto_initial_count = 0;
+                },
+                .Handshake => {
+                    self.pto_handshake_active = false;
+                    self.pto_handshake_count = 0;
+                },
+                .Application => unreachable,
+            }
+            self.markPtoDirty();
+        }
+
         /// Compute PTO for Application space and arm timer if not active.
         /// Recompute earliest PTO across spaces and (re)arm timer if needed.
         pub fn computeAndMaybeArmPto(self: *Connection, ep: anytype) void {
@@ -1867,6 +1888,7 @@ pub fn bind(comptime Connection: type) type {
             // Clear cached Initial keys when they're dropped
             self.initial_rx_keys = null;
             self.initial_tx_keys = null;
+            self.discardSpaceRecovery(.Initial);
 
             // RFC 9001 §4.1.2: Server MUST wait until peer Finished is received before dropping handshake keys.
             // Client can drop immediately after sending its Finished.
@@ -1887,6 +1909,7 @@ pub fn bind(comptime Connection: type) type {
                 logger.debugPrint("{s}: Dropping Handshake keys (peer_finished_verified={})\n", .{ if (self.role == .Server) "Server" else "Client", self.peer_finished_verified });
                 self.hs_rx_keys = null;
                 self.hs_tx_keys = null;
+                self.discardSpaceRecovery(.Handshake);
                 if (self.crypto_retx_handshake) |buf| {
                     self.allocator.free(buf);
                     self.crypto_retx_handshake = null;

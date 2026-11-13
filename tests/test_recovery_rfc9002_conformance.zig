@@ -116,3 +116,38 @@ test "RFC 9002 7.6.2 a run of lost packets spanning the period is persistent con
     try testing.expectEqual(@as(usize, 3 * 1200), res.bytes_lost);
     try testing.expectEqual(2 * rec.cc.mds, rec.cc.cwnd);
 }
+
+test "RFC 9002 6.4 discarding a handshake space releases its packets and resets the PTO backoff" {
+    // RFC 9002 §6.4 / A.11. Hundreds of Initial/Handshake PTO probes left
+    // in flight with the backoff past 300 made the application PTO
+    // deadline effectively infinite (SONNY-6478 v0.1.51 CI).
+    var rec = recovery.Recovery.init(testing.allocator);
+    defer rec.deinit();
+    const t0: u64 = 1_000 * std.time.ns_per_s;
+    var pn: u64 = 0;
+    while (pn < 300) : (pn += 1) try rec.onPacketSent(.Handshake, pn, 1200, true, t0 + pn);
+    try rec.onPacketSent(.Initial, 0, 1200, true, t0);
+    rec.pto_count = 318;
+    try rec.onPacketSent(.Application, 0, 500, true, t0 + 1_000);
+    try testing.expectEqual(@as(usize, 301 * 1200 + 500), rec.cc.bytes_in_flight);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), rec.ptoDeadlineNs(.Application).?);
+
+    rec.discardSpace(.Initial);
+    rec.discardSpace(.Handshake);
+    try testing.expectEqual(@as(usize, 500), rec.cc.bytes_in_flight);
+    try testing.expectEqual(@as(u32, 0), rec.pto_count);
+    try testing.expectEqual(@as(usize, 0), rec.spaces[1].sent.items.len);
+    try testing.expect(rec.ptoDeadlineNs(.Handshake) == null);
+    // The application PTO is again one un-backed-off PTO after its send.
+    const pto = rec.rtt.computePtoNsWithBackoff(0, rec.timer_granularity_ns);
+    try testing.expectEqual(t0 + 1_000 + pto, rec.ptoDeadlineNs(.Application).?);
+
+    // Only the first discard has an effect; a late send into a discarded
+    // space is not counted.
+    rec.pto_count = 2;
+    rec.discardSpace(.Handshake);
+    try testing.expectEqual(@as(u32, 2), rec.pto_count);
+    try rec.onPacketSent(.Handshake, 400, 1200, true, t0 + 2_000);
+    try testing.expectEqual(@as(usize, 500), rec.cc.bytes_in_flight);
+    try testing.expectEqual(@as(usize, 0), rec.spaces[1].sent.items.len);
+}

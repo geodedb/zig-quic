@@ -520,6 +520,7 @@ pub fn processShortHeaderResolved(
             });
             conn.hs_rx_keys = null;
             conn.hs_tx_keys = null;
+            conn.discardSpaceRecovery(.Handshake);
             if (conn.crypto_retx_handshake) |buf| {
                 conn.allocator.free(buf);
                 conn.crypto_retx_handshake = null;

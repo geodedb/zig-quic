@@ -240,6 +240,7 @@ pub fn bind(comptime Connection: type) type {
             self.initial_keys_dropped = true;
             self.initial_rx_keys = null;
             self.initial_tx_keys = null;
+            self.discardSpaceRecovery(.Initial);
             self.handshake_done_sent = true;
         }
 

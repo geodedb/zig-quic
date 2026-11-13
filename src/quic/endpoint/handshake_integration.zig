@@ -563,6 +563,7 @@ pub fn installApplicationKeys(
     conn.initial_keys_dropped = true;
     conn.initial_rx_keys = null;
     conn.initial_tx_keys = null;
+    conn.discardSpaceRecovery(.Initial);
 
     // RFC 9001 §4.1.2: Server MUST wait until peer Finished is received before dropping handshake keys.
     // Client can drop immediately after sending its Finished.
@@ -583,6 +584,7 @@ pub fn installApplicationKeys(
         logger.debugPrint("  {s}: Dropping Handshake keys (peer_finished_verified={})\n", .{ if (conn.role == .Server) "Server" else "Client", conn.peer_finished_verified });
         conn.hs_rx_keys = null;
         conn.hs_tx_keys = null;
+        conn.discardSpaceRecovery(.Handshake);
         if (conn.crypto_retx_handshake) |buf| {
             conn.allocator.free(buf);
             conn.crypto_retx_handshake = null;

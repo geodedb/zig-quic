@@ -84,6 +84,8 @@ const SpaceState = struct {
     /// (RFC 9002 Appendix A.3 time_of_last_ack_eliciting_packet), the base
     /// of the PTO deadline.
     last_ack_eliciting_sent_ns: ?u64 = null,
+    /// Keys for this space were discarded (see Recovery.discardSpace).
+    discarded: bool = false,
     // Last observed ECN counters from peer's ACK_ECN for this space
     ecn_last: frame.EcnCounts = .{ .ect0 = 0, .ect1 = 0, .ce = 0 },
     ecn_seen_any: bool = false,
@@ -358,6 +360,8 @@ pub const Recovery = struct {
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         defer self.refreshAtomicMirrors(); // runs before unlock (LIFO defer)
         const idx = spaceIdx(space);
+        // A discarded space's keys are gone; nothing sent in it can count.
+        if (self.spaces[idx].discarded) return;
 
         // RFC 9002 §A.1 / §2: Only ack-eliciting packets are tracked for loss
         // recovery. Non-ack-eliciting (ACK-only) packets are never individually
@@ -1070,6 +1074,29 @@ pub const Recovery = struct {
         const cur = self.spaces[idx].loss_time_ns;
         if (cur == null or deadline < cur.?) self.spaces[idx].loss_time_ns = deadline;
         return deadline;
+    }
+
+    /// RFC 9002 §6.4 / Appendix A.11 (OnPacketNumberSpaceDiscarded): the
+    /// keys for the Initial or Handshake space are gone (RFC 9001 §4.9), so
+    /// its packets can never be acknowledged or resent. Remove them from
+    /// bytes_in_flight, forget them and reset the PTO backoff. Only the
+    /// first call for a space has an effect.
+    pub fn discardSpace(self: *Recovery, space: PacketNumberSpace) void {
+        std.debug.assert(space != .Application);
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer self.refreshAtomicMirrors(); // runs before unlock (LIFO defer)
+        const sstate = &self.spaces[spaceIdx(space)];
+        if (sstate.discarded) return;
+        sstate.discarded = true;
+        for (sstate.sent.items) |sp| {
+            if (!sp.ack_eliciting or sp.acked or sp.declared_lost) continue;
+            self.cc.bytes_in_flight -|= sp.size;
+        }
+        sstate.sent.clearRetainingCapacity();
+        sstate.loss_time_ns = null;
+        sstate.last_ack_eliciting_sent_ns = null;
+        self.pto_count = 0;
     }
 
     /// RFC 9002 §6.2.1 / Appendix A.8 PTO deadline for `space`: the send
