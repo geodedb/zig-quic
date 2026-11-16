@@ -305,3 +305,102 @@ test "SONNY-6649 1-RTT packet numbers stay decodable after a long blackout (RFC 
     try testing.expectEqual(sent, server.received.load(.acquire));
     _ = api.close(conn, 0, "done") catch {};
 }
+
+// ---------------------------------------------------------------------------
+// Key updates and handshake confirmation (RFC 9001 §4.1.2, §6.1).
+// ---------------------------------------------------------------------------
+
+const unconfirmed_packets: u64 = 700;
+
+test "SONNY-6649 no key update before the handshake is confirmed (RFC 9001 §6.1)" {
+    // RFC 9001 §6.1: "An endpoint MUST NOT initiate a key update prior to
+    // having confirmed the handshake (Section 4.1.2)." A client confirms the
+    // handshake when it receives HANDSHAKE_DONE (§4.1.2); before that it can
+    // already send 1-RTT data. The client initiated a key update after 512
+    // ack-eliciting packets whether or not the handshake was confirmed. Here
+    // the relay drops every 1-RTT datagram from the server, HANDSHAKE_DONE
+    // included, while the client sends 700 packets; then lets them through.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const port = next_port.fetchAdd(1, .seq_cst);
+    var server: Server = undefined;
+    server = .{ .ep = undefined, .config = undefined };
+    try server.start(port);
+    defer server.stop();
+    var relay = try Relay.init(port);
+    defer relay.deinit();
+    relay.down.block_short.store(true, .release);
+    relay.up.rule = relay_mod.observeGenerations;
+    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer {
+        relay.done.store(true, .release);
+        relay_thread.join();
+    }
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    var target_buf: [32]u8 = undefined;
+    const target = try std.fmt.bufPrint(&target_buf, "127.0.0.1:{d}", .{relay.front_port});
+    const conn = try api.connect(&client_ep, target, "localhost");
+    // Handshake complete (the server's Finished verified, 1-RTT keys), but
+    // not confirmed: HANDSHAKE_DONE travels in a 1-RTT packet.
+    const hs_deadline = nowMs() + 5_000;
+    while (nowMs() < hs_deadline and !(api.isHandshakeConfirmed(conn) and serverHasAppKeys(server.conn.load(.acquire)))) _ = client_ep.pollWithStats(1) catch {};
+    try testing.expect(api.isHandshakeConfirmed(conn));
+    relay.up.publish(conn);
+
+    var client_done = std.atomic.Value(bool).init(false);
+    const cli_thread = try std.Thread.spawn(.{}, clientPollThread, .{ &client_ep, &client_done });
+    defer {
+        client_done.store(true, .release);
+        cli_thread.join();
+    }
+
+    const sid = try api.openStream(conn, true);
+    var sent: u64 = 0;
+    const write_deadline = nowMs() + 30_000;
+    while (nowMs() < write_deadline) {
+        conn.mu.lockUncancelable(io);
+        const pn_tx = conn.pn_app_tx;
+        conn.mu.unlock(io);
+        if (pn_tx >= unconfirmed_packets) break;
+        const n = api.writeStream(conn, sid, "0123456789abcdef", false) catch |err| switch (err) {
+            error.FlowControlBlocked => 0,
+            else => return err,
+        };
+        sent += n;
+        if (n == 0) sleepUs(100);
+    }
+    sleepUs(100_000);
+    conn.mu.lockUncancelable(io);
+    const confirmed = conn.handshake_done_seen;
+    const tx_gen = conn.tx_key_gen;
+    conn.mu.unlock(io);
+    const wire_gen = @atomicLoad(u32, &relay.up.state.max_gen, .acquire);
+    const wire_pn = @atomicLoad(u64, &relay.up.state.max_pn, .acquire);
+    testlog.print("\n  SONNY-6649 unconfirmed: client sent pn up to {d}, handshake_done_seen={} tx key gen={d} key gen on the wire={d}\n", .{ wire_pn, confirmed, tx_gen, wire_gen });
+    try testing.expect(!confirmed);
+    try testing.expect(wire_pn + 1 >= unconfirmed_packets);
+    try testing.expectEqual(@as(u64, 0), tx_gen);
+    try testing.expectEqual(@as(u32, 0), wire_gen);
+
+    // Once the server's 1-RTT packets get through, the transfer completes.
+    relay.down.block_short.store(false, .release);
+    while (true) {
+        _ = api.writeStream(conn, sid, "", true) catch |err| switch (err) {
+            error.FlowControlBlocked => {
+                sleepUs(100);
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
+    const deadline = nowMs() + 30_000;
+    while (nowMs() < deadline and !server.finished.load(.acquire)) sleepUs(1_000);
+    testlog.print("  SONNY-6649 unblocked: finished={} delivered={d} of {d}\n", .{ server.finished.load(.acquire), server.received.load(.acquire), sent });
+    try testing.expect(server.finished.load(.acquire));
+    try testing.expectEqual(sent, server.received.load(.acquire));
+    _ = api.close(conn, 0, "done") catch {};
+}

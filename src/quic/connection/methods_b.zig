@@ -2011,6 +2011,16 @@ pub fn bind(comptime Connection: type) type {
         pub fn maybeTriggerKeyUpdateOnSend(self: *Connection, bytes_sent: usize) void {
             if (self.app_tx_keys == null or self.app_tx_secret == null) return;
             if (self.disable_auto_key_update) return;
+            // RFC 9001 §6.1: "An endpoint MUST NOT initiate a key update
+            // prior to having confirmed the handshake (Section 4.1.2)." A
+            // server confirms it when the handshake completes, a client when
+            // it receives HANDSHAKE_DONE (§4.1.2). hasConfirmedAppTxKeys()
+            // is handshake completion, which a client reaches earlier.
+            const confirmed = switch (self.role) {
+                .Server => self.peer_finished_verified,
+                .Client => self.handshake_done_seen,
+            };
+            if (!confirmed) return;
             // Do not trigger another while an update is in progress
             if (self.tx_update_in_progress) return;
             // Simple thresholds (tunable): after 64 packets or 64 KiB

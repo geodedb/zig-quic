@@ -77,6 +77,13 @@ pub fn dropPacketNumberRange(st: *RuleState, info: ShortInfo, g: u32) bool {
     return true;
 }
 
+/// Forwards every packet, recording the largest key generation seen.
+pub fn observeGenerations(st: *RuleState, info: ShortInfo, g: u32) bool {
+    if (info.pn > st.max_pn) st.max_pn = info.pn;
+    if (g > st.max_gen) st.max_gen = g;
+    return true;
+}
+
 pub const capture_capacity: usize = 2048;
 
 /// One direction of the relay. Tracks the sender's key generation as seen on
@@ -92,6 +99,9 @@ pub const Link = struct {
     gen: u32 = 0,
     gen_phase: bool = false,
     gen_start_pn: u64 = 0,
+    /// While set, every datagram starting with a short header (1-RTT) is
+    /// dropped, whether or not its sender's keys are published yet.
+    block_short: std.atomic.Value(bool) = .init(false),
     /// When set, the next 1-RTT datagram forwarded is copied to `captured`.
     capture: std.atomic.Value(bool) = .init(false),
     captured: [capture_capacity]u8 = undefined,
@@ -149,6 +159,10 @@ pub const Link = struct {
 
     /// Whether a datagram is forwarded.
     fn forward(self: *Link, pkt: []const u8) bool {
+        if (self.block_short.load(.acquire) and pkt.len > 0 and (pkt[0] & 0x80) == 0) {
+            self.state.dropped += 1;
+            return false;
+        }
         const info = self.decodeShort(pkt) orelse return true;
         if (self.capture.load(.acquire) and pkt.len <= capture_capacity) {
             @memcpy(self.captured[0..pkt.len], pkt);
