@@ -1122,6 +1122,23 @@ pub fn build(b: *std.Build) void {
     }
     if (filter != null and std.mem.eql(u8, filter.?, "sonny6655_cid_retransmission")) return;
 
+    // SONNY-6668: the client issues connection IDs (RFC 9000 §5.1.1) and
+    // resends a lost NEW_CONNECTION_ID. Real endpoints over a loopback UDP
+    // relay that drops the client's 1-RTT datagrams.
+    const test_sonny6668 = addTst(b, testlog_mod, compat_mod, "tests/test_sonny6668_client_new_cid.zig", target, optimize);
+    test_sonny6668.root_module.addImport("quic_api", quic_api_mod);
+    test_sonny6668.root_module.addImport("quic_config", quic_config_mod);
+    test_sonny6668.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    test_sonny6668.root_module.addImport("test_certs", test_certs_mod);
+    test_sonny6668.root_module.addImport("quic_build_options", build_options_mod);
+    const run_test_sonny6668 = b.addRunArtifact(test_sonny6668);
+    const sonny6668_step = b.step("test-sonny6668-client-new-cid", "Test that the client issues connection IDs and resends a lost NEW_CONNECTION_ID");
+    sonny6668_step.dependOn(&run_test_sonny6668.step);
+    if (filter == null or std.mem.eql(u8, filter.?, "sonny6668_client_new_cid")) {
+        test_step.dependOn(&run_test_sonny6668.step);
+    }
+    if (filter != null and std.mem.eql(u8, filter.?, "sonny6668_client_new_cid")) return;
+
     // SONNY-6656: key update windows, packet by packet through a real
     // client endpoint's receive path: previous-phase packets across a packet
     // number gap are opened for three PTOs and discarded after (RFC 9001
