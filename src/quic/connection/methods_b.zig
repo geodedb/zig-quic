@@ -301,7 +301,13 @@ pub fn bind(comptime Connection: type) type {
         /// Encode and send `tracked` as a STREAM frame in a new 1-RTT packet
         /// numbered `self.pn_app_tx`. Returns the packet length if the whole
         /// datagram was sent; on any failure nothing was sent.
-        fn sendStreamRetransmission(self: *Connection, tx: anytype, tracked: RetxEntry(Connection)) ?usize {
+        ///
+        /// The send keys are read here, with the key phase: the previous
+        /// retransmission's onShortHeaderPacketSent can start a key update,
+        /// and a packet protected with the old keys but carrying the new key
+        /// phase cannot be decrypted (RFC 9001 §6; SONNY-6649).
+        fn sendStreamRetransmission(self: *Connection, tracked: RetxEntry(Connection)) ?usize {
+            const tx = self.app_tx_keys orelse return null;
             var frame_storage: [2048]u8 = undefined;
             var frame_stream = @import("compat").fixedBufWriter(&frame_storage);
             _ = (frame.Frame{
@@ -351,7 +357,6 @@ pub fn bind(comptime Connection: type) type {
             if (!self.app_stream_retx_init) return;
             if (!self.hasConfirmedAppTxKeys()) return;
             const largest_acked = largest_acked_opt orelse return;
-            const tx = self.app_tx_keys.?;
 
             var retransmitted: usize = 0;
             var i: usize = 0;
@@ -379,7 +384,7 @@ pub fn bind(comptime Connection: type) type {
                 // A failed send (WouldBlock, pool exhausted) leaves the entry
                 // tracked for the next ACK or PTO. Stop rather than re-encode
                 // every remaining lost packet against a full socket.
-                const pkt_len = sendStreamRetransmission(self, tx, tracked_ptr.*) orelse break;
+                const pkt_len = sendStreamRetransmission(self, tracked_ptr.*) orelse break;
                 self.retx_diag.noteRetransmit(tracked_ptr.stream_id, tracked_ptr.offset, tracked_ptr.data.len, tracked_ptr.fin);
                 self.retx_diag.noteSent(self.allocator.*, next_pn, tracked_ptr.stream_id, tracked_ptr.offset, tracked_ptr.data.len, tracked_ptr.fin);
                 var tracked = self.app_stream_retx.fetchRemove(lost_pn).?.value;
