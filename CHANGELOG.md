@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.52] - 2026-11-15
+
+### Changed
+
+- thread-pool v0.2.11 and tls v0.1.28 (SONNY-6630, the thread-pool diamond cascade). tls v0.1.28 pins the same thread-pool. Only the lazy otel v0.1.28 dependency still pins tls v0.1.24 and thread-pool v0.2.9; it is re-pinned in a later release.
+
 ### Fixed
 
 - A long transfer no longer dies after a burst loss right after a key update (SONNY-6522, NEWGAP-12). Two defects let one endpoint's send keys get two generations ahead of the peer's receive keys, after which the peer could decrypt nothing it sent: the receiver kept polling, the sender kept probing, and no packet was ever acknowledged again. The stalls of the 16/64 MiB loopback transfers under CPU starvation ("key-phase desync" with the key phase bits different, and "PTO probes that never reach the connection" with them equal) were both this.
