@@ -332,9 +332,10 @@ test "SONNY-6655 connection IDs the peer retires are retired with RETIRE_CONNECT
     while (nowMs() < hs_deadline and !(api.isHandshakeConfirmed(conn) and server.conn.load(.acquire) != null)) _ = client_ep.pollWithStats(1) catch {};
     try testing.expect(api.isHandshakeConfirmed(conn));
 
-    // The client issues connection IDs up to the server's limit and sends
-    // them (the client stack only does this on demand), and waits until the
-    // server holds them; "newest" is the one with the largest sequence.
+    // The client has issued connection IDs up to the server's limit when it
+    // confirmed the handshake (SONNY-6668); make sure all are sent, and wait
+    // until the server holds them. "newest" is the one with the largest
+    // sequence.
     conn.mu.lockUncancelable(io);
     _ = try conn.ensureLocalConnectionIdSupply();
     while ((try conn.flushPendingNewConnectionIds()) > 0) {}
