@@ -3149,6 +3149,7 @@ pub fn build(b: *std.Build) void {
         "loss_detection_scan",
         "send_buffer_alloc",
     };
+    var bench_micro_exes: std.ArrayList(*std.Build.Step.Compile) = .empty;
     for (isolated_micro_suites) |suite_name| {
         const suite_mod = b.createModule(.{
             .root_source_file = b.path(b.fmt("benchmarks/micro/{s}.zig", .{suite_name})),
@@ -3174,10 +3175,21 @@ pub fn build(b: *std.Build) void {
         suite_exe.root_module.addImport("bench_common", bench_common_mod);
         suite_exe.root_module.addImport("micro_suite", suite_mod);
         run_isolated_runner.addPrefixedArtifactArg(b.fmt("--micro-exe=micro/{s}=", .{suite_name}), suite_exe);
+        bench_micro_exes.append(b.allocator, suite_exe) catch @panic("OOM");
     }
     if (b.args) |args| run_isolated_runner.addArgs(args);
     const bench_isolated_step = b.step("bench-isolated", "Run micro benchmarks, one executable per suite (--suite=micro|<scenario>, --output=<path>)");
     bench_isolated_step.dependOn(&run_isolated_runner.step);
+
+    // `bench-build` (SONNY-6669): compile every bench executable without
+    // running it, for any -Dtarget. scripts/bench_cross_compile.sh runs it
+    // for each release target so the suite cannot stop compiling for macOS
+    // or Windows unnoticed again (it did once std.time.Timer was removed).
+    const bench_build_step = b.step("bench-build", "Compile the bench suite (runner, isolated micro suites, comparator) without running it");
+    bench_build_step.dependOn(&install_bench_runner.step);
+    bench_build_step.dependOn(&install_bench_compare.step);
+    bench_build_step.dependOn(&b.addInstallArtifact(isolated_runner, .{}).step);
+    for (bench_micro_exes.items) |exe| bench_build_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     // DEPRECATED retired-name aliases. Each invokes the runner with a fixed
     // --suite=<scenario_short_name>. bench-throughput and bench-handshake

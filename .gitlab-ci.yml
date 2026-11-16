@@ -856,6 +856,27 @@ stress-integration-20x:
       - stress-results/
     expire_in: 30 days
 
+# SONNY-6669: the bench suite compiles for every release target. It stopped
+# compiling for macOS and Windows (std.time.Timer, removed in Zig 0.16) and
+# no job noticed, because the suite was only ever built for Linux.
+bench-cross-compile:
+  stage: test
+  image: debian:bookworm-slim
+  tags:
+    - company
+    - linux
+    - x86
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+  cache: *quic-zig-cache
+  before_script:
+    - *install-zig
+  script:
+    - bash scripts/bench_cross_compile.sh
+
 runtime-smoke-macos:
   stage: test
   # Installs its own toolchain and uses no Linux build/FIPS artifacts.
@@ -874,6 +895,7 @@ runtime-smoke-macos:
         - src/fips_backend/std_shim.zig
         - tests/test_portable_runtime.zig
         - scripts/native_runtime_smoke.sh
+        - benchmarks/**/*
     - if: $ENABLE_NATIVE_RUNTIME_SMOKE == "true" && $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $ENABLE_NATIVE_RUNTIME_SMOKE == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $ENABLE_NATIVE_RUNTIME_SMOKE == "true" && $CI_COMMIT_TAG
