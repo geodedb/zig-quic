@@ -224,6 +224,7 @@ pub fn bind(comptime Connection: type) type {
             const tx = self.app_tx_keys orelse return error.NoApplicationKeys;
             const packet_storage = try self.packet_pool.checkout();
             defer self.packet_pool.release(packet_storage);
+            const sent_pn = self.pn_app_tx;
             const pkt_len = try packet.encodeShortProtectedInto(
                 packet_storage,
                 self.shortHeaderDcid(),
@@ -236,6 +237,7 @@ pub fn bind(comptime Connection: type) type {
             const pkt = packet_storage[0..pkt_len];
             _ = try self.send(pkt);
             self.onShortHeaderPacketSent(pkt.len, true);
+            self.handshake_done_pn = sent_pn;
 
             self.initial_keys_dropped = true;
             self.initial_rx_keys = null;

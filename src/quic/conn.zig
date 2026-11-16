@@ -729,6 +729,10 @@ pub const Connection = struct {
     // Lifecycle flags
     handshake_done_sent: bool = false,
     handshake_done_seen: bool = false,
+    /// Server: packet number of the latest 1-RTT packet that carried
+    /// HANDSHAKE_DONE, until an ACK covers it. RFC 9000 §13.3: "The
+    /// HANDSHAKE_DONE frame MUST be retransmitted until it is acknowledged."
+    handshake_done_pn: ?u64 = null,
     /// Last non-retryable handshake/path setup error observed by connection processing.
     last_handshake_error: ?anyerror = null,
     /// Deferred Handshake packet flush. Clients retain Finished here after a
@@ -1462,6 +1466,7 @@ pub const Connection = struct {
         self.ctrl_retx = .empty;
         self.tx_sent_bytes_since_key = 0;
         self.handshake_done_sent = false;
+        self.handshake_done_pn = null;
         self.handshake_done_seen = false;
         self.pending_hs_send = false;
         self.last_handshake_error = null;

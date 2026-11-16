@@ -1956,7 +1956,9 @@ pub fn bind(comptime Connection: type) type {
                 _ = (frame.Frame{ .max_data = .{ .max = self.local_max_data } }).write(w) catch 0;
                 _ = (frame.Frame{ .max_streams_bidi = .{ .max = self.local_max_streams_bidi } }).write(w) catch 0;
                 // NOTE: Session tickets removed - Context API doesn't support queueNewSessionTicket yet
+                const sent_pn = self.pn_app_tx;
                 self.sendControlFrames(fbs.getWritten());
+                if (self.pn_app_tx != sent_pn) self.handshake_done_pn = sent_pn;
                 self.handshake_done_sent = true;
             }
         }

@@ -385,7 +385,7 @@ test "SONNY-6649 no key update before the handshake is confirmed (RFC 9001 §6.1
     try testing.expectEqual(@as(u64, 0), tx_gen);
     try testing.expectEqual(@as(u32, 0), wire_gen);
 
-    // Once the server's 1-RTT packets get through, the transfer completes.
+    // Once HANDSHAKE_DONE gets through, the transfer completes.
     relay.down.block_short.store(false, .release);
     while (true) {
         _ = api.writeStream(conn, sid, "", true) catch |err| switch (err) {
@@ -399,8 +399,19 @@ test "SONNY-6649 no key update before the handshake is confirmed (RFC 9001 §6.1
     }
     const deadline = nowMs() + 30_000;
     while (nowMs() < deadline and !server.finished.load(.acquire)) sleepUs(1_000);
-    testlog.print("  SONNY-6649 unblocked: finished={} delivered={d} of {d}\n", .{ server.finished.load(.acquire), server.received.load(.acquire), sent });
+    // HANDSHAKE_DONE is sent again once the server finds it lost (RFC 9000
+    // §13.3), which takes an ACK for one of its later packets.
+    var confirmed_after = false;
+    const confirm_deadline = nowMs() + 5_000;
+    while (nowMs() < confirm_deadline and !confirmed_after) {
+        conn.mu.lockUncancelable(io);
+        confirmed_after = conn.handshake_done_seen;
+        conn.mu.unlock(io);
+        if (!confirmed_after) sleepUs(1_000);
+    }
+    testlog.print("  SONNY-6649 unblocked: finished={} delivered={d} of {d} handshake_done_seen={}\n", .{ server.finished.load(.acquire), server.received.load(.acquire), sent, confirmed_after });
     try testing.expect(server.finished.load(.acquire));
     try testing.expectEqual(sent, server.received.load(.acquire));
+    try testing.expect(confirmed_after);
     _ = api.close(conn, 0, "done") catch {};
 }
