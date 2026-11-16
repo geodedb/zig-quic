@@ -63,6 +63,9 @@ variables:
 .install-zig: &install-zig
   - apt-get update && apt-get install -y curl xz-utils python3
   - |
+    if [ "$(uname -s)" = Linux ] && [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+      apt-get update && apt-get install -y --no-install-recommends ca-certificates
+    fi
     if [ ! -f "zig-${ZIG_VERSION}/zig" ]; then
       ARCH=$(uname -m)
       case "$ARCH" in
