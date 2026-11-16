@@ -480,3 +480,63 @@ test "SONNY-6522 upload: no second key update before the first is acknowledged (
 test "SONNY-6522 download: no second key update before the first is acknowledged (RFC 9001 §6.1)" {
     try keyUpdateBurstLoss(.download);
 }
+
+// ---------------------------------------------------------------------------
+// NEWGAP-11: an RTT sample from the handshake (RFC 9002 §5.1, §6.2.2).
+// ---------------------------------------------------------------------------
+
+test "SONNY-6522 the client has an RTT sample once the handshake is confirmed" {
+    // The client's Initial and Handshake packets are ack-eliciting; the
+    // server's acknowledgement of them is the client's first RTT sample
+    // (RFC 9002 §5.1). Without one the client's first application PTO is
+    // computed from the 333 ms initial RTT, about 1 s (RFC 9002 §6.2.2), so a
+    // request lost right after the handshake waited about a second on
+    // loopback. The server sent its Initial ACK after its own flight, by when
+    // the client had dropped its Initial keys and discarded it unread.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const port = next_port.fetchAdd(1, .seq_cst);
+    var bind_buf: [32]u8 = undefined;
+    const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
+    var server_cfg = cfg.QuicConfig{
+        .alpn = &test_alpn,
+        .inline_server_cert_der = test_certs.server_cert_der,
+        .inline_server_priv_p256 = test_certs.server_key_der,
+        .allow_insecure = true,
+    };
+    var server_ep = try endpoint_mod.Endpoint.init(allocator, bind_addr, &server_cfg);
+    defer server_ep.deinit();
+    var server_done = std.atomic.Value(bool).init(false);
+    const st = try std.Thread.spawn(.{}, struct {
+        fn run(ep: *endpoint_mod.Endpoint, done: *std.atomic.Value(bool)) void {
+            while (!done.load(.acquire)) {
+                _ = ep.pollWithStats(1) catch {};
+                _ = api.tryAccept(ep);
+            }
+        }
+    }.run, .{ &server_ep, &server_done });
+    defer {
+        server_done.store(true, .release);
+        st.join();
+    }
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    var target_buf: [32]u8 = undefined;
+    const target = try std.fmt.bufPrint(&target_buf, "127.0.0.1:{d}", .{port});
+    const conn = try api.connect(&client_ep, target, "localhost");
+    const deadline = nowMs() + 5_000;
+    while (nowMs() < deadline and !(api.isHandshakeConfirmed(conn) and conn.handshake_done_seen)) _ = client_ep.pollWithStats(1) catch {};
+    try testing.expect(conn.handshake_done_seen);
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    const have_sample = conn.rec.rtt.have_sample;
+    const srtt_us = conn.rec.rtt.smoothed_rtt_ns / 1000;
+    conn.mu.unlock(io);
+    testlog.print("\n  SONNY-6522 handshake RTT: have_sample={} srtt_us={d}\n", .{ have_sample, srtt_us });
+    try testing.expect(have_sample);
+    _ = api.close(conn, 0, "done") catch {};
+}
