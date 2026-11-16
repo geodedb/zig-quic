@@ -359,6 +359,18 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 - **Location:** `benchmarks/integration/flush_cadence.zig`, `benchmarks/integration/datagram_batch.zig` (`placeholderOutput`)
 - **Status:** **Fixed** (v0.1.54, SONNY-6656). Missing or invalid credentials and a server that does not start yielded not-measured rows (SONNY-4381); the other failures of these two scenarios returned placeholder numbers. A client that does not start, a failed or timed-out connect or handshake, a run with no sample and a non-Linux host are now not measured too (`ClientStartFailed`, `ConnectFailed`, `HandshakeTimeout`, `NoSamples`, `UnsupportedPlatform`). Other scenarios still return placeholders on non-Linux hosts (`stream_throughput`, `handshake_e2e`, the external tier).
 
+### SONNY-6668 (v0.1.54): findings of the SONNY-6654..6656 round
+
+| ID | Sev | Category | Title | Location | RFC | Status |
+|---|---|---|---|---|---|---|
+| NEWGAP-25 | Medium | ci integrity | e2e-test-zig passed without a handshake: `--addr` ignored by `quic-client`, ALPN h3 against hq-interop, only "server accepted a connection" checked | `.gitlab-ci.yml`, `cmd/quic-client.zig` | — | **Fixed** (v0.1.54, SONNY-6668) |
+| NEWGAP-26 | Low | conformance | The client never issued connection IDs; only the server did, from `sendHandshakeDoneControl` | `src/quic/endpoint/incoming/module_c.zig` | RFC 9000 §5.1.1 | **Fixed** (v0.1.54, SONNY-6668) |
+| NEWGAP-27 | Low | benchmark integrity | Non-Linux placeholder rows in `stream_throughput`, `handshake_e2e`, `poll_overhead`, `conn_scale`, `udp_batch`, `micro/connection_lookup` and the external tier | `benchmarks/` | — | **Fixed** (v0.1.54, SONNY-6668) |
+
+- **NEWGAP-25:** `scripts/e2e_zig.sh` runs the server and client with the same ALPN and `--connect`, and fails unless the client exits 0 with the echo of its request. `quic-client` now exits 1 when the stream does not complete. With the client offering h3 the script fails (client exit 1); with hq-interop it passes.
+- **NEWGAP-26:** the client issues connection IDs up to the server's active_connection_id_limit when HANDSHAKE_DONE confirms the handshake, and sends them under `Connection.mu`; a lost one is resent (NEWGAP-21). `zig build test-sonny6668-client-new-cid`.
+- **NEWGAP-27:** `common.requireLinux` returns a not-measured `UnsupportedPlatform` row off Linux. Still open: the bench suite does not cross-compile to macOS or Windows (`benchmarks/common.zig` uses `std.time.Timer`, gone in Zig 0.16), so those rows are not yet reachable; the external tier's toolchain-missing `-SKIP` rows are unchanged (bench-compare filters them).
+
 ### Second-pass additions
 
 The 2026-06-11 SECOND-PASS review surfaced one further conformance/security finding, now Fixed.
