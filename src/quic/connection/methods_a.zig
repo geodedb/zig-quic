@@ -14,10 +14,11 @@ pub fn bind(comptime Connection: type) type {
         // Maximum number of distinct out-of-order STREAM segments buffered per
         // stream before further out-of-order data is rejected with
         // FLOW_CONTROL_ERROR (RFC 9000 §4.2 receive-buffer bounding, QC-01).
-        // Comfortably exceeds the packet count of a full 16 MiB receive window
-        // of MTU-sized packets (~14k), so it never trips on legitimate
-        // reordering, while bounding per-segment struct overhead under a flood
-        // of tiny gapped segments.
+        // Contiguous data is coalesced into one segment (StreamRx.insert,
+        // SONNY-6649), so this bounds the gaps in the received data, not the
+        // STREAM frames: a peer has to leave 16384 holes to reach it, while
+        // per-segment overhead under a flood of tiny gapped segments stays
+        // bounded.
         const max_ooo_segments: usize = 16384;
 
         // Maximum number of received DATAGRAM frames buffered for the application

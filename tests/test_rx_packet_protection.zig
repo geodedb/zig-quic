@@ -16,6 +16,8 @@ const cfg = @import("quic_config");
 const endpoint_mod = @import("quic_endpoint");
 const test_certs = @import("test_certs");
 const build_options = @import("quic_build_options");
+const packet_mod = @import("quic_packet");
+const frame_mod = @import("quic_frame");
 const relay_mod = @import("udp_relay.zig");
 const Relay = relay_mod.Relay;
 const nowMs = relay_mod.nowMs;
@@ -580,4 +582,142 @@ test "SONNY-6649 the previous receive keys are discarded three PTOs after the ke
     try testing.expectEqual(@as(u64, out.held), out.rejected);
     try testing.expect(!out.prev_keys_kept);
     try testing.expect(out.delivered_all);
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-order STREAM data behind one hole (RFC 9000 §2.2, §4.1).
+// ---------------------------------------------------------------------------
+
+/// Drops every client packet that carries STREAM bytes [0, hole_end), the
+/// first frame and each retransmission of it, until `open_after` STREAM
+/// frames past it were forwarded. Reads the frames by decrypting the
+/// client's packets with its 1-RTT keys (key updates are disabled).
+const HoleFilter = struct {
+    keys: packet_mod.AeadKeys,
+    dcid_len: usize,
+    hole_end: u64,
+    open_after: u32,
+    open: std.atomic.Value(bool) = .init(false),
+    behind: std.atomic.Value(u32) = .init(0),
+    dropped_hole: std.atomic.Value(u32) = .init(0),
+
+    fn filter(ctx: *anyopaque, pkt: []const u8, info: relay_mod.ShortInfo) bool {
+        const self: *HoleFilter = @ptrCast(@alignCast(ctx));
+        if (self.open.load(.acquire)) return true;
+        var scratch: [4096]u8 = undefined;
+        const view = packet_mod.decodeShortProtectedInto(pkt, self.dcid_len, self.keys, info.pn -| 1, &scratch) catch return true;
+        var off: usize = 0;
+        var carries_hole = false;
+        var behind: u32 = 0;
+        while (off < view.payload.len) {
+            const fr = frame_mod.decodeOne(view.payload[off..]) catch break;
+            if (fr.n == 0) break;
+            off += fr.n;
+            switch (fr.f) {
+                .stream => |st| {
+                    if ((st.offset orelse 0) < self.hole_end) carries_hole = true else behind += 1;
+                },
+                else => {},
+            }
+        }
+        if (carries_hole) {
+            _ = self.dropped_hole.fetchAdd(1, .monotonic);
+            return false;
+        }
+        if (behind > 0 and self.behind.fetchAdd(behind, .monotonic) + behind >= self.open_after) self.open.store(true, .release);
+        return true;
+    }
+};
+
+const small_frames: u32 = 22_000;
+const frames_behind_hole: u32 = 20_000;
+
+test "SONNY-6649 small STREAM frames behind one lost packet are not a flow control error (RFC 9000 §4.1)" {
+    // Flow control limits bytes (RFC 9000 §4.1): a peer within its stream
+    // and connection windows has not violated it, however small its STREAM
+    // frames. The receiver capped the number of buffered out-of-order
+    // segments at 16384 and closed the connection with FLOW_CONTROL_ERROR
+    // beyond it, so a sender of small frames lost its connection after one
+    // lost packet once 16384 frames had arrived behind the hole. Here the
+    // client sends 16-byte frames, one per packet, and the relay drops the
+    // first one (and its retransmissions) until 20000 frames behind it got
+    // through.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const port = next_port.fetchAdd(1, .seq_cst);
+    var server: Server = undefined;
+    server = .{ .ep = undefined, .config = undefined };
+    try server.start(port);
+    defer server.stop();
+    var relay = try Relay.init(port);
+    defer relay.deinit();
+    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer {
+        relay.done.store(true, .release);
+        relay_thread.join();
+    }
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    const conn = try connectThroughRelay(&client_ep, &relay, &server);
+    const sc = server.conn.load(.acquire).?;
+    // One key set for the relay to read the client's packets with.
+    sc.mu.lockUncancelable(io);
+    sc.disable_auto_key_update = true;
+    sc.mu.unlock(io);
+    conn.mu.lockUncancelable(io);
+    conn.disable_auto_key_update = true;
+    var hole = HoleFilter{
+        .keys = conn.app_tx_keys.?,
+        .dcid_len = conn.shortHeaderDcid().len,
+        .hole_end = 16,
+        .open_after = frames_behind_hole,
+    };
+    conn.mu.unlock(io);
+    relay.up.filter_ctx = &hole;
+    relay.up.filter = HoleFilter.filter;
+
+    var client_done = std.atomic.Value(bool).init(false);
+    const cli_thread = try std.Thread.spawn(.{}, clientPollThread, .{ &client_ep, &client_done });
+    defer {
+        client_done.store(true, .release);
+        cli_thread.join();
+    }
+
+    const sid = try api.openStream(conn, true);
+    const chunk = "0123456789abcdef";
+    var sent: u64 = 0;
+    var frames: u32 = 0;
+    const write_deadline = nowMs() + 60_000;
+    while (nowMs() < write_deadline and frames < small_frames) {
+        const n = api.writeStream(conn, sid, chunk, false) catch |err| switch (err) {
+            error.FlowControlBlocked => 0,
+            else => break,
+        };
+        sent += n;
+        if (n == chunk.len) frames += 1;
+        if (n == 0) sleepUs(100);
+    }
+    while (frames == small_frames) {
+        _ = api.writeStream(conn, sid, "", true) catch |err| switch (err) {
+            error.FlowControlBlocked => {
+                sleepUs(100);
+                continue;
+            },
+            else => break,
+        };
+        break;
+    }
+    const deadline = nowMs() + 30_000;
+    while (nowMs() < deadline and !server.finished.load(.acquire) and !sc.closed) sleepUs(1_000);
+    testlog.print("\n  SONNY-6649 hole: client frames={d} hole packets dropped={d} frames behind the hole before it opened={d} server closed={} delivered={d} of {d} finished={}\n", .{ frames, hole.dropped_hole.load(.acquire), hole.behind.load(.acquire), sc.closed, server.received.load(.acquire), sent, server.finished.load(.acquire) });
+
+    try testing.expectEqual(small_frames, frames);
+    try testing.expect(hole.dropped_hole.load(.acquire) >= 1);
+    try testing.expect(hole.behind.load(.acquire) >= frames_behind_hole);
+    try testing.expect(!sc.closed);
+    try testing.expect(server.finished.load(.acquire));
+    try testing.expectEqual(sent, server.received.load(.acquire));
+    _ = api.close(conn, 0, "done") catch {};
 }

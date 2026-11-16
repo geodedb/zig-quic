@@ -8,6 +8,7 @@ const ks = @import("quic_tls");
 const logger = @import("quic_logger");
 const builtin = @import("builtin");
 const crypto_utils = @import("crypto_utils.zig");
+const stream_mod = @import("stream.zig");
 const key_update = @import("quic_key_update");
 
 /// Compile-time toggle for verbose method-level tracing in connection helpers.
@@ -1089,7 +1090,7 @@ pub fn bind(comptime Connection: type) type {
             while (i < s.bufs.items.len) {
                 const seg = s.bufs.items[i];
                 if (seg.off >= final_size) {
-                    self.allocator.free(seg.data);
+                    stream_mod.freeSegment(self.allocator.*, seg);
                     s.buffered_bytes -|= seg.data.len;
                     // Keep the segments sorted by offset (tryDrain relies on it).
                     _ = s.bufs.orderedRemove(i);
@@ -1104,14 +1105,14 @@ pub fn bind(comptime Connection: type) type {
                 if (seg_end > final_size) {
                     const keep_len: usize = @intCast(final_size - seg.off);
                     const kept = self.allocator.dupe(u8, seg.data[0..keep_len]) catch {
-                        self.allocator.free(seg.data);
+                        stream_mod.freeSegment(self.allocator.*, seg);
                         s.buffered_bytes -|= seg.data.len;
                         _ = s.bufs.orderedRemove(i);
                         continue;
                     };
-                    self.allocator.free(seg.data);
+                    stream_mod.freeSegment(self.allocator.*, seg);
                     s.buffered_bytes -|= seg.data.len - keep_len;
-                    s.bufs.items[i].data = kept;
+                    s.bufs.items[i] = .{ .off = seg.off, .data = kept };
                 }
                 i += 1;
             }

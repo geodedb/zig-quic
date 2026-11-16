@@ -1075,6 +1075,8 @@ pub fn build(b: *std.Build) void {
     test_rx_packet_protection.root_module.addImport("quic_endpoint", quic_endpoint_mod);
     test_rx_packet_protection.root_module.addImport("test_certs", test_certs_mod);
     test_rx_packet_protection.root_module.addImport("quic_build_options", build_options_mod);
+    test_rx_packet_protection.root_module.addImport("quic_packet", quic_packet_mod);
+    test_rx_packet_protection.root_module.addImport("quic_frame", quic_frame_mod);
     const run_test_rx_packet_protection = b.addRunArtifact(test_rx_packet_protection);
     const rx_packet_protection_step = b.step("test-rx-packet-protection", "Test 1-RTT packet protection, packet number lengths and key update rules against real endpoints");
     rx_packet_protection_step.dependOn(&run_test_rx_packet_protection.step);

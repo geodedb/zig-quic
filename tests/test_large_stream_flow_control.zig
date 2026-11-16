@@ -334,7 +334,9 @@ test "SONNY-6475 reassembly work per packet does not grow with the data buffered
         rx.tryDrain(&alloc);
     }
     try testing.expectEqual(@as(u64, 0), rx.recv_off);
-    try testing.expectEqual(segments, rx.bufs.items.len);
+    // Contiguous data behind the hole is one segment (SONNY-6649).
+    try testing.expectEqual(@as(usize, 1), rx.bufs.items.len);
+    try testing.expectEqual(@as(u64, segments * seg_len), rx.buffered_bytes);
 
     // The retransmission fills the hole and everything drains.
     rx.insert(&alloc, 0, &data);

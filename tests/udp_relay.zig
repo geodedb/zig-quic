@@ -72,6 +72,9 @@ pub const RuleState = struct {
 
 pub const Rule = *const fn (*RuleState, ShortInfo, u32) bool;
 
+/// A test's own forwarding decision for 1-RTT packets, with its context.
+pub const Filter = *const fn (ctx: *anyopaque, pkt: []const u8, info: ShortInfo) bool;
+
 /// Drops the 1-RTT packets numbered [drop_from, drop_until): a blackout of
 /// the path, after which packets get through again.
 pub fn dropPacketNumberRange(st: *RuleState, info: ShortInfo, g: u32) bool {
@@ -99,6 +102,9 @@ pub const max_held: usize = 64;
 /// the other key phase bit.
 pub const Link = struct {
     rule: ?Rule = null,
+    /// Applied before `rule`; false drops the packet.
+    filter: ?Filter = null,
+    filter_ctx: *anyopaque = undefined,
     state: RuleState = .{},
     hp_ready: std.atomic.Value(bool) = .init(false),
     hp_key: [16]u8 = undefined,
@@ -188,6 +194,12 @@ pub const Link = struct {
             @memcpy(self.captured[0..pkt.len], pkt);
             self.capture.store(false, .release);
             self.captured_len.store(pkt.len, .release);
+        }
+        if (self.filter) |f| {
+            if (!f(self.filter_ctx, pkt, info)) {
+                self.state.dropped += 1;
+                return false;
+            }
         }
         const g = self.generationOf(info);
         if (self.hold_from_pn) |from| {
