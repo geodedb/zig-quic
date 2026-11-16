@@ -807,10 +807,15 @@ stress-integration-20x:
       allow_failure: true
   cache: *quic-zig-cache
   before_script:
-    - apt-get update && apt-get install -y --no-install-recommends git libssl-dev jq
+    - apt-get update && apt-get install -y --no-install-recommends git libssl-dev jq openssl
     - *install-zig
   script:
     - mkdir -p stress-results
+    # The TLS benches load tests/certs/{cert,key}.pem; without them every
+    # row is not measured (SONNY-4381).
+    - mkdir -p tests/certs
+    - openssl ecparam -genkey -name prime256v1 -out tests/certs/key.pem
+    - openssl req -new -x509 -key tests/certs/key.pem -out tests/certs/cert.pem -days 1 -subj "/CN=localhost/O=Test/C=US" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
     - zig build
     - |
       set -e
@@ -827,6 +832,11 @@ stress-integration-20x:
           # Reject any SKIP row (indicates setup / toolchain failure).
           if jq -e '.rows[] | select(.variant | endswith("-SKIP"))' "${OUT}" >/dev/null; then
             echo "[stress] FAIL: ${suite} round ${i} produced SKIP row(s) -- setup failure"
+            FAILED=$((FAILED+1))
+          fi
+          # Reject any row that could not be measured (SONNY-4381).
+          if jq -e '.rows[] | select(.not_measured != null)' "${OUT}" >/dev/null; then
+            echo "[stress] FAIL: ${suite} round ${i} produced not-measured row(s): $(jq -r '[.rows[] | select(.not_measured != null) | .not_measured] | unique | join(",")' "${OUT}")"
             FAILED=$((FAILED+1))
           fi
         done

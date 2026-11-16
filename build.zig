@@ -2980,6 +2980,20 @@ pub fn build(b: *std.Build) void {
     const run_bench_compare_test = b.addRunArtifact(bench_compare_test);
     const bench_compare_test_step = b.step("test-bench-compare", "Run bench comparator tests");
     bench_compare_test_step.dependOn(&run_bench_compare_test.step);
+    // SONNY-4381: a row that could not be measured, on either side, fails the
+    // gate (exit 1) instead of comparing placeholder numbers.
+    for ([_][2][]const u8{
+        .{ "tests/fixtures/bench/measured.json", "tests/fixtures/bench/not_measured.json" },
+        .{ "tests/fixtures/bench/not_measured.json", "tests/fixtures/bench/measured.json" },
+    }) |pair| {
+        const gate_run = b.addRunArtifact(bench_compare);
+        gate_run.addArg("--baseline");
+        gate_run.addFileArg(b.path(pair[0]));
+        gate_run.addArg("--current");
+        gate_run.addFileArg(b.path(pair[1]));
+        gate_run.expectExitCode(1);
+        bench_compare_test_step.dependOn(&gate_run.step);
+    }
 
     // Benchmark suite dispatcher. Scenarios are registered in
     // benchmarks/bench_runner.zig's `registry`; each registry entry picks a
