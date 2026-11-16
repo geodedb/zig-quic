@@ -17,6 +17,13 @@ pub fn nowMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
+/// CLOCK_MONOTONIC in nanoseconds, the clock the QUIC stack's deadlines use.
+pub fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
 pub fn sleepUs(us: u64) void {
     const ts = linux.timespec{ .sec = @intCast(us / 1_000_000), .nsec = @intCast((us % 1_000_000) * 1000) };
     _ = linux.nanosleep(&ts, null);
@@ -85,6 +92,7 @@ pub fn observeGenerations(st: *RuleState, info: ShortInfo, g: u32) bool {
 }
 
 pub const capture_capacity: usize = 2048;
+pub const max_held: usize = 64;
 
 /// One direction of the relay. Tracks the sender's key generation as seen on
 /// the wire: it advances when a packet with a newer packet number carries
@@ -106,6 +114,18 @@ pub const Link = struct {
     capture: std.atomic.Value(bool) = .init(false),
     captured: [capture_capacity]u8 = undefined,
     captured_len: std.atomic.Value(usize) = .init(0),
+    /// When set, packets of key generation 0 numbered from `hold_from_pn`
+    /// are held back (at most `max_held`) instead of forwarded, until the
+    /// test sets `release_requested`: a reordering across a key update.
+    hold_from_pn: ?u64 = null,
+    held: [max_held][capture_capacity]u8 = undefined,
+    held_len: [max_held]usize = undefined,
+    held_count: usize = 0,
+    release_requested: std.atomic.Value(bool) = .init(false),
+    /// Held datagrams sent, once released.
+    released: std.atomic.Value(usize) = .init(0),
+    /// 1-RTT packets of a key generation after the first, forwarded.
+    later_gen_forwarded: std.atomic.Value(u32) = .init(0),
 
     /// Publishes the sender's header-protection key and the DCID length of
     /// its short headers, once its 1-RTT keys exist.
@@ -157,7 +177,7 @@ pub const Link = struct {
         return self.gen -| 1;
     }
 
-    /// Whether a datagram is forwarded.
+    /// Whether a datagram is forwarded now (false: dropped or held).
     fn forward(self: *Link, pkt: []const u8) bool {
         if (self.block_short.load(.acquire) and pkt.len > 0 and (pkt[0] & 0x80) == 0) {
             self.state.dropped += 1;
@@ -169,8 +189,30 @@ pub const Link = struct {
             self.capture.store(false, .release);
             self.captured_len.store(pkt.len, .release);
         }
-        const rule = self.rule orelse return true;
-        return rule(&self.state, info, self.generationOf(info));
+        const g = self.generationOf(info);
+        if (self.hold_from_pn) |from| {
+            if (g == 0 and info.pn >= from and !self.release_requested.load(.acquire) and self.held_count < max_held and pkt.len <= capture_capacity) {
+                @memcpy(self.held[self.held_count][0..pkt.len], pkt);
+                self.held_len[self.held_count] = pkt.len;
+                self.held_count += 1;
+                return false;
+            }
+        }
+        const rule = self.rule orelse {
+            if (g > 0) _ = self.later_gen_forwarded.fetchAdd(1, .monotonic);
+            return true;
+        };
+        const fwd = rule(&self.state, info, g);
+        if (fwd and g > 0) _ = self.later_gen_forwarded.fetchAdd(1, .monotonic);
+        return fwd;
+    }
+
+    /// The number of held datagrams to send now: all of them, once, after
+    /// `release_requested`.
+    fn takeDue(self: *Link) usize {
+        if (!self.release_requested.load(.acquire) or self.released.load(.acquire) != 0) return 0;
+        self.released.store(@max(self.held_count, 1), .release);
+        return self.held_count;
     }
 
     /// The datagram captured after `capture` was set, if any yet.
@@ -236,6 +278,8 @@ pub const Relay = struct {
                 if (!self.up.forward(buf[0..rc])) continue;
                 _ = linux.sendto(self.back, &buf, rc, 0, @ptrCast(&self.server), @sizeOf(linux.sockaddr.in));
             }
+            const due = self.up.takeDue();
+            for (0..due) |i| _ = linux.sendto(self.back, &self.up.held[i], self.up.held_len[i], 0, @ptrCast(&self.server), @sizeOf(linux.sockaddr.in));
             while (true) {
                 const rc = linux.recvfrom(self.back, &buf, buf.len, 0, null, null);
                 if (linux.errno(rc) != .SUCCESS) break;

@@ -16,7 +16,6 @@ const RxContext = shared.RxContext;
 const SendFn = shared.SendFn;
 const decryptShortHeaderWithKeyRotation = incoming_b.decryptShortHeaderWithKeyRotation;
 const promoteToNextKeys = incoming_b.promoteToNextKeys;
-const decrementPrevKeyAllowance = incoming_b.decrementPrevKeyAllowance;
 const processFrames = incoming_b2.processFrames;
 const generateAndSendAck = incoming_b2.generateAndSendAck;
 const FrameProcessResult = incoming_b2.FrameProcessResult;
@@ -425,20 +424,8 @@ pub fn processShortHeaderResolved(
         logger.debugPrint("Tracked packet number: {}\n", .{pn_full});
     }
 
-    // =============================================================================
-    // STEP 7: PREV Key Cleanup (RFC 9001 §6.5)
-    // =============================================================================
-
-    // Handle previous key cleanup if they were used
-    // RFC 9001 §6.5: "An endpoint MAY retain old keys for a short period
-    // to allow it to decrypt packets that were delayed."
-    if (used_prev) {
-        decrementPrevKeyAllowance(conn);
-
-        if (ctx.test_capture_enabled) {
-            logger.debugPrint("🔓 Decremented PREV key allowance\n", .{});
-        }
-    }
+    // STEP 7: previous keys are discarded by time, three PTOs after the key
+    // update (RFC 9001 §6.5), in decryptShortHeaderWithKeyRotation.
 
     // =============================================================================
     // STEP 8: Frame Processing Integration (RFC 9000 §12.4)

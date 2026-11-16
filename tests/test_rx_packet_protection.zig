@@ -415,3 +415,169 @@ test "SONNY-6649 no key update before the handshake is confirmed (RFC 9001 §6.1
     try testing.expect(confirmed_after);
     _ = api.close(conn, 0, "done") catch {};
 }
+
+// ---------------------------------------------------------------------------
+// Retention of the previous receive keys (RFC 9001 §6.5).
+// ---------------------------------------------------------------------------
+
+/// Uploads 1200-byte STREAM frames, one per packet, until the relay has
+/// forwarded `after_update` packets of a key generation after the first,
+/// then FIN; returns the bytes written. Paced, so that the server's RTT
+/// samples (and the PTO its key retention follows) are not those of its own
+/// receive queue.
+fn uploadPastKeyUpdate(conn: *api.Connection, sid: api.QuicStreamId, link: *relay_mod.Link, after_update: u32) !u64 {
+    var payload: [1200]u8 = undefined;
+    @memset(&payload, 'k');
+    var sent: u64 = 0;
+    const deadline = nowMs() + 30_000;
+    while (nowMs() < deadline) {
+        if (link.later_gen_forwarded.load(.acquire) >= after_update) break;
+        const n = api.writeStream(conn, sid, &payload, false) catch |err| switch (err) {
+            error.FlowControlBlocked => 0,
+            else => return err,
+        };
+        sent += n;
+        sleepUs(100);
+    }
+    while (true) {
+        _ = api.writeStream(conn, sid, "", true) catch |err| switch (err) {
+            error.FlowControlBlocked => {
+                sleepUs(100);
+                continue;
+            },
+            else => return err,
+        };
+        return sent;
+    }
+}
+
+const PrevKeysOutcome = struct {
+    held: usize,
+    rejected: u64,
+    rx_key_gen: u64,
+    prev_keys_kept: bool,
+    delivered_all: bool,
+    /// Released before the server's discard deadline for the previous keys.
+    released_in_window: bool,
+    /// The server's retention period: three PTOs (ms).
+    retention_ms: u64,
+};
+
+const Release = enum { at_once, after_retention };
+
+/// Holds back the client's packets of key generation 0 numbered from
+/// `hold_from_pn` (at most relay_mod.max_held) across its first key update,
+/// and releases them once the server opened 16 packets with the new keys:
+/// at once, or after the server's retention period for the previous keys.
+fn reorderAcrossKeyUpdate(hold_from_pn: u64, when: Release) !PrevKeysOutcome {
+    const port = next_port.fetchAdd(1, .seq_cst);
+    var server: Server = undefined;
+    server = .{ .ep = undefined, .config = undefined };
+    try server.start(port);
+    defer server.stop();
+    var relay = try Relay.init(port);
+    defer relay.deinit();
+    relay.up.hold_from_pn = hold_from_pn;
+    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer {
+        relay.done.store(true, .release);
+        relay_thread.join();
+    }
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    const conn = try connectThroughRelay(&client_ep, &relay, &server);
+    const sc = server.conn.load(.acquire).?;
+    var client_done = std.atomic.Value(bool).init(false);
+    const cli_thread = try std.Thread.spawn(.{}, clientPollThread, .{ &client_ep, &client_done });
+    defer {
+        client_done.store(true, .release);
+        cli_thread.join();
+    }
+
+    const sid = try api.openStream(conn, true);
+    // One key update (after 512 ack-eliciting packets once the handshake is
+    // confirmed), not two: the next comes 512 packets after it.
+    const sent = try uploadPastKeyUpdate(conn, sid, &relay.up, 100);
+    var discard_ns: u64 = 0;
+    var promoted_ns: u64 = 0;
+    const promoted_deadline = nowMs() + 10_000;
+    while (nowMs() < promoted_deadline) {
+        sc.mu.lockUncancelable(io);
+        const promoted = sc.rx_key_gen >= 1 and sc.pn_app.max >= sc.rx_key_gen_start_pn + 16;
+        discard_ns = sc.rx_prev_discard_ns;
+        sc.mu.unlock(io);
+        if (promoted) {
+            promoted_ns = relay_mod.nowNs();
+            break;
+        }
+        sleepUs(200);
+    }
+    if (when == .after_retention) {
+        // Past the server's deadline, bounded so that a broken deadline
+        // cannot hang the test.
+        const target = @min(discard_ns, promoted_ns + 60 * std.time.ns_per_s) + 50 * std.time.ns_per_ms;
+        const now = relay_mod.nowNs();
+        if (target > now) sleepUs((target - now) / 1000);
+    }
+    const released_ns = relay_mod.nowNs();
+    relay.up.release_requested.store(true, .release);
+    const deadline = nowMs() + 30_000;
+    while (nowMs() < deadline and !(server.finished.load(.acquire) and relay.up.released.load(.acquire) > 0)) sleepUs(1_000);
+    // Let the server process the released packets.
+    sleepUs(200_000);
+
+    sc.mu.lockUncancelable(io);
+    const rx_key_gen = sc.rx_key_gen;
+    const prev_keys_kept = sc.rx_prev_keys != null;
+    sc.mu.unlock(io);
+    const out = PrevKeysOutcome{
+        .held = relay.up.held_count,
+        .rejected = @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic),
+        .rx_key_gen = rx_key_gen,
+        .prev_keys_kept = prev_keys_kept,
+        .delivered_all = server.finished.load(.acquire) and server.received.load(.acquire) == sent,
+        .released_in_window = released_ns < discard_ns,
+        .retention_ms = (discard_ns -| promoted_ns) / std.time.ns_per_ms,
+    };
+    _ = api.close(conn, 0, "done") catch {};
+    return out;
+}
+
+test "SONNY-6649 packets reordered across a key update are opened with the previous keys (RFC 9001 §6.5)" {
+    // RFC 9001 §6.5: packets protected with older keys might arrive late,
+    // and retaining the old keys lets them be processed; an endpoint
+    // "SHOULD retain old read keys for no more than three times the PTO
+    // after having received a packet protected using the new keys". The
+    // receiver kept them for 16 packets opened with them instead: of the
+    // last packets of the old generation, reordered behind the first ones of
+    // the new generation, those after the 16th were dropped as undecryptable.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const out = try reorderAcrossKeyUpdate(472, .at_once);
+    testlog.print("\n  SONNY-6649 reordered: held={d} undecryptable={d} rx key gen={d} released within retention={} (~{d} ms) delivered all={}\n", .{ out.held, out.rejected, out.rx_key_gen, out.released_in_window, out.retention_ms, out.delivered_all });
+    try testing.expect(out.held > 16);
+    try testing.expect(out.released_in_window);
+    try testing.expectEqual(@as(u64, 1), out.rx_key_gen);
+    try testing.expectEqual(@as(u64, 0), out.rejected);
+    try testing.expect(out.delivered_all);
+}
+
+test "SONNY-6649 the previous receive keys are discarded three PTOs after the key update (RFC 9001 §6.5)" {
+    // Old read keys SHOULD be discarded within three PTOs of the first packet
+    // under the new keys (RFC 9001 §6.5). They were kept until 16 packets
+    // had been opened with them, so without reordering for the life of the
+    // generation. Packets of the old generation released after the server's
+    // three PTOs must no longer open.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const out = try reorderAcrossKeyUpdate(505, .after_retention);
+    testlog.print("\n  SONNY-6649 late: held={d} undecryptable={d} rx key gen={d} retention ~{d} ms prev keys kept={} delivered all={}\n", .{ out.held, out.rejected, out.rx_key_gen, out.retention_ms, out.prev_keys_kept, out.delivered_all });
+    try testing.expect(out.held > 0);
+    try testing.expect(!out.released_in_window);
+    try testing.expectEqual(@as(u64, 1), out.rx_key_gen);
+    try testing.expectEqual(@as(u64, out.held), out.rejected);
+    try testing.expect(!out.prev_keys_kept);
+    try testing.expect(out.delivered_all);
+}

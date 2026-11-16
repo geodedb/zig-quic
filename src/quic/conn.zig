@@ -697,7 +697,9 @@ pub const Connection = struct {
     tx_key_phase: bool = false,
     // RX dual-phase support during transition
     rx_prev_keys: ?packet.AeadKeys = null,
-    rx_prev_allow: u32 = 0,
+    /// Monotonic time (ns) after which rx_prev_keys are discarded: three PTOs
+    /// after the first packet opened with the current keys (RFC 9001 §6.5).
+    rx_prev_discard_ns: u64 = 0,
     // TX update in-progress bookkeeping
     tx_prev_keys: ?packet.AeadKeys = null,
     tx_update_in_progress: bool = false,
@@ -1443,7 +1445,7 @@ pub const Connection = struct {
         self.rx_key_phase = false;
         self.tx_key_phase = false;
         self.rx_prev_keys = null;
-        self.rx_prev_allow = 0;
+        self.rx_prev_discard_ns = 0;
         self.tx_prev_keys = null;
         self.tx_update_in_progress = false;
         self.tx_update_start_pn = 0;

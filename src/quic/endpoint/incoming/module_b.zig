@@ -623,6 +623,10 @@ pub fn decryptShortHeaderWithKeyRotation(
         return error.StatelessReset;
     }
 
+    // RFC 9001 §6.5: old read keys are retained for no more than three PTOs
+    // after the first packet opened with the new keys.
+    if (conn.rx_prev_keys != null and nowMonotonicNs() >= conn.rx_prev_discard_ns) discardPrevRxKeys(conn);
+
     _ = conn.rx_short_decrypt_attempts.fetchAdd(1, .monotonic);
     const hp = rx_keys.hp;
     const peek = packet.peekShortHeader(bytes, dcid_len, hp, largest_pn) catch {
@@ -643,8 +647,9 @@ pub fn decryptShortHeaderWithKeyRotation(
             conn.onAeadAuthFailure();
             return error.AuthenticationFailed;
         },
-        // RFC 9001 §6.5: once the previous keys are discarded, packets
-        // protected with them are discarded too.
+        // RFC 9001 §6.5: once the previous keys are discarded (three PTOs
+        // after the key update), packets protected with them are discarded
+        // too.
         .prev => conn.rx_prev_keys orelse {
             conn.onAeadAuthFailure();
             return error.AuthenticationFailed;
@@ -697,7 +702,7 @@ pub fn decryptShortHeaderWithKeyRotation(
 /// 2. Install NEXT keys as current app_rx_keys
 /// 3. Update app_rx_secret to NEXT secret
 /// 4. Toggle rx_key_phase bit
-/// 5. Set rx_prev_allow window to 16 packets
+/// 5. Retain the previous keys for three PTOs (RFC 9001 §6.5)
 ///
 /// Parameters:
 /// - conn: Connection to promote keys on
@@ -736,7 +741,11 @@ pub fn promoteToNextKeys(
         sz(u8, &old_prev.hp);
     }
     conn.rx_prev_keys = conn.app_rx_keys;
-    conn.rx_prev_allow = 16; // bounded window for reordering
+    // RFC 9001 §6.5: retain the old read keys "for no more than three times
+    // the PTO after having received a packet protected using the new keys",
+    // so that packets reordered across the update can still be opened.
+    const pto_ns = conn.rec.rtt.computePtoNsWithBackoff(0, conn.rec.timer_granularity_ns);
+    conn.rx_prev_discard_ns = nowMonotonicNs() +| (pto_ns *| 3);
 
     // PHASE 57 PART 10: Preserve CURRENT HP key - RFC 9001 §6 and quic-go confirm HP is NOT rotated
     // Evidence: quic-go's rollKeys() only updates rcvAEAD/sendAEAD, NOT headerDecrypter/headerEncrypter
@@ -759,41 +768,19 @@ pub fn promoteToNextKeys(
     logger.debugPrint("[PHASE57-KEY-PROMOTE] ✅ Key promotion complete - ready for next packet\n", .{});
 }
 
-/// Decrement previous key allowance after using rx_prev_keys.
-/// Extracted from endpoint.zig lines 1326-1346 (Phase 4b.5 Session 3).
-///
-/// RFC 9001 §6.5: "An endpoint MAY retain old keys for a short period to allow
-/// decryption of packets that are reordered in the network."
-///
-/// When a packet is decrypted with previous keys:
-/// 1. Decrement rx_prev_allow counter
-/// 2. If counter reaches zero, zeroize and drop rx_prev_keys
-/// 3. This prevents unbounded key retention
-///
-/// Parameters:
-/// - conn: Connection with rx_prev_keys and rx_prev_allow
-pub fn decrementPrevKeyAllowance(conn: *conn_mod.Connection) void {
-    if (conn.rx_prev_allow > 0) {
-        conn.rx_prev_allow -= 1;
-        if (conn.rx_prev_allow == 0) {
-            if (conn.rx_prev_keys) |*to_zero| {
-                // fips-exempt: non-security — key-material zeroization, not a FIPS algorithm.
-                const sz = std.crypto.secureZero;
-                sz(u8, &to_zero.key);
-                sz(u8, &to_zero.iv);
-                sz(u8, &to_zero.hp);
-            }
-            conn.rx_prev_keys = null;
-        }
-    } else {
-        // Safety: if allowance already zero, drop prev immediately
-        if (conn.rx_prev_keys) |*to_zero2| {
-            // fips-exempt: non-security — key-material zeroization, not a FIPS algorithm.
-            const sz = std.crypto.secureZero;
-            sz(u8, &to_zero2.key);
-            sz(u8, &to_zero2.iv);
-            sz(u8, &to_zero2.hp);
-        }
-        conn.rx_prev_keys = null;
+fn nowMonotonicNs() u64 {
+    const t = compat.monotonicNanoTimestamp();
+    return if (t > 0) @intCast(t) else 0;
+}
+
+/// Zeroize and drop the previous receive keys (RFC 9001 §6.5).
+pub fn discardPrevRxKeys(conn: *conn_mod.Connection) void {
+    if (conn.rx_prev_keys) |*to_zero| {
+        // fips-exempt: non-security — key-material zeroization, not a FIPS algorithm.
+        const sz = std.crypto.secureZero;
+        sz(u8, &to_zero.key);
+        sz(u8, &to_zero.iv);
+        sz(u8, &to_zero.hp);
     }
+    conn.rx_prev_keys = null;
 }

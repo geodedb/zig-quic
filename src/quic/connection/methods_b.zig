@@ -1900,7 +1900,7 @@ pub fn bind(comptime Connection: type) type {
             self.tx_update_in_progress = false;
             self.tx_prev_keys = null;
             self.rx_prev_keys = null;
-            self.rx_prev_allow = 0;
+            self.rx_prev_discard_ns = 0;
             // After 1-RTT keys are ready, proactively advertise initial flow-control if allowed
             self.advertiseInitialFlowControl();
             // Drop Initial keys immediately; defer dropping Handshake keys until any pending Finished CRYPTO is sent.
