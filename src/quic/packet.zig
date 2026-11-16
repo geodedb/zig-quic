@@ -195,7 +195,7 @@ pub const AeadKeys = struct { key: [16]u8, iv: [12]u8, hp: [16]u8 };
 pub fn encodeShortProtectedInto(
     out: []u8,
     dcid: []const u8,
-    packet_number: u32,
+    packet_number: u64,
     packet_number_len: u3,
     payload_plaintext: []const u8,
     keys: AeadKeys,
@@ -270,7 +270,7 @@ pub fn encodeShortProtectedInto(
 pub fn encodeShortProtected(
     alloc: std.mem.Allocator,
     dcid: []const u8,
-    packet_number: u32,
+    packet_number: u64,
     packet_number_len: u3,
     payload_plaintext: []const u8,
     keys: AeadKeys,

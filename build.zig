@@ -1066,8 +1066,8 @@ pub fn build(b: *std.Build) void {
     if (filter != null and std.mem.eql(u8, filter.?, "long_transfer_liveness")) return;
 
     // SONNY-6649: 1-RTT packet protection on the receive path (one key set
-    // per packet, chosen by the key phase). Real endpoints over a loopback
-    // UDP relay.
+    // per packet, chosen by the key phase) and packet number lengths on the
+    // send path (RFC 9000 §17.1). Real endpoints over a loopback UDP relay.
     const test_rx_packet_protection = addTst(b, testlog_mod, compat_mod, "tests/test_rx_packet_protection.zig", target, optimize);
     test_rx_packet_protection.root_module.addImport("quic_api", quic_api_mod);
     test_rx_packet_protection.root_module.addImport("quic_config", quic_config_mod);
@@ -1075,7 +1075,7 @@ pub fn build(b: *std.Build) void {
     test_rx_packet_protection.root_module.addImport("test_certs", test_certs_mod);
     test_rx_packet_protection.root_module.addImport("quic_build_options", build_options_mod);
     const run_test_rx_packet_protection = b.addRunArtifact(test_rx_packet_protection);
-    const rx_packet_protection_step = b.step("test-rx-packet-protection", "Test that an undecryptable 1-RTT packet costs one protection removal");
+    const rx_packet_protection_step = b.step("test-rx-packet-protection", "Test that an undecryptable 1-RTT packet costs one protection removal and that packet numbers stay decodable after a long blackout");
     rx_packet_protection_step.dependOn(&run_test_rx_packet_protection.step);
     if (filter == null or std.mem.eql(u8, filter.?, "rx_packet_protection")) {
         test_step.dependOn(&run_test_rx_packet_protection.step);

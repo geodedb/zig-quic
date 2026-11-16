@@ -230,8 +230,8 @@ pub fn handleDatagram(
             const pkt_len = packet.encodeShortProtectedInto(
                 packet_storage,
                 dcid_sh,
-                @as(u32, @truncate(ctx.conn.pn_app_tx)),
-                2,
+                ctx.conn.pn_app_tx,
+                ctx.conn.appPacketNumberLen(ctx.conn.pn_app_tx),
                 fb.items,
                 txk,
                 ctx.conn.tx_key_phase,
@@ -516,8 +516,8 @@ pub fn handlePathChallenge(
         const pkt_len = packet.encodeShortProtectedInto(
             packet_storage,
             dcid_sh2,
-            @as(u32, @truncate(ctx.conn.pn_app_tx)),
-            2,
+            ctx.conn.pn_app_tx,
+            ctx.conn.appPacketNumberLen(ctx.conn.pn_app_tx),
             fb.items,
             txk,
             ctx.conn.tx_key_phase,

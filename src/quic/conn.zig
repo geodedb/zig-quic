@@ -2172,6 +2172,27 @@ pub const Connection = struct {
         return result;
     }
 
+    /// Length in bytes of the packet number field of 1-RTT packet `pn`.
+    /// RFC 9000 §17.1: "the sender MUST use a packet number size able to
+    /// represent more than twice as large a range as the difference between
+    /// the largest acknowledged packet number and the packet number being
+    /// sent." Appendix A.2: the smallest length b with
+    /// num_unacked <= 2^(8b-1). At least 2 bytes, as before, so that the
+    /// common case does not change; the peer decodes any length (A.3).
+    pub fn appPacketNumberLen(self: *const Connection, pn: u64) u3 {
+        // largest_acked 0 also means none acknowledged yet (A.2 then uses
+        // pn + 1); counting one more unacknowledged packet errs long.
+        const num_unacked: u64 = if (self.largest_acked == 0)
+            pn +| 1
+        else if (pn > self.largest_acked)
+            pn - self.largest_acked
+        else
+            1;
+        if (num_unacked <= (1 << 15)) return 2;
+        if (num_unacked <= (1 << 23)) return 3;
+        return 4;
+    }
+
     /// Check if the peer address is localhost (127.0.0.1 or ::1)
     pub fn isLocalhost(self: *const Connection) bool {
         // Check IPv4 localhost (127.0.0.1)

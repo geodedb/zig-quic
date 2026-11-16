@@ -1352,8 +1352,8 @@ pub fn sendHandshakeDone(ctx: *HandshakeContext) !void {
     const pkt_len = packet.encodeShortProtectedInto(
         packet_storage,
         dcid,
-        @as(u32, @truncate(conn.pn_app_tx)),
-        2, // PN length
+        conn.pn_app_tx,
+        conn.appPacketNumberLen(conn.pn_app_tx),
         frames_data,
         app_tx_keys,
         conn.tx_key_phase,

@@ -2,10 +2,10 @@
 // Copyright (c) 2024-2026 CodePros
 //
 // Regression tests (SONNY-6649): 1-RTT packet protection on the receive
-// path. A real client and server endpoint talk over loopback UDP through a
-// relay (udp_relay.zig) that drops, captures or adds datagrams on the
-// client's path, as a network or an off-path attacker would. Nothing in the
-// QUIC stack is replaced.
+// path and packet number encoding on the send path. A real client and
+// server endpoint talk over loopback UDP through a relay (udp_relay.zig)
+// that drops, captures or adds datagrams on the client's path, as a network
+// or an off-path attacker would. Nothing in the QUIC stack is replaced.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -206,5 +206,102 @@ test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC
     while (nowMs() < done_deadline and !server.finished.load(.acquire)) _ = client_ep.pollWithStats(1) catch {};
     try testing.expect(server.finished.load(.acquire));
     try testing.expectEqual(@as(u64, 8), server.received.load(.acquire));
+    _ = api.close(conn, 0, "done") catch {};
+}
+
+// ---------------------------------------------------------------------------
+// Packet number length (RFC 9000 §17.1, Appendix A.2, A.3).
+// ---------------------------------------------------------------------------
+
+const blackout_from: u64 = 40_000;
+const blackout_len: u64 = 33_000;
+
+test "SONNY-6649 1-RTT packet numbers stay decodable after a long blackout (RFC 9000 §17.1, Appendix A)" {
+    // RFC 9000 §17.1: "the sender MUST use a packet number size able to
+    // represent more than twice as large a range as the difference between
+    // the largest acknowledged packet number and the packet number being
+    // sent." Every 1-RTT packet used a 2-byte packet number. The receiver
+    // decodes it relative to the largest packet number it received
+    // (Appendix A.3); once more than 2^15 packets in a row are lost, the
+    // next one decodes 65536 too low, its AEAD nonce is wrong, and so is
+    // every later packet's: the connection is dead. The client here sends
+    // one small STREAM frame per packet; the relay drops its packets
+    // [40000, 73000), after which they get through again.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const port = next_port.fetchAdd(1, .seq_cst);
+    var server: Server = undefined;
+    server = .{ .ep = undefined, .config = undefined };
+    try server.start(port);
+    defer server.stop();
+    var relay = try Relay.init(port);
+    defer relay.deinit();
+    relay.up.state.drop_from = blackout_from;
+    relay.up.state.drop_until = blackout_from + blackout_len;
+    relay.up.rule = relay_mod.dropPacketNumberRange;
+    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer {
+        relay.done.store(true, .release);
+        relay_thread.join();
+    }
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    const conn = try connectThroughRelay(&client_ep, &relay, &server);
+    const sc = server.conn.load(.acquire).?;
+
+    var client_done = std.atomic.Value(bool).init(false);
+    const cli_thread = try std.Thread.spawn(.{}, clientPollThread, .{ &client_ep, &client_done });
+    defer {
+        client_done.store(true, .release);
+        cli_thread.join();
+    }
+
+    const sid = try api.openStream(conn, true);
+    const chunk = "0123456789abcdef";
+    var sent: u64 = 0;
+    const target_pn = blackout_from + blackout_len + 2_000;
+    const write_deadline = nowMs() + 120_000;
+    while (nowMs() < write_deadline) {
+        conn.mu.lockUncancelable(io);
+        const pn_tx = conn.pn_app_tx;
+        conn.mu.unlock(io);
+        if (pn_tx >= target_pn) break;
+        const n = api.writeStream(conn, sid, chunk, false) catch |err| switch (err) {
+            error.FlowControlBlocked => 0,
+            else => return err,
+        };
+        sent += n;
+        if (n == 0) sleepUs(100);
+    }
+    while (true) {
+        _ = api.writeStream(conn, sid, "", true) catch |err| switch (err) {
+            error.FlowControlBlocked => {
+                sleepUs(100);
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
+
+    const deadline = nowMs() + 60_000;
+    while (nowMs() < deadline and !server.finished.load(.acquire)) sleepUs(1_000);
+
+    sc.mu.lockUncancelable(io);
+    const server_largest_rx = sc.pn_app.max;
+    sc.mu.unlock(io);
+    const invalid = @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic);
+    conn.mu.lockUncancelable(io);
+    const pn_tx = conn.pn_app_tx;
+    conn.mu.unlock(io);
+    testlog.print("\n  SONNY-6649 blackout: dropped={d} client pn_tx={d} relay largest={d} server largest rx={d} undecryptable={d} delivered={d} of {d} finished={}\n", .{ relay.up.state.dropped, pn_tx, relay.up.state.max_pn, server_largest_rx, invalid, server.received.load(.acquire), sent, server.finished.load(.acquire) });
+
+    try testing.expectEqual(@as(u32, blackout_len), relay.up.state.dropped);
+    try testing.expect(server_largest_rx >= blackout_from + blackout_len);
+    try testing.expectEqual(@as(u64, 0), invalid);
+    try testing.expect(server.finished.load(.acquire));
+    try testing.expectEqual(sent, server.received.load(.acquire));
     _ = api.close(conn, 0, "done") catch {};
 }
