@@ -523,15 +523,12 @@ e2e-test-zig:
   script:
     # Server and client binaries already built by build job
     - ls -la zig-out/bin/
-    # Start server
-    - ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert server-cert.pem --key server-key.pem --insecure > /tmp/server.log 2>&1 &
-    - SERVER_PID=$!
-    - sleep 3
-    # Run Zig client
-    - timeout 30 ./zig-out/bin/quic-client --addr 127.0.0.1:4433 --insecure 2>&1 | tee /tmp/client.log || true
-    - kill $SERVER_PID 2>/dev/null || true
-    # Check server accepted connection
-    - grep -q "accepted connection" /tmp/server.log || grep -q "active connections" /tmp/server.log
+    # One request/response stream between the Zig client and server, with
+    # the right flag (--connect) and the same ALPN; fails unless the client
+    # receives the echo of its request (SONNY-6668). The job used to pass
+    # --addr, which quic-client ignores, offer ALPN h3 to a server serving
+    # hq-interop, and pass whenever the server logged a connection.
+    - bash scripts/e2e_zig.sh
   after_script: *collect-e2e-logs
   artifacts:
     when: always
@@ -762,6 +759,9 @@ quality-zig-gates:
     # Self-test of the comparator's noise rules against recorded CI noise
     # and injected regressions (tests/test_bench_compare.zig).
     - zig build test-bench-compare
+    # Bench harness unit tests, including not-measured rows on platforms a
+    # scenario cannot measure on (SONNY-6668).
+    - zig build test-bench-common
     # Paired-commit mode: bench the comparison commit and HEAD back to back
     # on the same runner, then compare. The committed
     # benchmarks/results/baseline.json was captured on a developer
