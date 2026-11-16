@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2024-2026 CodePros
+//
+// Regression tests (SONNY-6649): 1-RTT packet protection on the receive
+// path. A real client and server endpoint talk over loopback UDP through a
+// relay (udp_relay.zig) that drops, captures or adds datagrams on the
+// client's path, as a network or an off-path attacker would. Nothing in the
+// QUIC stack is replaced.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const testlog = @import("testlog");
+const api = @import("quic_api");
+const cfg = @import("quic_config");
+const endpoint_mod = @import("quic_endpoint");
+const test_certs = @import("test_certs");
+const build_options = @import("quic_build_options");
+const relay_mod = @import("udp_relay.zig");
+const Relay = relay_mod.Relay;
+const nowMs = relay_mod.nowMs;
+const sleepUs = relay_mod.sleepUs;
+
+// The loopback handshake with the embedded test certificate does not complete
+// under -Dfips; packet protection and packet numbers are crypto-agnostic.
+const skip_under_fips = build_options.fips;
+
+const test_alpn = [_][]const u8{"h3"};
+var next_port = std.atomic.Value(u16).init(23800);
+
+const io = std.Io.Threaded.global_single_threaded.io();
+
+/// A server endpoint polled on its own thread. It accepts one connection,
+/// reads its first stream to the end and answers "OK" + FIN.
+const Server = struct {
+    ep: endpoint_mod.Endpoint,
+    done: std.atomic.Value(bool) = .init(false),
+    conn: std.atomic.Value(?*api.Connection) = .init(null),
+    received: std.atomic.Value(u64) = .init(0),
+    finished: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+    config: cfg.QuicConfig,
+
+    fn start(self: *Server, port: u16) !void {
+        var bind_buf: [32]u8 = undefined;
+        const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
+        self.config = .{
+            .alpn = &test_alpn,
+            .inline_server_cert_der = test_certs.server_cert_der,
+            .inline_server_priv_p256 = test_certs.server_key_der,
+            .allow_insecure = true,
+        };
+        self.ep = try endpoint_mod.Endpoint.init(testing.allocator, bind_addr, &self.config);
+        errdefer self.ep.deinit();
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn stop(self: *Server) void {
+        self.done.store(true, .release);
+        self.thread.join();
+        self.ep.deinit();
+    }
+
+    fn run(self: *Server) void {
+        var conn: ?*api.Connection = null;
+        var sid: ?api.QuicStreamId = null;
+        var got: u64 = 0;
+        var answered = false;
+        var scratch: [64 * 1024]u8 = undefined;
+        while (!self.done.load(.acquire)) {
+            _ = self.ep.pollWithStats(1) catch {};
+            if (conn == null) {
+                conn = api.tryAccept(&self.ep);
+                if (conn) |c| self.conn.store(c, .release);
+            }
+            const c = conn orelse continue;
+            if (sid == null and api.hasIncomingStreams(c)) sid = api.acceptStream(c) catch null;
+            const s = sid orelse continue;
+            while (!self.finished.load(.acquire)) {
+                const n = api.readStream(c, s, &scratch) catch break;
+                if (n == 0) {
+                    if (api.isStreamFinished(c, s)) self.finished.store(true, .release);
+                    break;
+                }
+                got += n;
+                self.received.store(got, .release);
+            }
+            if (self.finished.load(.acquire) and !answered) {
+                _ = api.writeStream(c, s, "OK", true) catch continue;
+                answered = true;
+            }
+        }
+    }
+};
+
+fn serverHasAppKeys(sc: ?*api.Connection) bool {
+    const c = sc orelse return false;
+    c.mu.lockUncancelable(io);
+    defer c.mu.unlock(io);
+    return c.app_tx_keys != null;
+}
+
+/// Connects a client endpoint to `server` through `relay` and waits until
+/// both ends have 1-RTT keys. Publishes the client's header protection key
+/// to the client-to-server link.
+fn connectThroughRelay(client_ep: *endpoint_mod.Endpoint, relay: *Relay, server: *Server) !*api.Connection {
+    var target_buf: [32]u8 = undefined;
+    const target = try std.fmt.bufPrint(&target_buf, "127.0.0.1:{d}", .{relay.front_port});
+    const conn = try api.connect(client_ep, target, "localhost");
+    const deadline = nowMs() + 5_000;
+    while (nowMs() < deadline and !(api.isHandshakeConfirmed(conn) and serverHasAppKeys(server.conn.load(.acquire)))) _ = client_ep.pollWithStats(1) catch {};
+    try testing.expect(api.isHandshakeConfirmed(conn));
+    try testing.expect(serverHasAppKeys(server.conn.load(.acquire)));
+    relay.up.publish(conn);
+    return conn;
+}
+
+fn clientPollThread(ep: *endpoint_mod.Endpoint, done: *std.atomic.Value(bool)) void {
+    while (!done.load(.acquire)) _ = ep.pollWithStats(1) catch {};
+}
+
+// ---------------------------------------------------------------------------
+// The cost of an undecryptable packet (RFC 9001 §5.4, §6.3, §9.5).
+// ---------------------------------------------------------------------------
+
+const forged_count: u64 = 256;
+
+test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC 9001 §5.4, §6.3)" {
+    // A short header does not carry the DCID length, but a receiver knows
+    // it: the DCID is one of the connection IDs it issued, and the lookup
+    // that found the connection matched it. Header protection keys are not
+    // updated with a key update (RFC 9001 §6), so after removing header
+    // protection the key phase bit says which keys protect the packet: the
+    // current keys, or the next or previous ones (§6.3, §6.5). One AEAD open
+    // per packet. The receive path instead tried every DCID length 0..20
+    // with the current, next and previous keys (and a "hybrid" of them),
+    // then 21 more forced next-key attempts: about 85 header protection
+    // removals and AEAD opens for every packet that fails, which anyone who
+    // knows a connection ID and its peer's address can send.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const port = next_port.fetchAdd(1, .seq_cst);
+    var server: Server = undefined;
+    server = .{ .ep = undefined, .config = undefined };
+    try server.start(port);
+    defer server.stop();
+    var relay = try Relay.init(port);
+    defer relay.deinit();
+    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer {
+        relay.done.store(true, .release);
+        relay_thread.join();
+    }
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    const conn = try connectThroughRelay(&client_ep, &relay, &server);
+    const sc = server.conn.load(.acquire).?;
+
+    // Capture one of the client's 1-RTT datagrams as the forgeries' template.
+    relay.up.capture.store(true, .release);
+    const sid = try api.openStream(conn, true);
+    _ = try api.writeStream(conn, sid, "ping", false);
+    const cap_deadline = nowMs() + 2_000;
+    while (nowMs() < cap_deadline and relay.up.capturedDatagram() == null) _ = client_ep.pollWithStats(1) catch {};
+    const template = relay.up.capturedDatagram() orelse return error.NothingCaptured;
+    // The client is not polled while the forgeries arrive, so every 1-RTT
+    // packet the server receives meanwhile is one of them.
+    sleepUs(100_000);
+
+    sc.mu.lockUncancelable(io);
+    const rx_gen_before = sc.rx_key_gen;
+    sc.mu.unlock(io);
+    const attempts_before = sc.rx_short_decrypt_attempts.load(.monotonic);
+    const invalid_before = @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic);
+
+    var forged: [relay_mod.capture_capacity]u8 = undefined;
+    for (0..forged_count) |i| {
+        @memcpy(forged[0..template.len], template);
+        // A wrong authentication tag; every other one also claims the other
+        // key phase (flipping a protected header bit flips the plain bit).
+        forged[template.len - 1] ^= 0x5a;
+        if (i % 2 == 1) forged[0] ^= 0x04;
+        relay.sendToServer(forged[0..template.len]);
+    }
+    const deadline = nowMs() + 5_000;
+    while (nowMs() < deadline and @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic) - invalid_before < forged_count) sleepUs(1_000);
+    sleepUs(50_000);
+
+    const attempts = sc.rx_short_decrypt_attempts.load(.monotonic) - attempts_before;
+    const invalid = @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic) - invalid_before;
+    sc.mu.lockUncancelable(io);
+    const rx_gen_after = sc.rx_key_gen;
+    sc.mu.unlock(io);
+    testlog.print("\n  SONNY-6649 forged packets={d}: rejected={d} protection removals={d} ({d} per packet) rx key gen {d} -> {d}\n", .{ forged_count, invalid, attempts, attempts / @max(invalid, 1), rx_gen_before, rx_gen_after });
+
+    try testing.expectEqual(forged_count, invalid);
+    try testing.expectEqual(forged_count, attempts);
+    // A forged packet claiming the next key phase does not update the keys.
+    try testing.expectEqual(rx_gen_before, rx_gen_after);
+
+    // The connection still works.
+    _ = try api.writeStream(conn, sid, "pong", true);
+    const done_deadline = nowMs() + 5_000;
+    while (nowMs() < done_deadline and !server.finished.load(.acquire)) _ = client_ep.pollWithStats(1) catch {};
+    try testing.expect(server.finished.load(.acquire));
+    try testing.expectEqual(@as(u64, 8), server.received.load(.acquire));
+    _ = api.close(conn, 0, "done") catch {};
+}

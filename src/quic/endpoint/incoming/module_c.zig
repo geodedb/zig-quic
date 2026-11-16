@@ -255,8 +255,7 @@ pub fn processShortHeaderResolved(
         logger.debugPrint("\nUsing RX keys (redacted)\n", .{});
     }
 
-    // Use extracted decryption function with key rotation
-    // Tries CURRENT → NEXT → PREV keys automatically
+    // One key set per packet, selected by its key phase (RFC 9001 §6.3)
     // CANARY: REQ=REQ-QUIC-HC-116; FEATURE="High-Concurrency Requests"; ASPECT=ReleaseHotPathDiagnostics; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
     // Keep packet-level diagnostics off the ReleaseSafe receive path. The
     // logger call itself compiles away, but standalone scans and counters must
@@ -368,7 +367,7 @@ pub fn processShortHeaderResolved(
         if (conn.app_rx_next_secret) |next_secret| {
             if (conn.app_rx_next_keys) |next_keys| {
                 logger.debugPrint("[PHASE57-STEP5] Calling promoteToNextKeys()...\n", .{});
-                promoteToNextKeys(conn, next_secret, next_keys);
+                promoteToNextKeys(conn, next_secret, next_keys, dec_res.packet_number);
                 conn.syncTxKeysAfterRxUpdate();
 
                 if (ctx.test_capture_enabled) {

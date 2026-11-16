@@ -1889,6 +1889,7 @@ pub fn bind(comptime Connection: type) type {
             self.tx_key_phase = false;
             self.tx_key_gen = 0;
             self.rx_key_gen = 0;
+            self.rx_key_gen_start_pn = 0;
             self.tx_sent_packets_since_key = 0;
             self.tx_sent_bytes_since_key = 0;
             self.tx_update_in_progress = false;
