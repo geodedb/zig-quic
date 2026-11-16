@@ -2349,6 +2349,7 @@ pub const Connection = struct {
 
     pub const sendDatagram = methods_b.sendDatagram;
     pub const openStream = methods_b.openStream;
+    pub const openStreamUnlocked = methods_b.openStreamUnlocked;
     pub const writeStream = methods_b.writeStream;
     pub const writeStreamUnlocked = methods_b.writeStreamUnlocked;
     pub const readStream = methods_b.readStream;

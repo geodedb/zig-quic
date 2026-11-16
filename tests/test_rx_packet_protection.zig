@@ -721,3 +721,122 @@ test "SONNY-6649 small STREAM frames behind one lost packet are not a flow contr
     try testing.expectEqual(sent, server.received.load(.acquire));
     _ = api.close(conn, 0, "done") catch {};
 }
+
+// ---------------------------------------------------------------------------
+// Packet number allocation is serialized (SONNY-4379; RFC 9000 §12.3).
+// ---------------------------------------------------------------------------
+
+/// Counts 1-RTT packet numbers the server used more than once, read on the
+/// server-to-client link (header protection removed with the server's key).
+const DuplicatePns = struct {
+    seen: std.DynamicBitSetUnmanaged,
+    duplicates: std.atomic.Value(u32) = .init(0),
+    first_duplicate: std.atomic.Value(u64) = .init(0),
+
+    fn filter(ctx: *anyopaque, pkt: []const u8, info: relay_mod.ShortInfo) bool {
+        _ = pkt;
+        const self: *DuplicatePns = @ptrCast(@alignCast(ctx));
+        if (info.pn >= self.seen.bit_length) return true;
+        if (self.seen.isSet(@intCast(info.pn))) {
+            if (self.duplicates.fetchAdd(1, .monotonic) == 0) self.first_duplicate.store(info.pn, .monotonic);
+        } else self.seen.set(@intCast(info.pn));
+        return true;
+    }
+};
+
+const fin_streams: u32 = 600;
+
+/// Opens `fin_streams` streams on the accepted connection, writes a short
+/// response on each and closes it (FIN), as fast as it can.
+fn finWriter(server: *Server, done: *std.atomic.Value(u32)) void {
+    const c = server.conn.load(.acquire) orelse return;
+    var n: u32 = 0;
+    while (n < fin_streams) : (n += 1) {
+        const sid = api.openStream(c, true) catch break;
+        _ = api.writeStream(c, sid, "response page 0123456", false) catch break;
+        api.closeStream(c, sid, 0) catch break;
+    }
+    done.store(n, .release);
+}
+
+test "SONNY-4379 no two server packets share a packet number while FINs race the receive path" {
+    // RFC 9000 §12.3: "A packet number MUST NOT be reused within the same
+    // packet number space"; a reused one also reuses the AEAD nonce
+    // (RFC 9001 §5.3). The application thread sends STREAM data and FINs
+    // under Connection.mu (closeStream, writeStream), but some packets the
+    // receive path sends did not take it: answering a PATH_CHALLENGE, a
+    // DATA_BLOCKED, a late Handshake packet, a DATAGRAM echo. Each read
+    // pn_app_tx while a FIN was being sent with the same one: two packets,
+    // one packet number, and the peer drops the second as a duplicate (a
+    // geode server lost response pages and its client stalled). Here the
+    // server writes and closes 600 streams while the relay injects client
+    // packets carrying PATH_CHALLENGE.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const port = next_port.fetchAdd(1, .seq_cst);
+    var server: Server = undefined;
+    server = .{ .ep = undefined, .config = undefined };
+    try server.start(port);
+    defer server.stop();
+    var relay = try Relay.init(port);
+    defer relay.deinit();
+    var dups = DuplicatePns{ .seen = try std.DynamicBitSetUnmanaged.initEmpty(testing.allocator, 1 << 20) };
+    defer dups.seen.deinit(testing.allocator);
+    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer {
+        relay.done.store(true, .release);
+        relay_thread.join();
+    }
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    const conn = try connectThroughRelay(&client_ep, &relay, &server);
+    const sc = server.conn.load(.acquire).?;
+    sc.mu.lockUncancelable(io);
+    sc.disable_auto_key_update = true;
+    sc.mu.unlock(io);
+    conn.mu.lockUncancelable(io);
+    conn.disable_auto_key_update = true;
+    const client_keys = conn.app_tx_keys.?;
+    const client_phase = conn.tx_key_phase;
+    var dcid_buf: [20]u8 = undefined;
+    const dcid_len = conn.shortHeaderDcid().len;
+    @memcpy(dcid_buf[0..dcid_len], conn.shortHeaderDcid());
+    conn.mu.unlock(io);
+    relay.down.publish(sc);
+    relay.down.filter_ctx = &dups;
+    relay.down.filter = DuplicatePns.filter;
+
+    var client_done = std.atomic.Value(bool).init(false);
+    const cli_thread = try std.Thread.spawn(.{}, clientPollThread, .{ &client_ep, &client_done });
+    defer {
+        client_done.store(true, .release);
+        cli_thread.join();
+    }
+
+    var streams_done = std.atomic.Value(u32).init(std.math.maxInt(u32));
+    const writer = try std.Thread.spawn(.{}, finWriter, .{ &server, &streams_done });
+    // Client packets the client never sent, numbered far above its own, each
+    // with a PATH_CHALLENGE (RFC 9000 §8.2.2: answered with PATH_RESPONSE).
+    var injected: u32 = 0;
+    var pkt_buf: [256]u8 = undefined;
+    while (streams_done.load(.acquire) == std.math.maxInt(u32) and injected < 3000) : (injected += 1) {
+        var frame_buf: [16]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&frame_buf);
+        var challenge: [8]u8 = undefined;
+        std.mem.writeInt(u64, &challenge, injected, .big);
+        _ = (frame_mod.Frame{ .path_challenge = challenge }).write(&w) catch unreachable;
+        const len = try packet_mod.encodeShortProtectedInto(&pkt_buf, dcid_buf[0..dcid_len], 1_000_000 + @as(u64, injected), 4, frame_buf[0..w.end], client_keys, client_phase);
+        relay.sendToServer(pkt_buf[0..len]);
+        sleepUs(50);
+    }
+    writer.join();
+    sleepUs(200_000);
+    testlog.print("\n  SONNY-4379: streams closed={d} PATH_CHALLENGEs injected={d} duplicate server packet numbers={d} (first {d})\n", .{ streams_done.load(.acquire), injected, dups.duplicates.load(.acquire), dups.first_duplicate.load(.acquire) });
+
+    try testing.expectEqual(fin_streams, streams_done.load(.acquire));
+    try testing.expect(injected > 0);
+    try testing.expectEqual(@as(u32, 0), dups.duplicates.load(.acquire));
+    _ = api.close(conn, 0, "done") catch {};
+}

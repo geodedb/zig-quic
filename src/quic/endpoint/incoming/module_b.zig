@@ -447,6 +447,10 @@ fn processHandshakeResolvedWithHeader(
         defer done_frames.deinit(ctx.allocator.*);
         const dw = @import("compat").arrayListWriter(&done_frames, ctx.allocator.*);
         _ = (frame.Frame{ .handshake_done = {} }).write(dw) catch 0;
+        // A 1-RTT packet, sent while the application may already be sending
+        // on this connection: under Connection.mu (SONNY-4379).
+        conn.*.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer conn.*.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         conn.*.sendControlFrames(done_frames.items);
     }
 }

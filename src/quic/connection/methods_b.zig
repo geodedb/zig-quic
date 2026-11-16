@@ -422,6 +422,10 @@ pub fn bind(comptime Connection: type) type {
         }
 
         pub fn sendDatagram(self: *Connection, data: []const u8) !void {
+            // Every 1-RTT packet is sent under Connection.mu (SONNY-4379).
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
             if (!self.hasConfirmedAppTxKeys()) return error.KeysNotReady;
             const tx = self.app_tx_keys.?;
             // #163: stack buffer replaces per-call ArrayList assembly.
@@ -470,7 +474,17 @@ pub fn bind(comptime Connection: type) type {
 
         /// Open a bidi stream; only stream id 0 is supported in this minimal slice.
         /// Open a new local stream (bidi or uni) returning stream id (flow-control permitting).
+        /// Open a stream. Takes Connection.mu: when the stream limit is
+        /// reached it sends STREAMS_BLOCKED, a 1-RTT packet (SONNY-4379).
         pub fn openStream(self: *Connection, bidi: bool) !u64 {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            return self.openStreamUnlocked(bidi);
+        }
+
+        /// openStream for callers that hold Connection.mu.
+        pub fn openStreamUnlocked(self: *Connection, bidi: bool) !u64 {
             if (bidi) {
                 if (self.opened_bidi >= self.peer_max_streams_bidi) {
                     // #163: stack buffer for single STREAMS_BLOCKED_BIDI frame (< 16 bytes).
@@ -582,7 +596,7 @@ pub fn bind(comptime Connection: type) type {
                         }
                     } else {
                         // Client or server-initiated stream - normal openStream path
-                        _ = self.openStream(true) catch |e| switch (e) {
+                        _ = self.openStreamUnlocked(true) catch |e| switch (e) {
                             error.OutOfStreams => return e,
                             else => return e,
                         };
