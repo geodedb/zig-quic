@@ -38,8 +38,8 @@
         //       .hash = "<seam-enabled-tls-hash>",
         //   },
         .tls = .{
-            .url = "git+https://gitlab.com/devnw/zig/tls.git?ref=v0.1.27#88385950df409da0a78e428afdb095863bd708d8",
-            .hash = "tls-0.1.27-mtEaLO0yKwBm6cVfv96YtQ9rCLGTAanoxE_gDeOGr7NZ",
+            .url = "git+https://gitlab.com/devnw/zig/tls.git?ref=v0.1.28#7c47cf94b2e505110027bd7d0ac4fbe6b1e5aa35",
+            .hash = "tls-0.1.28-mtEaLO8yKwAxN3fveAslKwXiuuErF7Eg17tQCezqoNSN",
         },
         // Thread pool for parallel operations
         .thread_pool = .{
