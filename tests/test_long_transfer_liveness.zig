@@ -540,3 +540,65 @@ test "SONNY-6522 the client has an RTT sample once the handshake is confirmed" {
     try testing.expect(have_sample);
     _ = api.close(conn, 0, "done") catch {};
 }
+
+// ---------------------------------------------------------------------------
+// A connection the server application never sees.
+// ---------------------------------------------------------------------------
+
+fn acceptWithin(server_ep: *endpoint_mod.Endpoint, client_ep: *endpoint_mod.Endpoint, ms: i64) ?*api.Connection {
+    const deadline = nowMs() + ms;
+    while (nowMs() < deadline) {
+        _ = server_ep.pollWithStats(1) catch {};
+        _ = client_ep.pollWithStats(1) catch {};
+        if (api.tryAccept(server_ep)) |c| return c;
+    }
+    return null;
+}
+
+test "SONNY-6522 a server port in use cannot be bound by a second endpoint" {
+    // The UDP socket of a server endpoint was bound with SO_REUSEADDR. On
+    // Linux that lets any later socket that also sets it bind the same
+    // address and port while the first is still open, and the kernel then
+    // delivers unicast datagrams to the newer socket only. A second endpoint
+    // on the port of a live server (a concurrent test run, a restarted
+    // process that overlapped the old one, or another local user) took over
+    // its traffic: clients completed the handshake and every packet was
+    // acknowledged, but by the other endpoint, so the first server's
+    // application never got the connection from tryAccept. UDP has no
+    // TIME_WAIT, so rebinding a port after close needs no SO_REUSEADDR.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const port = next_port.fetchAdd(1, .seq_cst);
+    var bind_buf: [32]u8 = undefined;
+    const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
+    var server_cfg = cfg.QuicConfig{
+        .alpn = &test_alpn,
+        .inline_server_cert_der = test_certs.server_cert_der,
+        .inline_server_priv_p256 = test_certs.server_key_der,
+        .allow_insecure = true,
+    };
+    var first = try endpoint_mod.Endpoint.init(allocator, bind_addr, &server_cfg);
+    defer first.deinit();
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    var target_buf: [32]u8 = undefined;
+    const target = try std.fmt.bufPrint(&target_buf, "127.0.0.1:{d}", .{port});
+
+    if (endpoint_mod.Endpoint.init(allocator, bind_addr, &server_cfg)) |second_ep| {
+        var second = second_ep;
+        defer second.deinit();
+        // Show what the second binding does to the first server.
+        _ = try api.connect(&client_ep, target, "localhost");
+        const got_first = acceptWithin(&first, &client_ep, 2_000) != null;
+        const got_second = api.tryAccept(&second) != null or acceptWithin(&second, &client_ep, 500) != null;
+        std.debug.print("\n  SONNY-6522: second endpoint bound the live port; first server accepted={} second accepted={}\n", .{ got_first, got_second });
+        return error.SecondBindSucceeded;
+    } else |_| {}
+
+    // The live server still gets its connections.
+    _ = try api.connect(&client_ep, target, "localhost");
+    try testing.expect(acceptWithin(&first, &client_ep, 5_000) != null);
+}
