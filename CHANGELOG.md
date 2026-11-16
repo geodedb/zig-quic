@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.53] - 2026-11-16
+
 ### Fixed
 
 - 1-RTT packet numbers are long enough for the packets in flight (SONNY-6649, NEWGAP-14). Every 1-RTT packet used a 2-byte packet number, which the receiver decodes relative to the largest it received (RFC 9000 Appendix A.3). After more than 2^15 consecutive lost packets the next one decoded 65536 too low, its AEAD nonce was wrong, and so was every later packet's: the connection was dead. The loopback congestion-window exemption lets a sender have that many packets in flight. The length now follows RFC 9000 §17.1 and Appendix A.2 against the largest acknowledged packet number (at least 2 bytes, so the common case is unchanged); the encoder takes the packet number as u64.
