@@ -862,6 +862,9 @@ stress-integration-20x:
 bench-cross-compile:
   stage: test
   image: debian:bookworm-slim
+  # Six ReleaseFast builds of the whole suite: about 40 minutes on a cold
+  # cache (pipeline 3073913793), too close to the 1 h default.
+  timeout: 90m
   tags:
     - company
     - linux
