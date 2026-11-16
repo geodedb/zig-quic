@@ -576,7 +576,7 @@ fn runSustained(
 pub fn run(allocator: std.mem.Allocator, spec: common.ScenarioSpec) !common.RunOutput {
     // SONNY-6656 (NEWGAP-24): a run that cannot measure returns a
     // not-measured row, never placeholder numbers the perf gate compares.
-    if (builtin.os.tag != .linux) return common.notMeasured(allocator, "UnsupportedPlatform");
+    if (try common.requireLinux(allocator, builtin.os.tag)) |nm| return nm;
 
     // SONNY-4381: no credentials, no measurement -- never a placeholder.
     const creds = h.loadServerCreds(allocator) catch |err| return common.notMeasured(allocator, @errorName(err));
