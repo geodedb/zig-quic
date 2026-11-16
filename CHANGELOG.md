@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The client issues connection IDs (RFC 9000 §5.1.1; SONNY-6668). Only the server did, when it sent HANDSHAKE_DONE; a client never gave the server a connection ID beyond its initial one, so the server could not switch to another (for migration, or to retire the initial one). The client now issues them up to the server's active_connection_id_limit when the handshake is confirmed and sends them at once; they are resent if lost (SONNY-6655).
 - `quic-client` exits 1 when its request/response stream does not complete (no handshake confirmation, request not written, or no response), and waits about 20 s for the handshake and the write and 10 s for the response instead of up to 50 s each (SONNY-6668).
 - The remaining benchmarks no longer return placeholder numbers on a platform they cannot measure on (SONNY-6668): `stream_throughput`, `handshake_e2e`, `poll_overhead`, `conn_scale`, `udp_batch`, `micro/connection_lookup` and the external tier (quic-go, quinn, aioquic) return a not-measured `UnsupportedPlatform` row off Linux (`common.requireLinux`), like `flush_cadence` and `datagram_batch`. The external tier's `-SKIP` rows for a missing toolchain are unchanged.
+- The bench suite compiles for macOS and Windows again (SONNY-6669). `benchmarks/common.zig` used `std.time.Timer` and `benchmarks/integration/_helpers.zig` `std.Thread.sleep`, both removed in Zig 0.16; nothing noticed, because the suite was only ever built for Linux. They now use the `std.Io` clock and sleep.
 
 ### Security
 
@@ -25,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The interop-test job starts a fresh network simulator for every case, as the quic-interop-runner does, and is required again (SONNY-6656, NEWGAP-20). It started the simulator once for all four cases; reused with new endpoint containers on the same addresses, the simulator forwarded nothing, and every case after the first failed whichever implementations ran (quic-go against quic-go failed the same way). The three failures blamed on the Zig client and server in v0.1.53 were this: with a fresh simulator per case, v0.1.53 and this release pass all four cases (Zig and quic-go, server and client, handshake and transfer).
 - e2e-test-zig drives one request/response stream between the Zig client and server and fails unless the client receives the echo (`scripts/e2e_zig.sh`; SONNY-6668). It passed `--addr`, which `quic-client` ignores (it dialled the default 127.0.0.1:4433), offered ALPN h3 to a server serving hq-interop, and passed whenever the server logged a connection: no handshake ever completed.
 - quality-zig-gates runs `zig build test-bench-common` (SONNY-6668).
+- A new bench-cross-compile job runs `scripts/bench_cross_compile.sh`: `zig build bench-build` (every bench executable, compiled, not run) for x86_64 and aarch64 Linux, macOS and Windows (SONNY-6669). The macOS and Windows runtime smoke jobs run the `poll_overhead` scenario and require every row to be not measured (`UnsupportedPlatform`); the macOS job also runs when `benchmarks/` change.
 
 ### Tests
 
@@ -32,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `zig build test-key-update-ooo-pn-gap` and `zig build test-key-update-stress` (SONNY-6656): the two key update tests that were never compiled, rewritten for the three-PTO previous-key window (RFC 9001 §6.5) and the send-side update rule of SONNY-6522, through a real client endpoint's receive path. `test_key_update_lifecycle.zig` (full test graph) confirms the handshake before expecting a key update (NEWGAP-16).
 - `zig build test-sonny6654-handshake-pn` (SONNY-6654): 40 handshakes through the loopback relay while the server application writes from the moment it accepts the connection; the relay records every 1-RTT datagram (`ShortLog`) and the test reads the server's packet numbers afterwards. Before: 67 duplicates. After: none.
 - `zig build test-sonny6668-client-new-cid` (SONNY-6668): the relay drops the client's 1-RTT datagrams until it has confirmed the handshake. Before: the client issued no connection ID. After: it issues them, and the server holds them once the path recovers. `zig build test-bench-common` covers `common.requireLinux`.
+- `zig build bench-build` and `scripts/bench_cross_compile.sh` (SONNY-6669): before, all four macOS and Windows targets failed to compile; after, all six targets compile.
 
 ## [0.1.53] - 2026-11-16
 
