@@ -132,6 +132,15 @@ pub fn notMeasured(allocator: std.mem.Allocator, reason: []const u8) !RunOutput 
     };
 }
 
+/// A not-measured RunOutput when `os` is not Linux, else null (SONNY-6668).
+/// The loopback QUIC scenarios measure on Linux only; elsewhere they used to
+/// return placeholder numbers that passed the perf gate against the same
+/// placeholder. Scenarios call it with `builtin.os.tag`.
+pub fn requireLinux(allocator: std.mem.Allocator, os: std.Target.Os.Tag) !?RunOutput {
+    if (os == .linux) return null;
+    return try notMeasured(allocator, "UnsupportedPlatform");
+}
+
 pub const RunFn = *const fn (allocator: std.mem.Allocator, spec: ScenarioSpec) anyerror!RunOutput;
 
 pub fn parseOutputArg(args: []const []const u8) ?[]const u8 {
