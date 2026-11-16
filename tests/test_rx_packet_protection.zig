@@ -840,3 +840,118 @@ test "SONNY-4379 no two server packets share a packet number while FINs race the
     try testing.expectEqual(@as(u32, 0), dups.duplicates.load(.acquire));
     _ = api.close(conn, 0, "done") catch {};
 }
+
+test "SONNY-6649 spurious retransmissions into a full window behind a hole are not a flow control error" {
+    // The receiver coalesces contiguous out-of-order data into one segment.
+    // A retransmission of bytes inside such a run was buffered again and
+    // counted a second time against the stream window: once the peer had
+    // filled the window behind a hole (a 64 MiB transfer on a starved CI
+    // runner: lmsd - recv_off = 16 MiB exactly), any spurious retransmission
+    // pushed the count past the window and the receiver closed the
+    // connection with FLOW_CONTROL_ERROR; the transfer stopped at the hole.
+    // Here the relay holds the first packet back (and its retransmissions)
+    // while the client fills the stream window behind it, then blocks the
+    // server's packets so that the client, hearing no ACKs, retransmits data
+    // the server already has; then everything gets through.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    const port = next_port.fetchAdd(1, .seq_cst);
+    var server: Server = undefined;
+    server = .{ .ep = undefined, .config = undefined };
+    try server.start(port);
+    defer server.stop();
+    var relay = try Relay.init(port);
+    defer relay.deinit();
+    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer {
+        relay.done.store(true, .release);
+        relay_thread.join();
+    }
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    const conn = try connectThroughRelay(&client_ep, &relay, &server);
+    const sc = server.conn.load(.acquire).?;
+    sc.mu.lockUncancelable(io);
+    sc.disable_auto_key_update = true;
+    sc.mu.unlock(io);
+    conn.mu.lockUncancelable(io);
+    conn.disable_auto_key_update = true;
+    var hole = HoleFilter{
+        .keys = conn.app_tx_keys.?,
+        .dcid_len = conn.shortHeaderDcid().len,
+        .hole_end = 1,
+        .open_after = std.math.maxInt(u32),
+    };
+    conn.mu.unlock(io);
+    relay.up.filter_ctx = &hole;
+    relay.up.filter = HoleFilter.filter;
+
+    var client_done = std.atomic.Value(bool).init(false);
+    const cli_thread = try std.Thread.spawn(.{}, clientPollThread, .{ &client_ep, &client_done });
+    defer {
+        client_done.store(true, .release);
+        cli_thread.join();
+    }
+
+    // Fill the stream window behind the hole: write until flow control has
+    // blocked the writer for a second.
+    const sid = try api.openStream(conn, true);
+    var payload: [1200]u8 = undefined;
+    @memset(&payload, 'w');
+    var sent: u64 = 0;
+    var blocked_since: ?i64 = null;
+    const fill_deadline = nowMs() + 60_000;
+    while (nowMs() < fill_deadline) {
+        const n = api.writeStream(conn, sid, &payload, false) catch |err| switch (err) {
+            error.FlowControlBlocked => 0,
+            else => return err,
+        };
+        sent += n;
+        if (n == 0) {
+            const since = blocked_since orelse nowMs();
+            blocked_since = since;
+            if (nowMs() - since > 1_000) break;
+            sleepUs(1_000);
+        } else blocked_since = null;
+    }
+    // No ACKs reach the client for a while: its PTO probes resend data the
+    // server already buffered.
+    relay.down.block_short.store(true, .release);
+    sleepUs(3_000_000);
+    relay.down.block_short.store(false, .release);
+    hole.open.store(true, .release);
+
+    while (true) {
+        const n = api.writeStream(conn, sid, &payload, false) catch |err| switch (err) {
+            error.FlowControlBlocked => {
+                sleepUs(1_000);
+                if (sc.closed) break;
+                continue;
+            },
+            else => return err,
+        };
+        sent += n;
+        break;
+    }
+    while (!sc.closed) {
+        _ = api.writeStream(conn, sid, "", true) catch |err| switch (err) {
+            error.FlowControlBlocked => {
+                sleepUs(1_000);
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
+    const deadline = nowMs() + 30_000;
+    while (nowMs() < deadline and !server.finished.load(.acquire) and !sc.closed) sleepUs(1_000);
+    testlog.print("\n  SONNY-6649 full window behind a hole: sent={d} delivered={d} hole drops={d} server closed={} finished={}\n", .{ sent, server.received.load(.acquire), hole.dropped_hole.load(.acquire), sc.closed, server.finished.load(.acquire) });
+
+    try testing.expect(sent >= 16 * 1024 * 1024);
+    try testing.expect(!sc.closed);
+    try testing.expect(server.finished.load(.acquire));
+    try testing.expectEqual(sent, server.received.load(.acquire));
+    _ = api.close(conn, 0, "done") catch {};
+}

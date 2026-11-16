@@ -228,7 +228,21 @@ pub const StreamRx = struct {
             seg_off = self.recv_off;
         }
         if (bytes.len == 0) return;
-        const at = self.segmentLowerBound(seg_off);
+        var at = self.segmentLowerBound(seg_off);
+        // Bytes the preceding segment already holds are not buffered twice
+        // (a retransmission into a coalesced run, SONNY-6649): drop them, and
+        // the rest, if any, starts where that segment ends.
+        if (at > 0) {
+            const prev = self.bufs.items[at - 1];
+            const prev_end = prev.off + @as(u64, prev.data.len);
+            if (prev_end > seg_off) {
+                const covered = prev_end - seg_off;
+                if (covered >= bytes.len) return;
+                bytes = bytes[@intCast(covered)..];
+                seg_off = prev_end;
+                at = self.segmentLowerBound(seg_off);
+            }
+        }
         if (at < self.bufs.items.len) {
             const next = self.bufs.items[at];
             if (next.off == seg_off and next.data.len >= bytes.len) return;
