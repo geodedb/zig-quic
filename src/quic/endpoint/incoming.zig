@@ -840,7 +840,7 @@ pub fn processInitialResolved(
             logger.debugPrint("[processInitial] Frame decode error at offset {}: {} (first_byte=0x{X:0>2}) -> FRAME_ENCODING_ERROR\n", .{ offset, err, first_byte });
             // A 1-RTT packet when the 1-RTT keys exist: under Connection.mu,
             // like every 1-RTT send (SONNY-6654).
-            conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            conn.lockForEndpoint();
             conn.sendConnectionClose(0x07, "FRAME_ENCODING_ERROR") catch |close_err| {
                 logger.debugPrint("[processInitial] Failed to send CONNECTION_CLOSE for frame error: {}\n", .{close_err});
             };

@@ -144,7 +144,7 @@ pub fn handleNewConnectionId(
     // sender, and the RETIRE_CONNECTION_ID frames a Retire Prior To calls
     // for (RFC 9000 §5.1.2) are sent here (SONNY-6655).
     const io = std.Io.Threaded.global_single_threaded.io();
-    ctx.conn.mu.lockUncancelable(io);
+    ctx.conn.lockForEndpoint();
     const result = ctx.conn.onNewConnectionId(ncid.sequence, ncid.retire_prior_to, ncid.connection_id, ncid.stateless_reset_token);
     if (result) |_| ctx.conn.flushPendingRetireConnectionIds() else |_| {}
     ctx.conn.mu.unlock(io);
@@ -173,7 +173,7 @@ pub fn handleRetireConnectionId(
 ) FrameResult {
     // Under Connection.mu, like the senders that read the connection IDs.
     const io = std.Io.Threaded.global_single_threaded.io();
-    ctx.conn.mu.lockUncancelable(io);
+    ctx.conn.lockForEndpoint();
     defer ctx.conn.mu.unlock(io);
     ctx.conn.onRetireConnectionId(rc.sequence);
     return .{ .saw_ack_eliciting = true };
