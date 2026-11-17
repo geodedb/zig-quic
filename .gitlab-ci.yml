@@ -542,7 +542,14 @@ interop-test:
   stage: test
   image: docker:29
   services:
-    - docker:29-dind
+    # The dedicated runners bind-mount the host's /var/run/docker.sock into
+    # service containers, so dind's default unix socket is "device or
+    # resource busy" and the daemon never starts. dind's entrypoint uses
+    # DOCKER_HOST as its unix socket when it is a unix:// URL; the job still
+    # talks to it over TLS on tcp://docker:2376.
+    - name: docker:29-dind
+      variables:
+        DOCKER_HOST: unix:///run/dind-docker.sock
   tags:
     - company
     - linux
