@@ -829,7 +829,7 @@ pub fn processInitialResolved(
 
     while (offset < decrypted.payload.len) {
         logger.debugPrint("[processInitial] Decoding frame at offset {}/{}\n", .{ offset, decrypted.payload.len });
-        const fr = frame.decodeOne(decrypted.payload[offset..]) catch |err| {
+        var fr = frame.decodeOne(decrypted.payload[offset..]) catch |err| {
             const first_byte = if (offset < decrypted.payload.len) decrypted.payload[offset] else 0;
             // RFC 9000 §12.4: "An endpoint MUST treat the receipt of a frame of
             // unknown type as a connection error of type FRAME_ENCODING_ERROR."
@@ -848,6 +848,8 @@ pub fn processInitialResolved(
             conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
             break;
         };
+        // ACK ranges into this copy, not decodeOne's dead stack frame (SONNY-6673).
+        fr.anchor();
         logger.debugPrint("[processInitial] Decoded frame type: {}\n", .{std.meta.activeTag(fr.f)});
         offset += fr.n;
 

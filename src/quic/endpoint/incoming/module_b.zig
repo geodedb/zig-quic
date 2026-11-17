@@ -213,10 +213,12 @@ fn processHandshakeResolvedWithHeader(
     const now_ns: u64 = @intCast(compat.nanoTimestamp());
 
     while (offset < decrypted.payload.len) {
-        const fr = frame.decodeOne(decrypted.payload[offset..]) catch |err| {
+        var fr = frame.decodeOne(decrypted.payload[offset..]) catch |err| {
             logger.debugPrint("processHandshake: Frame decode error at offset {}: {}\n", .{ offset, err });
             break;
         };
+        // ACK ranges into this copy, not decodeOne's dead stack frame (SONNY-6673).
+        fr.anchor();
         offset += fr.n;
 
         switch (fr.f) {
