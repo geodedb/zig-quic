@@ -2,7 +2,7 @@ module quic-test
 
 go 1.27.4
 
-require github.com/quic-go/quic-go v0.65.0
+require github.com/quic-go/quic-go v0.66.0
 
 require (
 	golang.org/x/crypto v0.59.0 // indirect

@@ -20,7 +20,7 @@
 
 services:
   sim:
-    image: martenseemann/quic-network-simulator@sha256:c23d82a55caffe681b1bdae65d4d30d23e1283141a414a7f02ee56cf15f9c6b9
+    image: martenseemann/quic-network-simulator@sha256:9ad1d3a2eb9e02957c6750fd92dc27378622f8a04c2c982d876d169ebbdfa2e1
     container_name: ${COMPOSE_PROJECT_NAME}_sim
     hostname: sim
     stdin_open: true
@@ -122,7 +122,7 @@ services:
 
   # quic-go implementation
   quic-go-server:
-    image: martenseemann/quic-go-interop@sha256:83dabcf62fc6197f5df38400a313bf46c9e602d4f144722ee32b1c8b44814989
+    image: martenseemann/quic-go-interop@sha256:e5b203b3ac7d2b5f0dd68fc2c1a86ec5ac2863f95ba75c7e53362d4dd0e96b42
     container_name: quic-go-server
     hostname: server
     stdin_open: true
@@ -151,7 +151,7 @@ services:
     - quic-go
 
   quic-go-client:
-    image: martenseemann/quic-go-interop@sha256:83dabcf62fc6197f5df38400a313bf46c9e602d4f144722ee32b1c8b44814989
+    image: martenseemann/quic-go-interop@sha256:e5b203b3ac7d2b5f0dd68fc2c1a86ec5ac2863f95ba75c7e53362d4dd0e96b42
     container_name: quic-go-client
     hostname: client
     stdin_open: true
