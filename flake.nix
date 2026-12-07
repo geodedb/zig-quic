@@ -57,12 +57,12 @@
             zig = zigPkg;
             optimize = "ReleaseSafe";
           };
-          
+
           quicDebugPkg = pkgs.callPackage ./nix/quic.nix {
             zig = zigPkg;
             optimize = "Debug";
           };
-          
+
           # Single source of truth for the development environment packages
           devShellPackages = with pkgs; [
             zigPkg
