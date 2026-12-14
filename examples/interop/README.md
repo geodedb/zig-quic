@@ -4,15 +4,17 @@ Last Updated: 2025-09-07
 
 This directory contains the infrastructure for testing the Zig QUIC implementation against other QUIC implementations using the [QUIC Interop Runner](https://github.com/quic-interop/quic-interop-runner) framework.
 
+**Coverage notice:** The CI `interop-test` job was removed at the owner's request because the upstream `quic-interop/quic-interop-runner` GitHub repository was removed. CI no longer runs this external interoperability suite; this is a coverage loss, not a passing interoperability result. Local scripts are retained, but fresh setup depends on the unavailable upstream repository and is not currently supported.
+
 ## First-Time Setup
 
-Before any of the `scripts/interop_*.sh` helpers will run on a fresh developer checkout, bootstrap the external runner + simulator layout (CI does this automatically; devs run it once):
+Historical setup instructions (require an existing copy of the removed upstream runner; CI no longer performs this setup):
 
 ```bash
 scripts/interop_local_bootstrap.sh
 ```
 
-The script shallow-clones `quic-interop-runner` at a pinned SHA (see `QUIC_INTEROP_RUNNER_COMMIT` in `.gitlab-ci.yml` — keep the two values in lock-step) and seeds `quic-network-simulator/www/{index.html,5000,10000}` with random byte payloads matching the CI layout. Re-runs are idempotent.
+The retained script attempts to shallow-clone `quic-interop-runner` at its pinned SHA and seeds `quic-network-simulator/www/{index.html,5000,10000}` with random byte payloads. The upstream fetch will fail on a fresh checkout while that repository is unavailable.
 
 ## Quick Start
 
