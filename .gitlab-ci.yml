@@ -396,7 +396,7 @@ e2e-test-python:
 
 e2e-test-go:
   stage: e2e
-  image: golang:1.27.4
+  image: golang:1.27.5
   tags:
     - company
     - linux
@@ -879,7 +879,7 @@ security-python-safety:
 
 security-go-govulncheck:
   stage: security
-  image: golang:1.27.4
+  image: golang:1.27.5
   tags:
     - company
     - linux
@@ -889,7 +889,7 @@ security-go-govulncheck:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
   variables:
-    GOTOOLCHAIN: "go1.27.3"
+    GOTOOLCHAIN: "go1.27.5"
   script:
     - go version
     - for dir in examples/interop test-clients/quic-test-legacy/xnet-quic test-clients/quic-go-client test-clients/legacy-clients/go; do echo "Scanning $dir"; (cd "$dir" && go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...); done
@@ -905,7 +905,7 @@ security-go-govulncheck:
 # Scheduled job to update Go dependencies for interop testing
 update-go-dependencies:
   stage: maintenance
-  image: golang:1.27.4
+  image: golang:1.27.5
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule" && $UPDATE_GO_DEPS == "true"
   before_script:
