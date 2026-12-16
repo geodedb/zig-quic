@@ -17,33 +17,46 @@ default:
   # the perf gate compared aarch64 numbers to the x86_64 baseline
   # (`ENV MISMATCH`). Same tag devnw/zig/ldap uses.
   interruptible: true
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
 
 include:
+  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
+    inputs:
+      image: registry.devnw.com/platform/ci-catalog/signing@sha256:405efbbaeddf74d176b399ac470d574eb92e548b2d5481f0897c50c559df798c
+  - project: platform/ci-catalog
+    file: /workflow.yml
+    ref: v1.64.2
   # Security scanning
-  - component: gitlab.com/devnw/ci-catalog/security-gitleaks@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.58.0
+    inputs:
+      tags: [container-build, linux, amd64]
 
   # Code quality
-  - component: gitlab.com/devnw/ci-catalog/zig-format@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.58.0
     inputs:
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
 
   # SBOM
-  - component: gitlab.com/devnw/ci-catalog/sbom-generate@aad997d40e358eeef7ec943f761498341c37c724
-  - component: gitlab.com/devnw/ci-catalog/sbom-scan@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.58.0
+    inputs:
+      tags: [container-build, linux, amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.58.0
+    inputs:
+      tags: [container-build, linux, amd64]
 
   # Release
   # job_token: create the release with CI_JOB_TOKEN. The default (glab)
   # mode needs a GITLAB_TOKEN with api scope; the project's token lacks it,
   # so create-release failed with 403 insufficient_scope on v0.1.45
   # (pipeline 2960599429) and no tag since v0.1.11 got a GitLab release.
-  - component: gitlab.com/devnw/ci-catalog/release-semantic@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.58.0
     inputs:
+      tags: [container-build, linux, amd64]
       release_auth: job_token
-  - component: gitlab.com/devnw/ci-catalog/zig-version-tag-check@aad997d40e358eeef7ec943f761498341c37c724
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.58.0
+    inputs:
+      tags: [container-build, linux, amd64]
 
 stages:
   - lint
@@ -135,10 +148,7 @@ zig-format:
 build:
   stage: build
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -170,10 +180,7 @@ build:
 test:
   stage: test
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   needs:
     - job: build
       artifacts: true
@@ -208,10 +215,7 @@ test:
 fips-deps:
   stage: build
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -252,10 +256,7 @@ fips-deps:
 test-fips:
   stage: test
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   needs:
     - job: fips-deps
       artifacts: true
@@ -285,10 +286,7 @@ test-fips:
 test-release-safe:
   stage: test
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   needs:
     - job: build
       artifacts: true
@@ -306,10 +304,7 @@ test-release-safe:
 test-release-fast:
   stage: test
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   needs:
     - job: build
       artifacts: true
@@ -327,10 +322,7 @@ test-release-fast:
 test-release-small:
   stage: test
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   # ReleaseSmall compile on the full quic test graph consistently brushes the
   # default 1h runner timeout on shared runners. Extend to 2h.
   timeout: 2h
@@ -351,10 +343,7 @@ test-release-small:
 e2e-test-python:
   stage: e2e
   image: python:3.15-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   needs:
     - job: build
       artifacts: true
@@ -397,10 +386,7 @@ e2e-test-python:
 e2e-test-go:
   stage: e2e
   image: golang:1.27.5
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   needs:
     - job: build
       artifacts: true
@@ -453,10 +439,7 @@ e2e-test-go:
 e2e-test-rust:
   stage: e2e
   image: rust:1.100
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   needs:
     - job: build
       artifacts: true
@@ -505,10 +488,7 @@ e2e-test-rust:
 e2e-test-zig:
   stage: e2e
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   needs:
     - job: build
       artifacts: true
@@ -563,10 +543,7 @@ quality-zig-gates:
     # rounds the chance is 1/252 per pair (about 0.3 per run before the
     # thresholds apply), for roughly 6 extra minutes.
     PERF_GATE_ROUNDS: "5"
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -627,10 +604,7 @@ quality-zig-gates:
 stress-integration-20x:
   stage: test
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -695,10 +669,7 @@ bench-cross-compile:
   # Six ReleaseFast builds of the whole suite: about 40 minutes on a cold
   # cache (pipeline 3073913793), too close to the 1 h default.
   timeout: 90m
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   needs: []
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -787,10 +758,7 @@ runtime-smoke-windows-saas:
 fuzz:
   stage: fuzz
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -810,10 +778,7 @@ fuzz:
 security-rust-cargo-audit:
   stage: security
   image: rust:1.100
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -845,10 +810,7 @@ security-rust-cargo-audit:
 security-repo-hygiene:
   stage: security
   image: debian:bookworm-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -861,10 +823,7 @@ security-repo-hygiene:
 security-python-safety:
   stage: security
   image: python:3.15-slim
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -880,10 +839,7 @@ security-python-safety:
 security-go-govulncheck:
   stage: security
   image: golang:1.27.5
-  tags:
-    - company
-    - linux
-    - x86
+  tags: [container-build, linux, amd64]
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -952,7 +908,7 @@ update-go-dependencies:
 test-perf-rounds:
   stage: test
   image: python:3.15-slim
-  tags: [company, linux, x86]
+  tags: [container-build, linux, amd64]
   needs: []
   before_script:
     - apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && apt-get install -y --no-install-recommends git jq
@@ -960,21 +916,3 @@ test-perf-rounds:
     - python3 scripts/test_perf_rounds.py
     - python3 scripts/test_hook_env.py
   allow_failure: false
-
-workflow:
-  auto_cancel:
-    on_new_commit: interruptible
-  rules:
-    - if: '$CI_COMMIT_TAG'
-      auto_cancel:
-        on_new_commit: none
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      auto_cancel:
-        on_job_failure: all
-    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
-      when: never
-    # Stop failed validation runs without interrupting default-branch or tag work.
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
-      auto_cancel:
-        on_job_failure: all
-    - when: always
