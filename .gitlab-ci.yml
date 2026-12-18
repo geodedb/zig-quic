@@ -174,6 +174,8 @@ test:
     - company
     - linux
     - x86
+    - dedicated
+    - docker
   needs:
     - job: build
       artifacts: true
@@ -186,10 +188,19 @@ test:
     - apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && apt-get install -y --no-install-recommends libssl-dev
     - *install-zig
   script:
+    # The burst tests use real UDP. Record queue limits and drop counters
+    # before and after every run, including failures on shared infrastructure.
+    - &quic-udp-stats |
+      for limit in /proc/sys/net/core/rmem_max /proc/sys/net/core/wmem_max /sys/fs/cgroup/cpu.max; do
+        if [ -r "$limit" ]; then echo "$limit $(cat "$limit")"; fi
+      done
+      if [ -r /proc/net/snmp ]; then grep '^Udp:' /proc/net/snmp || true; fi
     # Competing Debug compiler/test steps starve the 32-client handshake on
     # two-vCPU runners. Serialize graph steps; the test still runs 32 clients
     # with its unchanged handshake and echo deadlines.
     - zig build test -j1 --summary all
+  after_script:
+    - *quic-udp-stats
 
 # FIPS-140-3 dual-mode gate (-Dfips=true), same pattern as devnw/zig/fts-storage.
 #
@@ -289,6 +300,8 @@ test-release-safe:
     - company
     - linux
     - x86
+    - dedicated
+    - docker
   needs:
     - job: build
       artifacts: true
@@ -301,9 +314,12 @@ test-release-safe:
     - apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && apt-get install -y --no-install-recommends libssl-dev
     - *install-zig
   script:
+    - *quic-udp-stats
     # As in Debug, run the full UDP burst without competing compiler steps.
     # This serializes the build graph only. All 64 clients still run together.
     - zig build test -j1 -Doptimize=ReleaseSafe --summary all
+  after_script:
+    - *quic-udp-stats
 
 test-release-fast:
   stage: test
@@ -312,6 +328,8 @@ test-release-fast:
     - company
     - linux
     - x86
+    - dedicated
+    - docker
   needs:
     - job: build
       artifacts: true
@@ -324,7 +342,10 @@ test-release-fast:
     - apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && apt-get install -y --no-install-recommends libssl-dev
     - *install-zig
   script:
+    - *quic-udp-stats
     - zig build test -j1 -Doptimize=ReleaseFast --summary all
+  after_script:
+    - *quic-udp-stats
 
 test-release-small:
   stage: test
@@ -333,6 +354,8 @@ test-release-small:
     - company
     - linux
     - x86
+    - dedicated
+    - docker
   # ReleaseSmall compile on the full quic test graph consistently brushes the
   # default 1h runner timeout on shared runners. Extend to 2h.
   timeout: 2h
@@ -348,7 +371,10 @@ test-release-small:
     - apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && apt-get install -y --no-install-recommends libssl-dev
     - *install-zig
   script:
+    - *quic-udp-stats
     - zig build test -j1 -Doptimize=ReleaseSmall --summary all
+  after_script:
+    - *quic-udp-stats
 
 e2e-test-python:
   stage: e2e
