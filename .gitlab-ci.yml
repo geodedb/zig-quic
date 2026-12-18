@@ -503,11 +503,16 @@ interop-test:
   services:
     - name: docker:29.9.0-dind@sha256:0b6d18a4a222e71c88be6034926b4f6cde2fc33c2218643d03ccfddc65995470
       alias: docker
+      # The dedicated runner mounts its own /var/run/docker.sock. Keep
+      # the service socket separate. Clients continue using TLS on 2376.
+      variables:
+        DOCKER_HOST: unix:///run/dind-docker.sock
   tags:
     - company
     - linux
     - x86
     - dedicated
+    - go-fast
   needs:
     - job: build
       artifacts: true
@@ -525,7 +530,7 @@ interop-test:
     - apk add --no-cache bash git curl openssl python3
     - docker compose version
     # Validate with the actual job toolchain before builds or simulator startup.
-    - docker compose -f examples/interop/docker-compose.full.yml --profile generic config --quiet
+    - python3 scripts/check_qns_topology.py
     - |
       echo "Waiting for Docker daemon..."
       for i in $(seq 1 30); do

@@ -10,7 +10,46 @@ import time
 import unittest
 from pathlib import Path
 
-from ci_qns import Runner, execute
+from check_qns_topology import check_topology
+from ci_qns import Runner, execute, finished_at
+
+
+class FinishTimeTests(unittest.TestCase):
+    def test_boundary_uses_nanoseconds(self):
+        def finish(fraction):
+            return finished_at({"FinishedAt": f"2026-12-17T01:02:03.{fraction}Z"})
+
+        self.assertLess(finish("119999999"), finish("12"))
+        self.assertEqual(finish("12"), finish("120000000"))
+        self.assertLess(finish("12"), finish("120000001"))
+
+    def test_unset_or_malformed_time_is_not_a_completed_process(self):
+        for value in ("0001-01-01T00:00:00Z", "2026-02-30T00:00:00Z", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                finished_at({"FinishedAt": value})
+
+
+class TopologyTests(unittest.TestCase):
+    def test_bundled_compose_must_preserve_simulator_interfaces(self):
+        sim = {
+            "leftnet": {"interface_name": "eth0"},
+            "rightnet": {"interface_name": "eth1"},
+        }
+        services = {
+            "sim": {"networks": sim},
+            "client": {"networks": {"leftnet": {}}},
+            "server": {"networks": {"rightnet": {}}},
+        }
+        config = {"services": services}
+        check_topology(config)
+        for wrong in ({}, {"interface_name": "eth1"}):
+            sim["leftnet"] = wrong
+            with self.assertRaises(ValueError):
+                check_topology(config)
+        sim["leftnet"] = {"interface_name": "eth0"}
+        services["server"]["networks"]["leftnet"] = {}
+        with self.assertRaises(ValueError):
+            check_topology(config)
 
 
 class FakeDocker:
@@ -30,6 +69,9 @@ class FakeDocker:
             state = {
                 "Status": "exited",
                 "ExitCode": 0 if client else 143,
+                "FinishedAt": "2026-12-17T01:02:03.12Z"
+                if client
+                else "2026-12-17T01:02:03.123456789Z",
                 "OOMKilled": False,
                 "Error": "",
             }
@@ -37,6 +79,16 @@ class FakeDocker:
                 state["ExitCode"] = 17
             if self.failure == "server-exit" and not client:
                 state["ExitCode"] = 23
+            if (
+                self.failure in ("server-early-kill", "server-early-term")
+                and not client
+            ):
+                state["ExitCode"] = 137 if self.failure == "server-early-kill" else 143
+                state["FinishedAt"] = "2026-12-17T01:02:03.119999999Z"
+            if self.failure == "missing-finish" and client:
+                del state["FinishedAt"]
+            if self.failure == "invalid-finish" and not client:
+                state["FinishedAt"] = "not a timestamp"
             if self.failure == "oom":
                 state["OOMKilled"] = True
             return json.dumps(state)
@@ -120,6 +172,10 @@ class SimulatorTests(unittest.TestCase):
             "timeout",
             "client-exit",
             "server-exit",
+            "server-early-kill",
+            "server-early-term",
+            "missing-finish",
+            "invalid-finish",
             "oom",
             "missing-container",
             "missing-download",

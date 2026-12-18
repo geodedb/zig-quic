@@ -1021,6 +1021,7 @@ pub fn build(b: *std.Build) void {
     const install_qns_endpoint = b.addInstallArtifact(qns_endpoint, .{});
     // Include qns-endpoint in default install so interop-test CI job gets the artifact.
     b.getInstallStep().dependOn(&install_qns_endpoint.step);
+    b.step("qns-endpoint", "Build only the simulator endpoint").dependOn(&install_qns_endpoint.step);
 
     const cli_step = b.step("cli", "Build QUIC CLI client/server");
     cli_step.dependOn(&install_quic_client.step);

@@ -9,9 +9,25 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ci_interop import stop
+
+
+def finished_at(state):
+    """Compare Docker UTC timestamps without rounding away nanoseconds."""
+    value = state.get("FinishedAt")
+    stamp = re.fullmatch(
+        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z",
+        value if isinstance(value, str) else "",
+    )
+    if not stamp:
+        raise ValueError("Missing or invalid container finish time")
+    second = datetime.fromisoformat(stamp[1] + "+00:00")
+    if second == datetime.min.replace(tzinfo=timezone.utc):
+        raise ValueError("Unset container finish time")
+    return second, int((stamp[2] or "").ljust(9, "0"))
 
 
 def execute(command, *, env, timeout=30, log=None):
@@ -142,6 +158,13 @@ class Runner:
             # Compose terminates the long-running server when the client exits.
             if result["server"]["ExitCode"] not in (0, 137, 143):
                 raise RuntimeError("Server failed instead of completing the case")
+            # SIGKILL and SIGTERM are expected only when Compose stops the
+            # server after a successful client exit. A signal before that is
+            # a server failure even if the download was already complete.
+            if result["server"]["ExitCode"] in (137, 143) and finished_at(
+                result["server"]
+            ) <= finished_at(result["client"]):
+                raise RuntimeError("Server terminated before client completion")
             download = self.assets / "downloads/5000"
             if download.is_symlink() or not download.is_file():
                 raise RuntimeError("Client did not produce a fresh regular download")
