@@ -566,19 +566,14 @@ pub fn installApplicationKeys(
     conn.discardSpaceRecovery(.Initial);
 
     // RFC 9001 §4.1.2: Server MUST wait until peer Finished is received before dropping handshake keys.
-    // Client can drop immediately after sending its Finished.
+    // The client keeps its Finished retransmission state until confirmation.
     // Additionally, wait until we've sent at least one Handshake packet for coalescing (RFC 9000 §12.2).
     const can_drop_hs_keys = if (conn.role == .Server)
         // Server: wait for peer_finished_verified (client Finished received) AND first Handshake packet sent
         (conn.peer_finished_verified and conn.handshake_packet_sent)
     else
-        // Client: never here. RFC 9001 §4.9.2: the client keeps its Handshake
-        // keys (and the Finished retransmission buffer) until the handshake is
-        // CONFIRMED, i.e. HANDSHAKE_DONE arrives (processShortHeader drops them).
-        // Dropping them on 1-RTT key install made a lost client Finished
-        // unrecoverable: the server never got 1-RTT keys and dropped every
-        // request packet the client sent.
-        false;
+        // A repeated installation may follow confirmation by HANDSHAKE_DONE.
+        conn.handshake_done_seen;
 
     if (can_drop_hs_keys) {
         logger.debugPrint("  {s}: Dropping Handshake keys (peer_finished_verified={})\n", .{ if (conn.role == .Server) "Server" else "Client", conn.peer_finished_verified });

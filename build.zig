@@ -3078,6 +3078,106 @@ pub fn build(b: *std.Build) void {
     const bench_common_test_step = b.step("test-bench-common", "Run bench harness tests");
     bench_common_test_step.dependOn(&run_bench_common_test.step);
 
+    const optional_reset_tests = addTst(b, testlog_mod, compat_mod, "tests/test_optional_reset_token.zig", target, optimize);
+    optional_reset_tests.root_module.addImport("quic_conn", quic_conn_mod);
+    optional_reset_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    const run_optional_reset = b.addRunArtifact(optional_reset_tests);
+    b.step("test-optional-reset", "Verify optional reset tokens preserve transport parameter validation").dependOn(&run_optional_reset.step);
+    if (filter == null) test_step.dependOn(&run_optional_reset.step);
+
+    const tp_validation_tests = addTst(b, testlog_mod, compat_mod, "tests/test_transport_params.zig", target, optimize);
+    tp_validation_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    b.step("test-transport-params", "Verify transport parameter encoding and validation").dependOn(&b.addRunArtifact(tp_validation_tests).step);
+
+    const tp_handshake_tests = addTst(b, testlog_mod, compat_mod, "tests/unit/endpoint/test_handshake_integration.zig", target, optimize);
+    tp_handshake_tests.root_module.addImport("quic_endpoint_handshake_integration", endpoint_handshake_integration_mod);
+    tp_handshake_tests.root_module.addImport("quic_conn", quic_conn_mod);
+    tp_handshake_tests.root_module.addImport("config", quic_config_mod);
+    tp_handshake_tests.root_module.addImport("vendor_ztls_key_schedule", quic_tls_mod);
+    tp_handshake_tests.root_module.addImport("transport_params", quic_transport_params_mod);
+    b.step("test-transport-handshake", "Verify handshake transport parameter validation").dependOn(&b.addRunArtifact(tp_handshake_tests).step);
+
+    const crypto_reassembly_tests = addTst(b, testlog_mod, compat_mod, "tests/test_crypto_reassembly.zig", target, optimize);
+    crypto_reassembly_tests.root_module.addImport("quic_conn", quic_conn_mod);
+    const run_crypto_reassembly = b.addRunArtifact(crypto_reassembly_tests);
+    b.step("test-crypto-reassembly", "Verify complete CRYPTO reassembly across overlaps and duplicates").dependOn(&run_crypto_reassembly.step);
+    if (filter == null) test_step.dependOn(&run_crypto_reassembly.step);
+
+    const crypto_buffer_tests = addTst(b, testlog_mod, compat_mod, "tests/unit/connection/test_crypto_buffer.zig", target, optimize);
+    crypto_buffer_tests.root_module.addImport("crypto_buffer", conn_crypto_buffer_mod);
+    const run_crypto_buffer = b.addRunArtifact(crypto_buffer_tests);
+    b.step("test-crypto-buffer", "Verify the shared bounded CRYPTO fragment buffer").dependOn(&run_crypto_buffer.step);
+
+    const crypto_auth_tests = addTst(b, testlog_mod, compat_mod, "tests/test_crypto_reassembly_auth.zig", target, optimize);
+    crypto_auth_tests.root_module.addImport("quic_api", quic_api_mod);
+    crypto_auth_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    const run_crypto_auth = b.addRunArtifact(crypto_auth_tests);
+    b.step("test-crypto-auth", "Verify authenticated TLS and UDP streams after overlapping CRYPTO delivery").dependOn(&run_crypto_auth.step);
+    if (filter == null) test_step.dependOn(&run_crypto_auth.step);
+
+    const pto_backoff_tests = addTst(b, testlog_mod, compat_mod, "tests/test_pto_backoff_scheduling.zig", target, optimize);
+    pto_backoff_tests.root_module.addImport("quic_api", quic_api_mod);
+    pto_backoff_tests.root_module.addImport("quic_conn", quic_conn_mod);
+    pto_backoff_tests.root_module.addImport("quic_recovery", quic_recovery_mod);
+    const run_pto_backoff = b.addRunArtifact(pto_backoff_tests);
+    b.step("test-pto-backoff", "Verify actual PTO timer deadlines preserve recovery backoff").dependOn(&run_pto_backoff.step);
+    if (filter == null) test_step.dependOn(&run_pto_backoff.step);
+
+    const bench_external_process_mod = b.createModule(.{
+        .root_source_file = b.path("benchmarks/external/process.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_external_process_mod.addImport("bench_common", bench_common_mod);
+    const bench_external_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/test_bench_external.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_external_test_mod.addImport("bench_common", bench_common_mod);
+    bench_external_test_mod.addImport("bench_external_process", bench_external_process_mod);
+    const bench_external_test = b.addTest(.{ .root_module = bench_external_test_mod });
+    const run_bench_external_test = b.addRunArtifact(bench_external_test);
+    b.step("test-bench-external", "Run external process and deadline regressions").dependOn(&run_bench_external_test.step);
+    test_step.dependOn(&run_bench_external_test.step);
+
+    const handshake_retention_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_key_retention.zig", target, optimize);
+    handshake_retention_tests.root_module.addImport("quic_conn", quic_conn_mod);
+    handshake_retention_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    handshake_retention_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    handshake_retention_tests.root_module.addImport("quic_crypto", quic_crypto_mod);
+    handshake_retention_tests.root_module.addImport("quic_varint", quic_varint_mod);
+    handshake_retention_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    const run_handshake_retention_tests = b.addRunArtifact(handshake_retention_tests);
+    b.step("test-handshake-key-retention", "Test Handshake recovery before and after confirmation").dependOn(&run_handshake_retention_tests.step);
+    if (filter == null) test_step.dependOn(&run_handshake_retention_tests.step);
+
+    // SONNY-4805: record the real pacing benchmark's input coverage while
+    // delegating every observed call to the production congestion function.
+    const pacing_recorder = b.createModule(.{
+        .root_source_file = b.path("tests/pacing_workload_recorder.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    pacing_recorder.addImport("real_congestion", recovery_congestion_mod);
+    const pacing_bench_test_mod = b.createModule(.{
+        .root_source_file = b.path("benchmarks/micro/pacing.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    pacing_bench_test_mod.addImport("bench_common", bench_common_mod);
+    pacing_bench_test_mod.addImport("quic_recovery", pacing_recorder);
+    const pacing_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/test_bench_pacing.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    pacing_test_mod.addImport("pacing_bench", pacing_bench_test_mod);
+    pacing_test_mod.addImport("pacing_recorder", pacing_recorder);
+    const run_pacing_test = b.addRunArtifact(b.addTest(.{ .root_module = pacing_test_mod }));
+    b.step("test-bench-pacing", "Run pacing benchmark workload coverage regression").dependOn(&run_pacing_test.step);
+    test_step.dependOn(&run_pacing_test.step);
+
     // Regression comparison tool (tier-aware -- reads ResultDocument JSON)
     const bench_compare = addExe(b, "bench-compare", "benchmarks/compare.zig", target, .ReleaseFast);
     bench_compare.root_module.addImport("bench_common", bench_common_mod);
@@ -3104,6 +3204,9 @@ pub fn build(b: *std.Build) void {
     });
     bench_compare_test_mod.addImport("bench_compare", bench_compare_mod);
     bench_compare_test_mod.addImport("bench_common", bench_common_mod);
+    const bench_compare_test_options = b.addOptions();
+    bench_compare_test_options.addOptionPath("binary", bench_compare.getEmittedBin());
+    bench_compare_test_mod.addOptions("bench_compare_options", bench_compare_test_options);
     const bench_compare_test = b.addTest(.{ .root_module = bench_compare_test_mod });
     const run_bench_compare_test = b.addRunArtifact(bench_compare_test);
     const bench_compare_test_step = b.step("test-bench-compare", "Run bench comparator tests");
