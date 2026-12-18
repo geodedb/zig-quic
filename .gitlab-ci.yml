@@ -579,14 +579,6 @@ quality-zig-gates:
     - *install-zig
   script:
     - zig build examples
-    # Unified tiered perf gate (Phase 7 Task 7.1). Runs `zig build bench`
-    # to capture current-HEAD JSON, then `zig build bench-compare` against
-    # benchmarks/results/baseline.json. compare.zig enforces the absolute
-    # gates (varint <=250ns p99, pacing <=400ns p99, hp <=400k ns p99,
-    # short-header alloc_bytes==0) that the legacy scripts/perf_gate.sh
-    # used to enforce inline; the batch/single ratio gate from
-    # scripts/perf_udp_batch_gate.sh is absorbed as a post-compare jq
-    # check in perf-gate.sh itself.
     - apt-get install -y --no-install-recommends jq
     # Self-test of the comparator's noise rules against recorded CI noise
     # and injected regressions (tests/test_bench_compare.zig).
@@ -604,17 +596,14 @@ quality-zig-gates:
     # (benchmarks/compare.zig); only the reference point is now same-host.
     # Using --suite=micro keeps this job short; integration/all are owned by
     # `zig build bench-integration` / dedicated stress jobs.
-    - |
-      if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ]; then
-        PERF_BASE="$CI_MERGE_REQUEST_DIFF_BASE_SHA"
-      elif [ -n "${CI_COMMIT_BEFORE_SHA:-}" ] && [ "$CI_COMMIT_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-        PERF_BASE="$CI_COMMIT_BEFORE_SHA"
-      else
-        PERF_BASE="$(git rev-parse HEAD~1)"
-      fi
-      echo "perf gate comparison commit: $PERF_BASE"
-      scripts/perf-gate.sh --baseline-commit="$PERF_BASE" --suite=micro
+    - python3 scripts/test_ci_perf_gate.py
+    - bash scripts/ci-perf-gate.sh
     - scripts/cross_platform_udp_batch_smoke.sh
+  artifacts:
+    when: always
+    paths:
+      - benchmarks/results/paired/
+    expire_in: 7 days
 
 # 20x stress follow-up for perf-accepted changes.
 # Runs the integration scenarios that exercise the send-path production code
