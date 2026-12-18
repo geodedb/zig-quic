@@ -838,9 +838,7 @@ security-rust-cargo-audit:
         done
       fi
       test "$("$audit_bin" --version)" = "cargo-audit 0.22.2"
-    - (cd clients/rust && cargo audit)
-    - (cd test-clients/legacy-clients/rust && cargo audit)
-    - (cd test-clients/quinn-client && cargo audit)
+    - sh scripts/check-client-security.sh rust
 
 security-repo-hygiene:
   stage: security
@@ -892,15 +890,7 @@ security-go-govulncheck:
     GOTOOLCHAIN: "go1.27.5"
   script:
     - go version
-    - for dir in examples/interop test-clients/quic-test-legacy/xnet-quic test-clients/quic-go-client test-clients/legacy-clients/go; do echo "Scanning $dir"; (cd "$dir" && go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...); done
-    - |
-      echo "Scanning test-clients/quic-test-legacy (standalone binaries)"
-      cd test-clients/quic-test-legacy
-      for src in client.go server.go test_client.go test_client_comprehensive.go; do
-        out="/tmp/quic-test-legacy-${src%.go}"
-        go build -o "$out" "./$src"
-        go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 -mode=binary "$out"
-      done
+    - sh scripts/check-client-security.sh go
 
 # Scheduled job to update Go dependencies for interop testing
 update-go-dependencies:
@@ -959,6 +949,7 @@ test-perf-rounds:
   script:
     - python3 scripts/test_perf_rounds.py
     - python3 scripts/test_hook_env.py
+    - python3 scripts/test_client_security.py
   allow_failure: false
 
 workflow:
