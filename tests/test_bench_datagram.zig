@@ -2,8 +2,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const datagram = @import("datagram");
 
+// As in test_small_rcvbuf_bulk_stream, the loopback fixture cannot
+// negotiate under FIPS policy. Keep the workload and accounting checks
+// active there and run live UDP transfers in the Linux non-FIPS suites.
+const supports_loopback = builtin.os.tag == .linux and !@import("quic_build_options").fips;
+
 test "SONNY-4792 every datagram variant completes exact payload and FIN within one window" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!supports_loopback) return error.SkipZigTest;
     for (datagram.scenarios) |spec| {
         const result = try datagram.run(std.heap.smp_allocator, spec);
         defer std.heap.smp_allocator.free(result.latencies_ns);
@@ -17,7 +22,7 @@ test "SONNY-4792 every datagram variant completes exact payload and FIN within o
 }
 
 test "SONNY-4792 uneven client budgets preserve the exact requested workload" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!supports_loopback) return error.SkipZigTest;
     var spec = datagram.scenarios[1];
     spec.iterations = 19;
     const result = try datagram.run(std.heap.smp_allocator, spec);
@@ -27,14 +32,14 @@ test "SONNY-4792 uneven client budgets preserve the exact requested workload" {
 }
 
 test "SONNY-4792 a sender FIN with missing payload cannot produce a result" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!supports_loopback) return error.SkipZigTest;
     var spec = datagram.scenarios[1];
     spec.iterations = 19;
     try std.testing.expectError(error.IncompleteTransfer, datagram.runFaultForTest(std.heap.smp_allocator, spec, .missing_chunk));
 }
 
 test "SONNY-4792 corrupt UDP-delivered payload cannot produce a result" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!supports_loopback) return error.SkipZigTest;
     var spec = datagram.scenarios[1];
     spec.iterations = 19;
     try std.testing.expectError(error.CorruptPayload, datagram.runFaultForTest(std.heap.smp_allocator, spec, .corrupt_payload));

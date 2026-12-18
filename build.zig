@@ -3241,6 +3241,7 @@ pub fn build(b: *std.Build) void {
     datagram_mod.addImport("quic_config", quic_config_mod);
     const datagram_test = addTst(b, testlog_mod, compat_mod, "tests/test_bench_datagram.zig", target, optimize);
     datagram_test.root_module.addImport("datagram", datagram_mod);
+    datagram_test.root_module.addImport("quic_build_options", build_options_mod);
     const run_datagram_test = b.addRunArtifact(datagram_test);
     const datagram_step = b.step("test-bench-datagram", "Run datagram completion and accounting regressions");
     datagram_step.dependOn(&run_datagram_test.step);
