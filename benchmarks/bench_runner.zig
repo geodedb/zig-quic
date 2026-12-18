@@ -95,14 +95,15 @@ pub fn main(init: std.process.Init) !void {
     // land with quic_git_sha="unknown" in the JSON.
     common.prewarmEnvCache(allocator, init.io) catch {};
 
+    const args = try init.minimal.args.toSlice(allocator);
+    const suite = common.parseSuiteArg(args) orelse "all";
+
     // Same FD-exhaustion rationale: prewarm toolchain-availability checks
     // (go / cargo / python3) so that `zig build bench -- --suite=all` runs
     // external scenarios against real binaries instead of landing SKIP
     // rows when handshake_e2e 10Kp has burned through FDs.
-    external_harness.prewarmToolchains(allocator);
+    if (std.mem.eql(u8, suite, "all") or std.mem.startsWith(u8, suite, "external")) try external_harness.prewarmToolchains(allocator);
 
-    const args = try init.minimal.args.toSlice(allocator);
-    const suite = common.parseSuiteArg(args) orelse "all";
     const output = common.parseOutputArg(args);
 
     for (args) |a| {

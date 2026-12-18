@@ -29,7 +29,6 @@ const sleepUs = relay_mod.sleepUs;
 const skip_under_fips = build_options.fips;
 
 const test_alpn = [_][]const u8{"h3"};
-var next_port = std.atomic.Value(u16).init(24900);
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -44,18 +43,19 @@ const Server = struct {
     thread: std.Thread = undefined,
     config: cfg.QuicConfig,
 
-    fn start(self: *Server, port: u16) !void {
-        var bind_buf: [32]u8 = undefined;
-        const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
+    fn start(self: *Server) !u16 {
         self.config = .{
             .alpn = &test_alpn,
             .inline_server_cert_der = test_certs.server_cert_der,
             .inline_server_priv_p256 = test_certs.server_key_der,
             .allow_insecure = true,
         };
-        self.ep = try endpoint_mod.Endpoint.init(testing.allocator, bind_addr, &self.config);
+        self.ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &self.config);
         errdefer self.ep.deinit();
+        const port = api.getPort(&self.ep);
+        if (port == 0) return error.NoBoundPort;
         self.thread = try std.Thread.spawn(.{}, run, .{self});
+        return port;
     }
 
     fn stop(self: *Server) void {
@@ -118,10 +118,9 @@ const max_ack_lag: u64 = 2_048;
 test "SONNY-6673 a saturating stream writer does not starve the connection's ACK processing" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    const port = try server.start();
     defer server.stop();
     var relay = try Relay.init(port);
     defer relay.deinit();

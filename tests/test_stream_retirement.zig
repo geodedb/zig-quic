@@ -58,12 +58,6 @@ const IDLE_MS: i64 = 2_000;
 const REQUEST_BYTES: usize = 96;
 const RESPONSE_BYTES: usize = 600;
 
-var next_port = std.atomic.Value(u16).init(20500);
-
-fn allocatePort() u16 {
-    return next_port.fetchAdd(1, .seq_cst);
-}
-
 fn nowNs() i64 {
     var ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
@@ -202,17 +196,16 @@ test "SONNY-6478 completed streams are retired, never resent, and stay fast on a
 
     const allocator = testing.allocator;
 
-    const port = allocatePort();
-    var bind_buf: [32]u8 = undefined;
-    const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
     var server_cfg = cfg.QuicConfig{
         .alpn = &test_alpn,
         .inline_server_cert_der = test_certs.server_cert_der,
         .inline_server_priv_p256 = test_certs.server_key_der,
         .allow_insecure = true,
     };
-    var server_ep = try endpoint_mod.Endpoint.init(allocator, bind_addr, &server_cfg);
+    var server_ep = try endpoint_mod.Endpoint.init(allocator, "127.0.0.1:0", &server_cfg);
     defer server_ep.deinit();
+    const port = api.getPort(&server_ep);
+    try testing.expect(port != 0);
 
     const response = try allocator.alloc(u8, RESPONSE_BYTES);
     defer allocator.free(response);
