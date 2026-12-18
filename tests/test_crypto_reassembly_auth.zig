@@ -4,9 +4,17 @@ const std = @import("std");
 const api = @import("quic_api");
 const handshake = @import("handshake_integration");
 
-fn readFixture(path: []const u8) ![]u8 {
+fn issueFixture(dir: std.Io.Dir, args: []const []const u8) !void {
+    const allocator = std.testing.allocator;
+    const result = try std.process.run(allocator, std.testing.io, .{ .argv = args, .cwd = .{ .dir = dir } });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return error.CertificateGenerationFailed;
+}
+
+fn readFixture(dir: std.Io.Dir, path: []const u8) ![]u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     const size = (try file.stat(io)).size;
     if (size > 64 * 1024) return error.FixtureTooLarge;
@@ -22,11 +30,18 @@ fn nowNs() i96 {
 
 test "authenticated TLS consumes overlapping reordered CRYPTO once then exchanges UDP stream data and FIN" {
     const allocator = std.testing.allocator;
-    const cert_pem = try readFixture("tests/certs/cert.pem");
+    // Use a fresh test CA per run. A clean checkout has no certificate files.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try issueFixture(tmp.dir, &.{ "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=QUIC test CA", "-days", "1", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign" });
+    try issueFixture(tmp.dir, &.{ "openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "key.pem" });
+    try issueFixture(tmp.dir, &.{ "openssl", "req", "-new", "-key", "key.pem", "-out", "server.csr", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1", "-addext", "extendedKeyUsage=serverAuth", "-addext", "basicConstraints=critical,CA:FALSE" });
+    try issueFixture(tmp.dir, &.{ "openssl", "x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-copy_extensions", "copy", "-days", "1", "-out", "cert.pem" });
+    const cert_pem = try readFixture(tmp.dir, "cert.pem");
     defer allocator.free(cert_pem);
-    const key_pem = try readFixture("tests/certs/key.pem");
+    const key_pem = try readFixture(tmp.dir, "key.pem");
     defer allocator.free(key_pem);
-    const ca_pem = try readFixture("tests/certs/ca.pem");
+    const ca_pem = try readFixture(tmp.dir, "ca.pem");
     defer allocator.free(ca_pem);
     const cert = try api.pem.parseCertificate(allocator, cert_pem);
     defer allocator.free(cert);

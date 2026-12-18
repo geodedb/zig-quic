@@ -61,7 +61,7 @@ variables:
 
 # Zig installation template (SEC-R6-02: SHA-256 verified via ziglang.org index)
 .install-zig: &install-zig
-  - apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && apt-get install -y curl xz-utils python3
+  - apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && apt-get install -y curl xz-utils python3 openssl
   - |
     if [ "$(uname -s)" = Linux ] && [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
       apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && apt-get install -y --no-install-recommends ca-certificates
