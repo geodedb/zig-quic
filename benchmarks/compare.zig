@@ -89,6 +89,48 @@ pub fn classify(name: []const u8) Tier {
     return .unknown;
 }
 
+fn validateLatencyBatch(row: common.ResultRow) !void {
+    const batch = row.latency_batch orelse return;
+    if (batch.operations == 0) return error.InvalidLatencyBatch;
+    if (batch.p50_ns > batch.p95_ns or batch.p95_ns > batch.p99_ns)
+        return error.InvalidLatencyBatch;
+    if (row.latency_p50_ns != batch.p50_ns / batch.operations or
+        row.latency_p95_ns != batch.p95_ns / batch.operations or
+        row.latency_p99_ns != batch.p99_ns / batch.operations)
+        return error.InvalidLatencyBatch;
+}
+
+/// Compare raw durations when both captures retain batch precision. Mixing
+/// old rounded data with new raw data requires a fresh paired capture.
+pub fn latencyChangePercent(base: common.ResultRow, cur: common.ResultRow) !f64 {
+    try validateLatencyBatch(base);
+    try validateLatencyBatch(cur);
+    var before = base.latency_p95_ns;
+    var after = cur.latency_p95_ns;
+    if (base.latency_batch) |b| {
+        const c = cur.latency_batch orelse return error.IncompatibleLatencySamples;
+        if (b.operations != c.operations) return error.IncompatibleLatencySamples;
+        before = b.p95_ns;
+        after = c.p95_ns;
+    } else if (cur.latency_batch != null) return error.IncompatibleLatencySamples;
+    if (before == 0) return if (after == 0) 0 else std.math.inf(f64);
+    return pctChange(@floatFromInt(before), @floatFromInt(after));
+}
+
+pub fn latencyP95Ns(row: common.ResultRow) f64 {
+    if (row.latency_batch) |batch|
+        return @as(f64, @floatFromInt(batch.p95_ns)) / @as(f64, @floatFromInt(batch.operations));
+    return @floatFromInt(row.latency_p95_ns);
+}
+
+/// Cross-multiply exact integers so even a fractional-ns absolute breach fails.
+pub fn latencyP99Exceeds(row: common.ResultRow, limit_ns: u64) !bool {
+    try validateLatencyBatch(row);
+    if (row.latency_batch) |batch|
+        return @as(u128, batch.p99_ns) > @as(u128, limit_ns) * batch.operations;
+    return row.latency_p99_ns > limit_ns;
+}
+
 const AbsoluteGate = struct {
     scenario: []const u8,
     variant: []const u8,
@@ -157,9 +199,9 @@ pub fn evaluateRow(base: common.ResultRow, cur: common.ResultRow) RowEval {
     const t_floor_ns: f64 = @floatFromInt(thr.throughput_floor_ns);
 
     const t_delta = pctChange(base.throughput_ops_per_sec, cur.throughput_ops_per_sec);
-    const p95_base: f64 = @floatFromInt(base.latency_p95_ns);
-    const p95_cur: f64 = @floatFromInt(cur.latency_p95_ns);
-    const p95_delta = pctChange(p95_base, p95_cur);
+    const p95_base: f64 = latencyP95Ns(base);
+    const p95_cur: f64 = latencyP95Ns(cur);
+    const p95_delta = if (p95_base == 0 and p95_cur > 0) std.math.inf(f64) else pctChange(p95_base, p95_cur);
 
     const stddev_pct = if (base.throughput_ops_per_sec != 0)
         (base.throughput_stddev_ops_per_sec / base.throughput_ops_per_sec) * 100.0
@@ -190,11 +232,11 @@ pub fn evaluateRow(base: common.ResultRow, cur: common.ResultRow) RowEval {
     for (absolute_gates) |gate| {
         if (!std.mem.eql(u8, gate.scenario, cur.scenario_name)) continue;
         if (!std.mem.eql(u8, gate.variant, cur.variant)) continue;
-        const actual: u64 = switch (gate.field) {
-            .latency_p99_ns => cur.latency_p99_ns,
-            .alloc_bytes => cur.alloc_bytes,
+        const exceeded = switch (gate.field) {
+            .latency_p99_ns => latencyP99Exceeds(cur, gate.max) catch true,
+            .alloc_bytes => cur.alloc_bytes > gate.max,
         };
-        if (actual > gate.max) absolute_fail = true;
+        if (exceeded) absolute_fail = true;
     }
 
     // Derived wait-bound gate. Flush-cadence + datagram-batch populate
@@ -329,8 +371,8 @@ pub fn aggregate(pairs: []const RowPair) RowVerdict {
     for (pairs[0..n], 0..) |pr, i| {
         tb[i] = pr.base.throughput_ops_per_sec;
         tc[i] = pr.cur.throughput_ops_per_sec;
-        pb[i] = @floatFromInt(pr.base.latency_p95_ns);
-        pc[i] = @floatFromInt(pr.cur.latency_p95_ns);
+        pb[i] = latencyP95Ns(pr.base);
+        pc[i] = latencyP95Ns(pr.cur);
         sd[i] = if (tb[i] != 0) (pr.base.throughput_stddev_ops_per_sec / tb[i]) * 100.0 else 0.0;
         min_tb = @min(min_tb, tb[i]);
         max_tc = @max(max_tc, tc[i]);
@@ -365,7 +407,7 @@ pub fn aggregate(pairs: []const RowPair) RowVerdict {
     const p95_base = median(pb[0..n]);
     const p95_cur = median(pc[0..n]);
     const t_delta = pctChange(t_base, t_cur);
-    const p95_delta = pctChange(p95_base, p95_cur);
+    const p95_delta = if (p95_base == 0 and p95_cur > 0) std.math.inf(f64) else pctChange(p95_base, p95_cur);
     const t_gate = @max(thr.throughput_pct, 3.0 * median(sd[0..n]));
     const per_op_grew = t_base > 0 and perOpNs(t_cur) - perOpNs(t_base) > t_floor_ns;
     const p95_grew = p95_cur - p95_base > floor_ns;
@@ -511,6 +553,11 @@ pub fn main(init: std.process.Init) !void {
             const base = base_opt orelse continue;
             if (isSkipRow(base)) continue;
 
+            _ = latencyChangePercent(base, cur) catch |err| {
+                const msg = try std.fmt.allocPrint(allocator, "INVALID-LATENCY {s}/{s}: {s}. Recapture both sides with the same measurement format.\n", .{ cur.scenario_name, cur.variant, @errorName(err) });
+                try stdout.writeStreamingAll(init.io, msg);
+                std.process.exit(1);
+            };
             const e = evaluateRow(base, cur);
             const status = e.status();
             if (std.mem.endsWith(u8, status, "FAIL")) {
@@ -537,7 +584,7 @@ pub fn main(init: std.process.Init) !void {
                 .{
                     cur.scenario_name,           cur.variant,                @tagName(e.tier),
                     base.throughput_ops_per_sec, cur.throughput_ops_per_sec, t_sign,
-                    @abs(e.t_delta),             base.latency_p95_ns,        cur.latency_p95_ns,
+                    @abs(e.t_delta),             latencyP95Ns(base),         latencyP95Ns(cur),
                     p95_sign,                    @abs(e.p95_delta),          status,
                 },
             );

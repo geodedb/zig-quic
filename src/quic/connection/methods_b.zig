@@ -678,7 +678,27 @@ pub fn bind(comptime Connection: type) type {
         pub fn writeStream(self: *Connection, id: u64, data: []const u8, fin: bool) !usize {
             // Defers to a waiting receive path (SONNY-6673).
             self.lockForSend();
-            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            const io = std.Io.Threaded.global_single_threaded.io();
+            // A tight writer can outrun a pinned receive worker before
+            // it registers as a mutex waiter (SONNY-6673). Count both
+            // tracked STREAM frames and packet-number lag: ACK-only packets
+            // advance the latter but never need an ACK themselves. Only
+            // yield to an active worker, once and with a bounded timeout.
+            const stream_backlog = 512;
+            const packet_backlog = 1024;
+            if (self.role == .Client and data.len != 0 and self.app_stream_retx_init and
+                self.app_stream_retx.count() >= stream_backlog and
+                self.pn_app_tx -| self.largest_acked >= packet_backlog and self.hasEndpointRxRefs())
+            {
+                const credit = self.tx_credit_generation.load(.acquire);
+                self.mu.unlock(io);
+                io.futexWaitTimeout(u32, &self.tx_credit_generation.raw, credit, .{ .duration = .{
+                    .raw = std.Io.Duration.fromNanoseconds(Connection.send_defer_wait_ns),
+                    .clock = .awake,
+                } }) catch {};
+                self.lockForSend();
+            }
+            defer self.mu.unlock(io);
             return self.writeStreamUnlocked(id, data, fin);
         }
 
@@ -1401,8 +1421,18 @@ pub fn bind(comptime Connection: type) type {
             self.markPtoDirty();
         }
 
+        // Use the same last-send deadline as the expiry checks. The endpoint
+        // adds milliseconds to a floored timestamp, so round the absolute
+        // deadline up before subtracting. Clamp only at scheduler limits.
+        fn ptoDelayMs(self: *Connection, space: recovery.PacketNumberSpace) ?u32 {
+            const deadline = self.rec.ptoDeadlineNs(space) orelse return null;
+            const now: u64 = @intCast(@max(0, compat.nanoTimestamp()));
+            const ms = std.time.ns_per_ms;
+            const target = deadline / ms + @as(u64, @intFromBool(deadline % ms != 0));
+            return @intCast(std.math.clamp(target -| (now / ms), 1, std.math.maxInt(u32)));
+        }
+
         /// Compute PTO for Application space and arm timer if not active.
-        /// Recompute earliest PTO across spaces and (re)arm timer if needed.
         pub fn computeAndMaybeArmPto(self: *Connection, ep: anytype) void {
             // Fast path: skip syscall + computation if timer already armed
             if (self.pto_app_active) return;
@@ -1410,16 +1440,7 @@ pub fn bind(comptime Connection: type) type {
             // ack-eliciting packet and includes the exponential backoff
             // (rec.pto_count); no timer while nothing ack-eliciting is in
             // flight.
-            const now_i = compat.nanoTimestamp();
-            const now_ns: u64 = @intCast(if (now_i > 0) now_i else 0);
-            const next_deadline = self.rec.ptoDeadlineNs(.Application) orelse return;
-            const delay_ns: u64 = if (next_deadline <= now_ns) 0 else next_deadline - now_ns;
-            var delay_ms: u32 = @intCast(@min(delay_ns / std.time.ns_per_ms, @as(u64, std.math.maxInt(u32))));
-            if (delay_ms == 0) delay_ms = 1;
-            // The timer wakes at least every 100 ms. appPtoDue() decides on
-            // expiry whether the deadline has really passed, so this bounds
-            // the wake-up interval without shortening the PTO (SONNY-6454).
-            if (delay_ms > 100) delay_ms = 100;
+            const delay_ms = ptoDelayMs(self, .Application) orelse return;
             self.pto_app_active = true;
             self.pto_app_id = ep.scheduleConnPto(self, .PtoApp, delay_ms) catch 0;
         }
@@ -1440,10 +1461,8 @@ pub fn bind(comptime Connection: type) type {
 
         /// Whether an expired Initial or Handshake PTO timer should send a
         /// probe: its RFC 9002 §6.2.1 deadline (last ack-eliciting packet
-        /// in the space plus the backed-off PTO) has passed. The timers
-        /// wake at least every 100 ms; probing on every wake-up raised the
-        /// backoff shared with application data ten times a second
-        /// (NEWGAP-10). No probe when nothing ack-eliciting is in flight.
+        /// in the space plus the backed-off PTO) has passed. A stale timer
+        /// must not raise shared backoff after a newer send or an ACK.
         pub fn handshakePtoDue(self: *Connection, space: recovery.PacketNumberSpace, now_ns: u64) bool {
             std.debug.assert(space != .Application);
             const deadline = self.rec.ptoDeadlineNs(space) orelse return false;
@@ -1514,14 +1533,7 @@ pub fn bind(comptime Connection: type) type {
         pub fn computeAndMaybeArmPtoInitial(self: *Connection, ep: anytype) void {
             // Fast path: skip syscall + computation if already armed or keys dropped
             if (self.pto_initial_active or self.initial_keys_dropped) return;
-            const now_i = compat.nanoTimestamp();
-            const now_ns: u64 = @intCast(if (now_i > 0) now_i else 0);
-            const next_deadline = self.rec.computeSpacePtoTimeNs(.Initial, now_ns);
-            if (next_deadline == null) return;
-            const delay_ns: u64 = if (next_deadline.? <= now_ns) 0 else next_deadline.? - now_ns;
-            var delay_ms: u32 = @intCast(@min(delay_ns / std.time.ns_per_ms, @as(u64, std.math.maxInt(u32))));
-            if (delay_ms == 0) delay_ms = 1;
-            if (delay_ms > 100) delay_ms = 100;
+            const delay_ms = ptoDelayMs(self, .Initial) orelse return;
             self.pto_initial_active = true;
             self.pto_initial_id = ep.scheduleConnPto(self, .PtoInitial, delay_ms) catch 0;
         }
@@ -1532,14 +1544,7 @@ pub fn bind(comptime Connection: type) type {
             if (self.pto_handshake_active) return;
             // Skip if handshake TX keys are already dropped (connection is established)
             if (self.hs_tx_keys == null and self.app_tx_keys != null) return;
-            const now_i = compat.nanoTimestamp();
-            const now_ns: u64 = @intCast(if (now_i > 0) now_i else 0);
-            const next_deadline = self.rec.computeSpacePtoTimeNs(.Handshake, now_ns);
-            if (next_deadline == null) return;
-            const delay_ns: u64 = if (next_deadline.? <= now_ns) 0 else next_deadline.? - now_ns;
-            var delay_ms: u32 = @intCast(@min(delay_ns / std.time.ns_per_ms, @as(u64, std.math.maxInt(u32))));
-            if (delay_ms == 0) delay_ms = 1;
-            if (delay_ms > 100) delay_ms = 100;
+            const delay_ms = ptoDelayMs(self, .Handshake) orelse return;
             self.pto_handshake_active = true;
             self.pto_handshake_id = ep.scheduleConnPto(self, .PtoHandshake, delay_ms) catch 0;
         }
@@ -2045,19 +2050,14 @@ pub fn bind(comptime Connection: type) type {
             self.discardSpaceRecovery(.Initial);
 
             // RFC 9001 §4.1.2: Server MUST wait until peer Finished is received before dropping handshake keys.
-            // Client can drop immediately after sending its Finished.
+            // The client keeps its Finished retransmission state until confirmation.
             // Additionally, wait until we've sent at least one Handshake packet for coalescing (RFC 9000 §12.2).
             const can_drop_hs_keys = if (self.role == .Server)
                 // Server: wait for peer_finished_verified (client Finished received) AND first Handshake packet sent
                 (self.peer_finished_verified and self.handshake_packet_sent)
             else
-                // Client: never here. RFC 9001 §4.9.2: the client keeps its Handshake
-                // keys (and the Finished retransmission buffer) until the handshake is
-                // CONFIRMED, i.e. HANDSHAKE_DONE arrives (processShortHeader drops them).
-                // Dropping them on 1-RTT key install made a lost client Finished
-                // unrecoverable: the server never got 1-RTT keys and dropped every
-                // request packet the client sent.
-                false;
+                // A repeated installation may follow confirmation by HANDSHAKE_DONE.
+                self.handshake_done_seen;
 
             if (can_drop_hs_keys) {
                 logger.debugPrint("{s}: Dropping Handshake keys (peer_finished_verified={})\n", .{ if (self.role == .Server) "Server" else "Client", self.peer_finished_verified });

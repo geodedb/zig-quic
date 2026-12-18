@@ -395,10 +395,23 @@ pub fn bind(comptime Connection: type) type {
                 .offset = self.crypto_tx_off_handshake,
                 .data = crypto_data,
             } };
-            _ = crypto_frame.write(w) catch return;
+            _ = try crypto_frame.write(w);
 
-            // Encode Handshake packet
-            const out = packet.encodeHandshakeProtected(
+            // Reserve the retransmission copy before submitting the packet.
+            // A rejected write must leave the previous flight intact.
+            const next_offset = try std.math.add(u64, self.crypto_tx_off_handshake, crypto_data.len);
+            const previous = self.crypto_retx_handshake orelse &.{};
+            if (previous.len != 0 and
+                try std.math.add(u64, self.crypto_retx_handshake_off, previous.len) != self.crypto_tx_off_handshake)
+                return error.InvalidHandshakeRecoveryOffset;
+            const length = try std.math.add(usize, previous.len, crypto_data.len);
+            const retained = try self.allocator.alloc(u8, length);
+            errdefer self.allocator.free(retained);
+            @memcpy(retained[0..previous.len], previous);
+            @memcpy(retained[previous.len..], crypto_data);
+            const offset = if (previous.len > 0) self.crypto_retx_handshake_off else self.crypto_tx_off_handshake;
+
+            const out = try packet.encodeHandshakeProtected(
                 self.allocator.*,
                 self.version,
                 self.peer_initial_scid.bytes[0..self.peer_initial_scid.len],
@@ -407,7 +420,7 @@ pub fn bind(comptime Connection: type) type {
                 2, // pn_len
                 fbs.getWritten(),
                 tx,
-            ) catch return;
+            );
 
             defer self.allocator.free(out);
             const sent = self.send(out) catch |err| {
@@ -420,32 +433,10 @@ pub fn bind(comptime Connection: type) type {
                 return error.ShortWrite;
             }
 
-            // Keep the bytes for Handshake PTO retransmission
-            // (sendPtoProbeHandshake resends crypto_retx_handshake). This is
-            // the client's Finished path: without a retransmit copy, a lost
-            // client Finished left the server without 1-RTT keys for good,
-            // and every request the client sent was dropped. Extend a buffer
-            // that ends where this chunk starts; otherwise start a new one.
-            if (self.crypto_retx_handshake) |old_buf| {
-                if (self.crypto_retx_handshake_off + old_buf.len == self.crypto_tx_off_handshake) {
-                    if (self.allocator.realloc(old_buf, old_buf.len + crypto_data.len)) |grown| {
-                        @memcpy(grown[old_buf.len..], crypto_data);
-                        self.crypto_retx_handshake = grown;
-                    } else |_| {}
-                } else if (self.allocator.dupe(u8, crypto_data)) |fresh| {
-                    self.allocator.free(old_buf);
-                    self.crypto_retx_handshake = fresh;
-                    self.crypto_retx_handshake_off = self.crypto_tx_off_handshake;
-                } else |_| {}
-            } else if (self.allocator.dupe(u8, crypto_data)) |fresh| {
-                self.crypto_retx_handshake = fresh;
-                self.crypto_retx_handshake_off = self.crypto_tx_off_handshake;
-            } else |_| {}
-
-            // Update state
-            self.crypto_tx_off_handshake += crypto_data.len;
-            // Mark that at least one Handshake packet has been transmitted.
-            // This gates RFC 9001 Handshake key discard on the client path.
+            if (self.crypto_retx_handshake) |old| self.allocator.free(old);
+            self.crypto_retx_handshake = retained;
+            self.crypto_retx_handshake_off = offset;
+            self.crypto_tx_off_handshake = next_offset;
             self.handshake_packet_sent = true;
             self.onPacketSent(.Handshake, self.pn_handshake_tx, out.len, true);
             self.pn_handshake_tx +%= 1;

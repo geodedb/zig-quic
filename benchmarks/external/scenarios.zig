@@ -182,9 +182,8 @@ fn startZigServer(allocator: std.mem.Allocator) ?ServerHandle {
 const QUIC_GO_SRC = "test-clients/quic-go-client";
 const QUIC_GO_BIN = "test-clients/quic-go-client/quic-go-test-client";
 
-fn ensureQuicGoBuilt(allocator: std.mem.Allocator) bool {
-    if (harness.pathExists(QUIC_GO_BIN)) return true;
-    if (!harness.checkToolchain(allocator, "go")) return false;
+fn ensureQuicGoBuilt(allocator: std.mem.Allocator) !void {
+    if (harness.pathExists(QUIC_GO_BIN)) return;
     return harness.runBuild(
         allocator,
         &.{ "go", "build", "-o", "quic-go-test-client", "." },
@@ -195,10 +194,10 @@ fn ensureQuicGoBuilt(allocator: std.mem.Allocator) bool {
 
 pub fn runQuicGoHandshake(allocator: std.mem.Allocator, spec: common.ScenarioSpec) !common.RunOutput {
     if (try common.requireLinux(allocator, builtin.os.tag)) |nm| return nm;
-    if (!harness.checkToolchain(allocator, "go")) return try harness.placeholderOutput(allocator, "quic-go");
-    if (!ensureQuicGoBuilt(allocator)) return try harness.placeholderOutput(allocator, "quic-go");
+    if (!try harness.checkToolchain(allocator, "go")) return try harness.placeholderOutput(allocator, "quic-go");
+    try ensureQuicGoBuilt(allocator);
 
-    var server = startZigServer(allocator) orelse return try harness.placeholderOutput(allocator, "quic-go");
+    var server = startZigServer(allocator) orelse return error.ExternalServerStartFailed;
     defer server.stop();
 
     const addr_arg = try std.fmt.allocPrint(allocator, "--addr={s}", .{server.server_target});
@@ -219,9 +218,8 @@ pub fn runQuicGoHandshake(allocator: std.mem.Allocator, spec: common.ScenarioSpe
 const QUINN_SRC = "test-clients/quinn-client";
 const QUINN_BIN = "test-clients/quinn-client/target/release/quinn-test-client";
 
-fn ensureQuinnBuilt(allocator: std.mem.Allocator) bool {
-    if (harness.pathExists(QUINN_BIN)) return true;
-    if (!harness.checkToolchain(allocator, "cargo")) return false;
+fn ensureQuinnBuilt(allocator: std.mem.Allocator) !void {
+    if (harness.pathExists(QUINN_BIN)) return;
     return harness.runBuild(
         allocator,
         &.{ "cargo", "build", "--release", "--bin", "quinn-test-client" },
@@ -232,10 +230,10 @@ fn ensureQuinnBuilt(allocator: std.mem.Allocator) bool {
 
 pub fn runQuinnHandshake(allocator: std.mem.Allocator, spec: common.ScenarioSpec) !common.RunOutput {
     if (try common.requireLinux(allocator, builtin.os.tag)) |nm| return nm;
-    if (!harness.checkToolchain(allocator, "cargo")) return try harness.placeholderOutput(allocator, "quinn");
-    if (!ensureQuinnBuilt(allocator)) return try harness.placeholderOutput(allocator, "quinn");
+    if (!try harness.checkToolchain(allocator, "cargo")) return try harness.placeholderOutput(allocator, "quinn");
+    try ensureQuinnBuilt(allocator);
 
-    var server = startZigServer(allocator) orelse return try harness.placeholderOutput(allocator, "quinn");
+    var server = startZigServer(allocator) orelse return error.ExternalServerStartFailed;
     defer server.stop();
 
     const addr_arg = try std.fmt.allocPrint(allocator, "--addr={s}", .{server.server_target});
@@ -261,11 +259,11 @@ const AIOQUIC_SCRIPT = "test-clients/aioquic-client/test_client.py";
 
 pub fn runAioquicHandshake(allocator: std.mem.Allocator, spec: common.ScenarioSpec) !common.RunOutput {
     if (try common.requireLinux(allocator, builtin.os.tag)) |nm| return nm;
-    if (!harness.checkToolchain(allocator, "python3")) return try harness.placeholderOutput(allocator, "aioquic");
-    if (!harness.checkPythonModule(allocator, "aioquic")) return try harness.placeholderOutput(allocator, "aioquic");
+    if (!try harness.checkToolchain(allocator, "python3")) return try harness.placeholderOutput(allocator, "aioquic");
+    if (!try harness.checkPythonModule(allocator, "aioquic")) return try harness.placeholderOutput(allocator, "aioquic");
     if (!harness.pathExists(AIOQUIC_SCRIPT)) return try harness.placeholderOutput(allocator, "aioquic");
 
-    var server = startZigServer(allocator) orelse return try harness.placeholderOutput(allocator, "aioquic");
+    var server = startZigServer(allocator) orelse return error.ExternalServerStartFailed;
     defer server.stop();
 
     // aioquic client uses --host/--port rather than --addr.
