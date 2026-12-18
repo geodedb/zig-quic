@@ -268,6 +268,15 @@ mode_paired_commit() {
     if [[ "$suite" == "micro" || "$suite" == micro/* ]] \
         && has_isolated_bench "$PROJECT_ROOT" && has_isolated_bench "$worktree"; then
         BENCH_STEP="bench-isolated"
+        # Both libraries must run the same workload and latency sampling
+        # code. A batch p95 cannot be reconstructed from a legacy per-op p95.
+        # Keep the baseline build graph and library sources at the requested SHA.
+        if [[ -f "$PROJECT_ROOT/benchmarks/common.zig" ]]; then
+            log "using HEAD micro workloads and sampling code against both revisions"
+            git archive HEAD -- benchmarks/common.zig benchmarks/micro/ \
+                benchmarks/micro_main.zig benchmarks/isolated_runner.zig |
+                tar -x -C "$worktree"
+        fi
     fi
     log "capture step: zig build $BENCH_STEP (both sides)"
 

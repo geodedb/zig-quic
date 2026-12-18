@@ -77,6 +77,10 @@ if args[:1] == ["build"] and args[1:2] in (["bench"], ["bench-isolated"]):
     match = re.search(r"\\.r([0-9]+)\\.json$", output.name)
     round_index = int(match[1]) - 1 if match else 0
     current = pathlib.Path("src/runtime").read_text() == "125\\n"
+    if pathlib.Path("benchmarks/common.zig").exists():
+        for path in ["common.zig", "micro/fixture.zig", "micro_main.zig", "isolated_runner.zig"]:
+            assert pathlib.Path("benchmarks", path).read_text() == "batch"
+        assert pathlib.Path("src/runtime").read_text().strip() == ("125" if "current" in output.name else "100")
     with open(os.environ["ROUND_CAPTURES"], "a") as log:
         log.write(output.name + "\\n")
     throughput, latency = json.loads(os.environ["ROUND_ROWS"])[round_index] if current else [100, 100]
@@ -202,6 +206,27 @@ class IsolatedStepTests(PairedRoundTests):
 
     def test_paired_gate_uses_the_monolithic_bench_without_isolated_step(self):
         pass
+
+    def test_micro_sampling_format_changes_without_replacing_baseline_library(self):
+        (self.repo / "benchmarks/micro").mkdir(parents=True)
+        for version in ("legacy", "batch"):
+            for path in (
+                "common.zig",
+                "micro/fixture.zig",
+                "micro_main.zig",
+                "isolated_runner.zig",
+            ):
+                (self.repo / "benchmarks" / path).write_text(version)
+            (self.repo / "src/runtime").write_text(
+                "100\n" if version == "legacy" else "125\n"
+            )
+            self.git("add", "-A")
+            self.git("commit", "-m", version)
+            if version == "legacy":
+                self.parent = self.git("rev-parse", "HEAD")
+        result, pairs = self.run_rounds([[100, 100], [100, 100]])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(pairs), 2)
 
     def test_paired_gate_uses_isolated_step_on_both_sides(self):
         result, _ = self.run_rounds([[100, 100], [100, 100]])

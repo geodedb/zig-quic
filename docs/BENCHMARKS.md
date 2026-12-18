@@ -270,3 +270,11 @@ five-minute window on the same hardware.
    Add a `docs/PERFORMANCE_TRACKING.md` entry recording the new
    scenario, the hardware used, and any target you proposed.
 </content>
+
+### Comparing revisions across a sampling change
+
+When both commits support isolated microbenchmarks, the paired gate runs
+the candidate's committed micro workloads and sampling code against each
+revision's library sources and build graph. Run from a clean checkout.
+This keeps the batch size, workload and latency samples comparable. The
+comparator still rejects saved reports with incompatible sample formats.
