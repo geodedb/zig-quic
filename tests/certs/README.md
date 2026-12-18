@@ -8,10 +8,15 @@ integration tests, and local development.
 **Certificate files are NOT committed to the repository** (blocked by server policy).
 You must generate them locally before running tests.
 
+Run `bash scripts/generate_interop_certs.sh tests/certs` before the external benchmark
+suite. This replaces the local leaf and its private key and creates a matching
+`ca.pem` for verified loopback handshakes. The CA signing key is discarded.
+
 ## Required Files
 
 | File | Description | Algorithm |
 |------|-------------|-----------|
+| `ca.pem` | External benchmark trust anchor | ECDSA P-256 |
 | `cert.pem` | EC test certificate | ECDSA P-256 |
 | `key.pem` | EC private key | ECDSA P-256 |
 | `server-rsa.crt` | RSA test certificate | RSA 2048 |
@@ -20,7 +25,8 @@ You must generate them locally before running tests.
 ## Security Warning
 
 Generated test certificates are:
-- Self-signed with no chain of trust
+
+- Self-signed or issued by a local test CA
 - NOT suitable for any production use
 - NOT secure for any real TLS communication
 
@@ -50,6 +56,7 @@ openssl req -new -x509 -key server-rsa.key -out server-rsa.crt -days 365 \
 ## Production Certificates
 
 For production deployments:
+
 1. Obtain certificates from a trusted Certificate Authority (CA)
 2. Use proper key management (HSM, secure key storage)
 3. Never commit private keys to version control

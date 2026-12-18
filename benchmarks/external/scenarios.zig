@@ -37,6 +37,8 @@ const h = @import("../integration/_helpers.zig");
 
 // All three clients advertise "hq-interop" (standard QUIC interop ALPN).
 const test_alpn = [_][]const u8{"hq-interop"};
+// Require the matching local issuer and a complete HTTP/0.9 response.
+const benchmark_ca = "--benchmark-ca=tests/certs/ca.pem";
 
 // Dedicated port range to avoid collision with micro/integration benches.
 var ext_next_port = std.atomic.Value(u16).init(20500);
@@ -56,12 +58,11 @@ const ServerCtx = struct {
 /// stream bytes, and echoes a short HTTP/0.9 response on the first stream
 /// (enough to satisfy the external clients' read-to-end / FIN wait).
 fn serverThread(ctx: ServerCtx) void {
-    var conns: std.ArrayList(*api.Connection) = .empty;
+    // Keep the connection and its state in one allocation. An allocation
+    // failure must never leave the poll loop with mismatched array lengths.
+    const Pending = struct { conn: *api.Connection, responded: bool = false };
+    var conns: std.ArrayList(Pending) = .empty;
     defer conns.deinit(ctx.allocator);
-
-    // Per-connection state: has the first stream been responded to?
-    var responded: std.ArrayList(bool) = .empty;
-    defer responded.deinit(ctx.allocator);
 
     var scratch: [4096]u8 = undefined;
     const response = "HTTP/0.9 200 OK\r\nOK\n";
@@ -70,12 +71,12 @@ fn serverThread(ctx: ServerCtx) void {
         _ = ctx.ep.pollWithStats(1) catch {};
 
         while (api.tryAccept(ctx.ep)) |c| {
-            conns.append(ctx.allocator, c) catch continue;
-            responded.append(ctx.allocator, false) catch continue;
+            conns.append(ctx.allocator, .{ .conn = c }) catch return;
         }
 
-        for (conns.items, responded.items, 0..) |conn, done_flag, idx| {
-            if (done_flag) continue;
+        for (conns.items) |*pending| {
+            if (pending.responded) continue;
+            const conn = pending.conn;
             while (api.hasIncomingStreams(conn)) {
                 const sid = api.acceptStream(conn) catch break;
                 // Drain the request bytes (client sends "GET /\r\n" + FIN).
@@ -86,7 +87,7 @@ fn serverThread(ctx: ServerCtx) void {
                 // Write the tiny response and FIN. Ignore errors -- the
                 // client will observe connection close as end-of-stream.
                 _ = api.writeStream(conn, sid, response, true) catch {};
-                responded.items[idx] = true;
+                pending.responded = true;
                 break;
             }
         }
@@ -204,7 +205,7 @@ pub fn runQuicGoHandshake(allocator: std.mem.Allocator, spec: common.ScenarioSpe
     defer allocator.free(addr_arg);
 
     // `./` prefix so it's treated as an explicit relative path.
-    const argv = [_][]const u8{ "./" ++ QUIC_GO_BIN, addr_arg };
+    const argv = [_][]const u8{ "./" ++ QUIC_GO_BIN, addr_arg, benchmark_ca };
 
     return try harness.runSubprocess(allocator, spec, .{
         .impl = "quic-go",
@@ -242,6 +243,7 @@ pub fn runQuinnHandshake(allocator: std.mem.Allocator, spec: common.ScenarioSpec
     const argv = [_][]const u8{
         "./" ++ QUINN_BIN,
         addr_arg,
+        benchmark_ca,
         "--server-name",
         "localhost",
     };
@@ -273,6 +275,7 @@ pub fn runAioquicHandshake(allocator: std.mem.Allocator, spec: common.ScenarioSp
     const argv = [_][]const u8{
         "python3",
         AIOQUIC_SCRIPT,
+        benchmark_ca,
         "--host",
         "127.0.0.1",
         "--port",

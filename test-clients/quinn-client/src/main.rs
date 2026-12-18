@@ -17,6 +17,10 @@ struct Opt {
     #[clap(long, default_value = "localhost")]
     server_name: String,
 
+    /// Verify benchmark server using this CA and check the complete response.
+    #[clap(long)]
+    benchmark_ca: Option<std::path::PathBuf>,
+
     /// Enable verbose logging
     #[clap(short, long)]
     verbose: bool,
@@ -43,11 +47,15 @@ async fn main() -> Result<()> {
 async fn run_test(opt: Opt) -> Result<()> {
     info!("Connecting to {} with server name: {}", opt.addr, opt.server_name);
 
-    // Create TLS config that accepts self-signed certificates
-    let mut crypto = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
-        .with_no_client_auth();
+    let builder = rustls::ClientConfig::builder();
+    let mut crypto = if let Some(path) = &opt.benchmark_ca {
+        use rustls_pki_types::{pem::PemObject, CertificateDer};
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_file(path)?)?;
+        builder.with_root_certificates(roots)
+    } else {
+        builder.dangerous().with_custom_certificate_verifier(Arc::new(SkipServerVerification))
+    }.with_no_client_auth();
 
     // Set ALPN protocol (hq-interop is the standard QUIC interop protocol)
     crypto.alpn_protocols = vec![b"hq-interop".to_vec()];
@@ -94,6 +102,9 @@ async fn run_test(opt: Opt) -> Result<()> {
         .await
         .map_err(|e| anyhow!("Failed to read response: {}", e))?;
 
+    if opt.benchmark_ca.is_some() && response != b"HTTP/0.9 200 OK\r\nOK\n" {
+        return Err(anyhow!("Unexpected benchmark response ({} bytes)", response.len()));
+    }
     info!("✓ Received response ({} bytes)", response.len());
 
     if !response.is_empty() {

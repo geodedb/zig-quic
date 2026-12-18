@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ func main() {
 	flag.BoolVar(&verbose, "verbose", false, "Enable verbose logging")
 	flag.BoolVar(&insecure, "insecure", false, "skip certificate verification")
 	flag.StringVar(&keyLogPath, "keylog", os.Getenv("SSLKEYLOGFILE"), "write TLS secrets to this file")
+	ca := flag.String("benchmark-ca", "", "verify benchmark server using this CA and check the complete response")
 	flag.Parse()
 
 	if verbose {
@@ -33,6 +35,19 @@ func main() {
 		NextProtos:         []string{"hq-interop"},
 	}
 
+	if *ca != "" {
+		if insecure {
+			log.Fatal("benchmark requires certificate verification")
+		}
+		pem, err := os.ReadFile(*ca)
+		if err != nil {
+			log.Fatal(err)
+		}
+		tlsConf.RootCAs = x509.NewCertPool()
+		if !tlsConf.RootCAs.AppendCertsFromPEM(pem) {
+			log.Fatal("invalid benchmark CA")
+		}
+	}
 	// Only set KeyLogWriter when a file was opened. Assigning a nil *os.File
 	// to the io.Writer field yields a non-nil interface whose Write returns
 	// os.ErrInvalid, which crypto/tls surfaces as a fatal handshake error
@@ -80,7 +95,16 @@ func main() {
 
 	// Read response
 	response := make([]byte, 4096)
-	n, err := stream.Read(response)
+	var n int
+	if *ca != "" {
+		response, err = io.ReadAll(io.LimitReader(stream, 4096))
+		if err != nil || string(response) != "HTTP/0.9 200 OK\r\nOK\n" {
+			log.Fatalf("bad benchmark response (%d bytes): %v", len(response), err)
+		}
+		n = len(response)
+	} else {
+		n, err = stream.Read(response)
+	}
 	if err != nil && err != io.EOF {
 		log.Fatalf("Failed to read response: %v", err)
 	}
