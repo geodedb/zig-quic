@@ -23,7 +23,6 @@ const build_options = @import("quic_build_options");
 
 const test_alpn = [_][]const u8{"h3"};
 const BUDGET_MS: i64 = 20_000;
-var next_port = std.atomic.Value(u16).init(21900);
 
 fn nowMs() i64 {
     var ts: std.os.linux.timespec = undefined;
@@ -129,12 +128,11 @@ const Outcome = struct { ms: i64, completed: bool, client_pto: u32, rtt_sample: 
 
 fn exchange(server_drop: ?*Dropper, client_drop: ?*Dropper) !Outcome {
     const alloc = testing.allocator;
-    const port = next_port.fetchAdd(1, .seq_cst);
-    var bind_buf: [32]u8 = undefined;
-    const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
     var server_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .inline_server_cert_der = test_certs.server_cert_der, .inline_server_priv_p256 = test_certs.server_key_der, .allow_insecure = true };
-    var server_ep = try endpoint_mod.Endpoint.init(alloc, bind_addr, &server_cfg);
+    var server_ep = try endpoint_mod.Endpoint.init(alloc, "127.0.0.1:0", &server_cfg);
     defer server_ep.deinit();
+    const port = api.getPort(&server_ep);
+    try testing.expect(port != 0);
     var server = Server{ .ep = &server_ep, .dropper = server_drop };
     const th = try std.Thread.spawn(.{}, Server.run, .{&server});
     defer {

@@ -29,7 +29,6 @@ const sleepUs = relay_mod.sleepUs;
 const skip_under_fips = build_options.fips;
 
 const test_alpn = [_][]const u8{"h3"};
-var next_port = std.atomic.Value(u16).init(24300);
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -43,16 +42,14 @@ const Server = struct {
     thread: std.Thread = undefined,
     config: cfg.QuicConfig,
 
-    fn start(self: *Server, port: u16) !void {
-        var bind_buf: [32]u8 = undefined;
-        const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
+    fn start(self: *Server) !void {
         self.config = .{
             .alpn = &test_alpn,
             .inline_server_cert_der = test_certs.server_cert_der,
             .inline_server_priv_p256 = test_certs.server_key_der,
             .allow_insecure = true,
         };
-        self.ep = try endpoint_mod.Endpoint.init(testing.allocator, bind_addr, &self.config);
+        self.ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &self.config);
         errdefer self.ep.deinit();
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
@@ -181,11 +178,12 @@ test "SONNY-6655 a lost NEW_CONNECTION_ID is sent again until the peer has the c
     // IDs (the others follow in later packets).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    try server.start();
     defer server.stop();
+    const port = api.getPort(&server.ep);
+    try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
     relay.down.block_short.store(true, .release);
@@ -308,11 +306,12 @@ test "SONNY-6655 connection IDs the peer retires are retired with RETIRE_CONNECT
     // first one.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    try server.start();
     defer server.stop();
+    const port = api.getPort(&server.ep);
+    try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
     const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
