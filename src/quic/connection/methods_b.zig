@@ -1317,10 +1317,7 @@ pub fn bind(comptime Connection: type) type {
             const now_i = compat.nanoTimestamp();
             const now_ns: u64 = @intCast(if (now_i > 0) now_i else 0);
             const res = self.rec.onAckRangesReceivedWithEcn(space, intervals, 0, now_ns, ecn);
-            if (res.bytes_acked > 0) {
-                _ = self.tx_credit_generation.fetchAdd(1, .release);
-                std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.tx_credit_generation.raw, std.math.maxInt(u32));
-            }
+            if (res.bytes_acked > 0) wakeCreditWaiters(self);
             // Promote time-threshold losses if any expired now
             _ = self.rec.onLossTimeExpired(now_ns);
             if (space == .Application) {
@@ -1400,13 +1397,18 @@ pub fn bind(comptime Connection: type) type {
             self.resetPtoBackoffApp();
         }
 
+        fn wakeCreditWaiters(self: *Connection) void {
+            _ = self.tx_credit_generation.fetchAdd(1, .release);
+            std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.tx_credit_generation.raw, std.math.maxInt(u32));
+        }
+
         /// Keys for the Initial or Handshake space were discarded (RFC 9001
         /// §4.9): drop that space's loss recovery state and stop its PTO
         /// (RFC 9002 §6.4). Without this its packets stayed in flight for
         /// ever, and the PTO backoff their probes raised (shared with the
         /// application space) was never reset.
         pub fn discardSpaceRecovery(self: *Connection, space: recovery.PacketNumberSpace) void {
-            self.rec.discardSpace(space);
+            const released = self.rec.discardSpaceAndReportCredit(space);
             switch (space) {
                 .Initial => {
                     self.pto_initial_active = false;
@@ -1419,6 +1421,7 @@ pub fn bind(comptime Connection: type) type {
                 .Application => unreachable,
             }
             self.markPtoDirty();
+            if (released) wakeCreditWaiters(self);
         }
 
         // Use the same last-send deadline as the expiry checks. The endpoint
