@@ -93,16 +93,7 @@ pub fn prewarmToolchains(allocator: std.mem.Allocator) !void {
 /// aioquic scenario can detect missing pip dependencies and short-circuit
 /// to a skip row without spawning the real client binary.
 pub fn checkPythonModule(allocator: std.mem.Allocator, module: []const u8) !bool {
-    const code = try process.probeExitCode(allocator, runner.bench_io, .{
-        .argv = &.{ "python3", "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) is not None else 42)", module },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    });
-    return switch (code) {
-        0 => true,
-        42 => false,
-        else => error.PythonProbeFailed,
-    };
+    return process.checkPythonModule(allocator, runner.bench_io, module, .inherit);
 }
 
 /// Whether a filesystem path exists (regular file or directory).

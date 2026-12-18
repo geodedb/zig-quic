@@ -113,3 +113,26 @@ pub fn runSubprocess(allocator: std.mem.Allocator, io: std.Io, spec: common.Scen
         .external_impl = label,
     };
 }
+
+/// A package can be installed but unusable if one of its dependencies fails
+/// during import. Only an import exception makes this optional scenario skip.
+pub fn checkPythonModule(allocator: std.mem.Allocator, io: std.Io, module: []const u8, cwd: std.process.Child.Cwd) !bool {
+    const probe =
+        \\import importlib, sys
+        \\try:
+        \\    importlib.import_module(sys.argv[1])
+        \\except Exception:
+        \\    sys.exit(42)
+    ;
+    const code = try probeExitCode(allocator, io, .{
+        .argv = &.{ "python3", "-c", probe, module },
+        .cwd = cwd,
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    });
+    return switch (code) {
+        0 => true,
+        42 => false,
+        else => error.PythonProbeFailed,
+    };
+}

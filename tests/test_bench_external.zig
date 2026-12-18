@@ -212,3 +212,22 @@ test "external tool discovery treats tool names literally and rejects probe erro
     try std.testing.expect(!try process.checkToolchain(allocator, io, "sonny4788-missing; exit 0"));
     try std.testing.expectError(error.ToolchainProbeFailed, process.checkToolchain(allocator, io, "-?"));
 }
+
+test "optional Python imports skip broken modules but client failures still propagate" {
+    try requirePosix();
+    if (!try process.checkToolchain(allocator, io, "python3")) return error.SkipZigTest;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const cwd: std.process.Child.Cwd = .{ .path = directory };
+    try temporary.dir.writeFile(io, .{ .sub_path = "broken_optional.py", .data = "raise RuntimeError('dependency unavailable')" });
+    try temporary.dir.writeFile(io, .{ .sub_path = "working_optional.py", .data = "def run(): raise RuntimeError('client failed')" });
+    try std.testing.expect(!try process.checkPythonModule(allocator, io, "absent_optional_sonny4805", cwd));
+    try std.testing.expect(!try process.checkPythonModule(allocator, io, "broken_optional", cwd));
+    try std.testing.expect(try process.checkPythonModule(allocator, io, "working_optional", cwd));
+    try std.testing.expectError(error.ChildFailed, process.runCommand(allocator, io, .{
+        .argv = &.{ "python3", "-c", "import working_optional; working_optional.run()" },
+        .cwd = cwd,
+    }, .fromSeconds(10)));
+}
