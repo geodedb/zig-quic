@@ -397,13 +397,8 @@ pub const Recovery = struct {
             self.cc.cwnd,
         });
 
-        // Schedule time-threshold loss if we have an RTT sample; do not promote here.
-        if (ack_eliciting and self.rtt.have_sample) {
-            const tt_base = LossDetector.timeThresholdNs(self.rtt.smoothed_rtt_ns, self.rtt.latest_rtt_ns);
-            const deadline = deadlineAfter(now_ns, tt_base);
-            const cur = self.spaces[idx].loss_time_ns;
-            if (cur == null or deadline < cur.?) self.spaces[idx].loss_time_ns = deadline;
-        }
+        // Only a later ACK can establish a time-threshold loss deadline.
+        // Tail packets without such evidence stay on the PTO path.
     }
 
     /// Result of ACK/loss processing with aggregate counters.
@@ -961,15 +956,40 @@ pub const Recovery = struct {
         }
     }
 
-    /// Recompute loss detection timeouts and declare any time-threshold losses.
+    /// Snapshot the next ACK-established deadline under the recovery lock.
+    pub fn earliestLossTime(self: *Recovery) ?u64 {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        var earliest: ?u64 = null;
+        for (&self.spaces) |*space| {
+            if (space.loss_time_ns) |deadline| {
+                if (earliest == null or deadline < earliest.?) earliest = deadline;
+            }
+        }
+        return earliest;
+    }
+
     pub fn onLossTimeExpired(self: *Recovery, now_ns: u64) usize {
+        return self.onLossTimeExpiredWithDetails(now_ns).bytes_lost;
+    }
+
+    pub const LossTimeResult = struct {
+        app_largest_acked: ?u64,
+        bytes_lost: usize,
+        space_bytes_lost: [3]usize,
+    };
+
+    /// Preserve which packet-number spaces lost data before compaction so
+    /// the connection can retransmit the corresponding retained frames.
+    pub fn onLossTimeExpiredWithDetails(self: *Recovery, now_ns: u64) LossTimeResult {
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         defer self.refreshAtomicMirrors(); // runs before unlock (LIFO defer)
         var total_lost: usize = 0;
+        var space_bytes_lost: [3]usize = .{ 0, 0, 0 };
         var first_lost_time: ?u64 = null;
         var last_lost_time: ?u64 = null;
-        inline for (&self.spaces) |*sstate| {
+        inline for (&self.spaces, 0..) |*sstate, space_index| {
             if (sstate.loss_time_ns) |lt| {
                 if (now_ns >= lt) {
                     // Re-run time-threshold pass for this space
@@ -999,6 +1019,7 @@ pub const Recovery = struct {
                             if (now_ns >= deadline) {
                                 sp.declared_lost = true;
                                 total_lost = addSaturatingUsize(total_lost, sp.size);
+                                space_bytes_lost[space_index] = addSaturatingUsize(space_bytes_lost[space_index], sp.size);
                                 if (first_lost_time == null or sp.time_ns < first_lost_time.?) first_lost_time = sp.time_ns;
                                 if (last_lost_time == null or sp.time_ns > last_lost_time.?) last_lost_time = sp.time_ns;
                             } else if (next_loss == null or deadline < next_loss.?) {
@@ -1018,7 +1039,7 @@ pub const Recovery = struct {
             // earlier ACKs, so RFC 9002 §7.6.2 cannot be verified here.
             self.ccOnLoss(total_lost, last_lost_time, now_ns);
         }
-        return total_lost;
+        return .{ .bytes_lost = total_lost, .space_bytes_lost = space_bytes_lost, .app_largest_acked = self.spaces[spaceIdx(.Application)].largest_acked };
     }
 
     /// Compute PTO deadline from now using current backoff counter and granularity.
@@ -1061,15 +1082,9 @@ pub const Recovery = struct {
                 break;
             }
         }
-        if (!any_in_flight) {
-            self.spaces[idx].loss_time_ns = null;
-            return null;
-        }
+        if (!any_in_flight) return null;
         const pto = self.rtt.computePtoNsWithBackoff(self.pto_count, self.timer_granularity_ns);
-        const deadline = deadlineAfter(now_ns, pto);
-        const cur = self.spaces[idx].loss_time_ns;
-        if (cur == null or deadline < cur.?) self.spaces[idx].loss_time_ns = deadline;
-        return deadline;
+        return deadlineAfter(now_ns, pto);
     }
 
     /// RFC 9002 §6.4 / Appendix A.11 (OnPacketNumberSpaceDiscarded): the

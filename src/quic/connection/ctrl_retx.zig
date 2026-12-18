@@ -144,7 +144,7 @@ pub fn bind(comptime Connection: type) type {
                 const pn = kv.key_ptr.*;
                 if (acked(intervals, pn)) {
                     done.append(alloc, pn) catch return;
-                } else if (pn < largest_acked and (largest_acked - pn >= 3 or recovery_reported_loss)) {
+                } else if (self.trackedPacketLost(pn, largest_acked, recovery_reported_loss)) {
                     lost.ensureUnusedCapacity(alloc, 1) catch return;
                     done.append(alloc, pn) catch return;
                     lost.appendAssumeCapacity(kv.value_ptr.*);
@@ -171,7 +171,7 @@ pub fn bind(comptime Connection: type) type {
                 self.handshake_done_pn = null;
                 return;
             }
-            if (pn >= largest_acked or (largest_acked - pn < 3 and !recovery_reported_loss)) return;
+            if (!self.trackedPacketLost(pn, largest_acked, recovery_reported_loss)) return;
             var buf: [8]u8 = undefined;
             var w: std.Io.Writer = .fixed(&buf);
             _ = (frame.Frame{ .handshake_done = {} }).write(&w) catch return;
