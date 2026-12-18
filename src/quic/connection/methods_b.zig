@@ -344,9 +344,16 @@ pub fn bind(comptime Connection: type) type {
 
         /// Whether the tracked packet `pn` is lost on an ACK whose largest
         /// acknowledged PN is `largest_acked`; see retransmitLostStreamPackets.
-        fn trackedPacketLost(pn: u64, largest_acked: u64, recovery_reported_loss: bool) bool {
+        pub fn trackedPacketLost(self: *Connection, pn: u64, largest_acked: u64, recovery_reported_loss: bool) bool {
             if (pn >= largest_acked) return false;
-            return (largest_acked - pn) >= 3 or recovery_reported_loss;
+            if (largest_acked - pn >= 3) return true;
+            if (!recovery_reported_loss) return false;
+            // Loss may be compacted, but a younger retained packet can
+            // still be in flight until a later time threshold.
+            return switch (self.rec.getPacketDeliveryState(.Application, pn)) {
+                .lost, .unknown => true,
+                .in_flight, .acked => false,
+            };
         }
 
         /// A run of lost tracked packets, in PN order from `order[first]`
@@ -368,7 +375,7 @@ pub fn bind(comptime Connection: type) type {
             while (!run.fin and j < order.len) : (j += 1) {
                 const pn = order[j];
                 const e = self.app_stream_retx.getPtr(pn) orelse continue;
-                if (!trackedPacketLost(pn, largest_acked, recovery_reported_loss)) break;
+                if (!trackedPacketLost(self, pn, largest_acked, recovery_reported_loss)) break;
                 if (e.stream_id != head.stream_id or e.offset != end) break;
                 if (run.len + e.data.len > max_len) break;
                 end += e.data.len;
@@ -467,15 +474,7 @@ pub fn bind(comptime Connection: type) type {
                 const tracked_ptr = self.app_stream_retx.getPtr(lost_pn) orelse continue;
                 // CANARY: REQ=REQ-QUIC-HC-138; FEATURE="QUIC High-Concurrency Requests"; ASPECT=AppStreamTimeLossRetx; STATUS=TESTED; TEST=app_ack_time_threshold_loss_retransmits_retained_STREAM_data; OWNER=transport; UPDATED=2026-05-28
                 //
-                // Recovery compacts packets as soon as they are acked or
-                // declared lost. For time-threshold loss with only one or two
-                // newer packets ACKed, packet-threshold detection does not
-                // fire, and getPacketDeliveryState() can already return
-                // unknown by the time app STREAM retransmission runs. If
-                // recovery reported app loss on this ACK, any retained STREAM
-                // packet older than the largest ACK is still unacked
-                // application data and must be retransmitted.
-                if (!trackedPacketLost(lost_pn, largest_acked, recovery_reported_loss)) break;
+                if (!trackedPacketLost(self, lost_pn, largest_acked, recovery_reported_loss)) break;
 
                 const run = lostRunFrom(self, order, i, largest_acked, recovery_reported_loss);
                 if (run.count > 1) switch (retransmitLostRun(self, order, i, run)) {
@@ -1318,8 +1317,8 @@ pub fn bind(comptime Connection: type) type {
             const now_ns: u64 = @intCast(if (now_i > 0) now_i else 0);
             const res = self.rec.onAckRangesReceivedWithEcn(space, intervals, 0, now_ns, ecn);
             if (res.bytes_acked > 0) wakeCreditWaiters(self);
-            // Promote time-threshold losses if any expired now
-            _ = self.rec.onLossTimeExpired(now_ns);
+            // The dirty pass above schedules losses in other spaces for
+            // processing under the receive lock.
             if (space == .Application) {
                 retransmitLostStreamPackets(self, largest, res.bytes_lost > 0);
                 self.onAckControlFrames(intervals, largest, res.bytes_lost > 0);
@@ -1429,6 +1428,66 @@ pub fn bind(comptime Connection: type) type {
         // deadline up before subtracting. Clamp only at scheduler limits.
         fn ptoDelayMs(self: *Connection, space: recovery.PacketNumberSpace) ?u32 {
             const deadline = self.rec.ptoDeadlineNs(space) orelse return null;
+            return deadlineDelayMs(deadline);
+        }
+
+        /// Loss deadlines take priority over PTO (RFC 9002 A.8). Called with
+        /// Connection.mu held from the endpoint's dirty-connection pass.
+        /// Return true while a loss deadline exists, including allocation
+        /// failure, so it cannot be misinterpreted as a PTO expiration.
+        pub fn computeAndMaybeArmLossTimer(self: *Connection, ep: anytype) bool {
+            const earliest = self.rec.earliestLossTime();
+            if (earliest == null) {
+                if (self.loss_timer_id != 0) _ = ep.cancelTimer(self.loss_timer_id);
+                self.loss_timer_id = 0;
+                self.loss_timer_deadline_ns = null;
+                return false;
+            }
+
+            // Suspending PTO must preserve backoff. The public cancelPto*
+            // helpers reset counters and therefore do not apply here.
+            if (self.pto_initial_id != 0) _ = ep.cancelTimer(self.pto_initial_id);
+            if (self.pto_handshake_id != 0) _ = ep.cancelTimer(self.pto_handshake_id);
+            if (self.pto_app_id != 0) _ = ep.cancelTimer(self.pto_app_id);
+            self.pto_initial_active = false;
+            self.pto_handshake_active = false;
+            self.pto_app_active = false;
+            self.pto_initial_id = 0;
+            self.pto_handshake_id = 0;
+            self.pto_app_id = 0;
+            if (self.loss_timer_id != 0 and self.loss_timer_deadline_ns == earliest) return true;
+            if (self.loss_timer_id != 0) _ = ep.cancelTimer(self.loss_timer_id);
+            self.loss_timer_id = 0;
+            self.loss_timer_deadline_ns = null;
+
+            self.loss_timer_id = ep.scheduleConnPto(self, .LossTime, deadlineDelayMs(earliest.?)) catch {
+                self.markPtoDirty();
+                return true;
+            };
+            self.loss_timer_deadline_ns = earliest;
+            return true;
+        }
+
+        /// An ACK-established deadline declares losses and resends retained
+        /// frames without increasing PTO backoff. The next dirty pass rearms
+        /// the remaining loss deadline or resumes normal PTO processing.
+        pub fn onLossTimerExpired(self: *Connection, now_ns: u64) void {
+            self.loss_timer_id = 0;
+            self.loss_timer_deadline_ns = null;
+            const result = self.rec.onLossTimeExpiredWithDetails(now_ns);
+            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Initial)] != 0) self.sendPtoProbeInitial();
+            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Handshake)] != 0) self.sendPtoProbeHandshake();
+            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Application)] != 0) {
+                const largest = result.app_largest_acked;
+                retransmitLostStreamPackets(self, largest, true);
+                // A timer can declare a loss without a new ACK range.
+                if (largest) |pn| self.onAckControlFrames(@as([]const AckedInterval, &.{}), pn, true);
+            }
+            if (result.bytes_lost != 0) wakeCreditWaiters(self);
+            self.markPtoDirty();
+        }
+
+        fn deadlineDelayMs(deadline: u64) u32 {
             const now: u64 = @intCast(@max(0, compat.nanoTimestamp()));
             const ms = std.time.ns_per_ms;
             const target = deadline / ms + @as(u64, @intFromBool(deadline % ms != 0));

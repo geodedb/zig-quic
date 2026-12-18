@@ -2417,9 +2417,11 @@ pub const Endpoint = struct {
                     // handling, and PTO expiry on the connection mutex.
                     c.lockForEndpoint();
                     if (!c.closed) {
-                        c.computeAndMaybeArmPtoInitial(self);
-                        c.computeAndMaybeArmPtoHandshake(self);
-                        c.computeAndMaybeArmPto(self);
+                        if (!c.computeAndMaybeArmLossTimer(self)) {
+                            c.computeAndMaybeArmPtoInitial(self);
+                            c.computeAndMaybeArmPtoHandshake(self);
+                            c.computeAndMaybeArmPto(self);
+                        }
                     }
                     c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                 }
@@ -3209,6 +3211,7 @@ pub const Endpoint = struct {
                     // connection mutex to keep burst-loss recovery deterministic.
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (!c.pto_initial_active or c.pto_initial_id != t.id) continue;
                     // Initial and Handshake packets are numbered on the
                     // receive path under endpoint_rx_serial_mu, not
                     // Connection.mu: a probe sent while a receive worker
@@ -3243,6 +3246,7 @@ pub const Endpoint = struct {
                     if (!self.isConnectionLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (!c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
                     // Serialized with the receive path's Handshake packets
                     // without waiting, as the Initial probe above (SONNY-6654).
                     if (!c.endpoint_rx_serial_mu.tryLock()) {
@@ -3271,6 +3275,7 @@ pub const Endpoint = struct {
                     if (!self.isConnectionLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (!c.pto_app_active or c.pto_app_id != t.id) continue;
                     if (self.forcing_timer_expiry or c.appPtoDue(@intCast(@max(0, nowNsMonotonic())))) {
                         c.setPtoExpiredApp();
                     } else if (c.pto_app_active and c.pto_app_id == t.id) {
@@ -3280,6 +3285,22 @@ pub const Endpoint = struct {
                         c.pto_app_active = false;
                         c.markPtoDirty();
                     }
+                },
+                .LossTime => if (t.conn) |c| {
+                    if (!self.isConnectionLive(c)) continue;
+                    c.lockForEndpoint();
+                    defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (c.loss_timer_id != t.id) continue;
+                    // Follow the handshake probe lock order. Never wait
+                    // for the receive worker while holding Endpoint.mu.
+                    if (!c.endpoint_rx_serial_mu.tryLock()) {
+                        c.loss_timer_id = 0;
+                        c.loss_timer_deadline_ns = null;
+                        c.markPtoDirty();
+                        continue;
+                    }
+                    defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    c.onLossTimerExpired(@intCast(@max(nowNsMonotonic(), 0)));
                 },
                 .Pmtud => if (t.conn) |c| {
                     if (!self.isConnectionLive(c)) continue;
