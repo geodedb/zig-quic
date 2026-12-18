@@ -1078,12 +1078,19 @@ pub const Recovery = struct {
     /// bytes_in_flight, forget them and reset the PTO backoff. Only the
     /// first call for a space has an effect.
     pub fn discardSpace(self: *Recovery, space: PacketNumberSpace) void {
+        _ = self.discardSpaceAndReportCredit(space);
+    }
+
+    /// Check the change while holding the recovery lock so concurrent sends
+    /// and ACKs cannot hide or manufacture a credit notification.
+    pub fn discardSpaceAndReportCredit(self: *Recovery, space: PacketNumberSpace) bool {
         std.debug.assert(space != .Application);
         self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         defer self.refreshAtomicMirrors(); // runs before unlock (LIFO defer)
         const sstate = &self.spaces[spaceIdx(space)];
-        if (sstate.discarded) return;
+        if (sstate.discarded) return false;
+        const before = self.cc.bytes_in_flight;
         sstate.discarded = true;
         for (sstate.sent.items) |sp| {
             if (!sp.ack_eliciting or sp.acked or sp.declared_lost) continue;
@@ -1093,6 +1100,7 @@ pub const Recovery = struct {
         sstate.loss_time_ns = null;
         sstate.last_ack_eliciting_sent_ns = null;
         self.pto_count = 0;
+        return self.cc.bytes_in_flight < before;
     }
 
     /// RFC 9002 §6.2.1 / Appendix A.8 PTO deadline for `space`: the send
