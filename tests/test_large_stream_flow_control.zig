@@ -40,12 +40,6 @@ const MiB: usize = 1024 * 1024;
 // ~4 s for 16 MiB; geode saw the crawl at ~0.1 MiB/s, which still fails.
 const BUDGET_MIB_PER_S: f64 = 0.25;
 
-var next_port = std.atomic.Value(u16).init(20700);
-
-fn allocatePort() u16 {
-    return next_port.fetchAdd(1, .seq_cst);
-}
-
 fn nowNs() i64 {
     var ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
@@ -193,17 +187,16 @@ fn transfer(size: usize) !void {
     if (skip_under_fips) return error.SkipZigTest;
 
     const allocator = testing.allocator;
-    const port = allocatePort();
-    var bind_buf: [32]u8 = undefined;
-    const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
     var server_cfg = cfg.QuicConfig{
         .alpn = &test_alpn,
         .inline_server_cert_der = test_certs.server_cert_der,
         .inline_server_priv_p256 = test_certs.server_key_der,
         .allow_insecure = true,
     };
-    var server_ep = try endpoint_mod.Endpoint.init(allocator, bind_addr, &server_cfg);
+    var server_ep = try endpoint_mod.Endpoint.init(allocator, "127.0.0.1:0", &server_cfg);
     defer server_ep.deinit();
+    const port = api.getPort(&server_ep);
+    try testing.expect(port != 0);
 
     var server_done = std.atomic.Value(bool).init(false);
     var received = std.atomic.Value(u64).init(0);

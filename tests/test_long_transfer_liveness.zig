@@ -29,7 +29,13 @@ const skip_under_fips = build_options.fips;
 const test_alpn = [_][]const u8{"h3"};
 const MiB: usize = 1024 * 1024;
 const write_chunk: usize = 16 * 1024;
-var next_port = std.atomic.Value(u16).init(23700);
+// Keep the kernel-selected port bound for the whole test, including the
+// second-bind refusal check. Parallel runs cannot reserve the same port.
+fn serverPort(ep: *endpoint_mod.Endpoint) !u16 {
+    const port = api.getPort(ep);
+    try testing.expect(port != 0);
+    return port;
+}
 
 const relay_mod = @import("udp_relay.zig");
 const nowMs = relay_mod.nowMs;
@@ -127,29 +133,18 @@ fn serverHasAppKeys(sc: ?*api.Connection) bool {
 /// Moves `size` bytes on one stream through `relay`, client to server
 /// (upload, answered by "OK" + FIN) or server to client (download, after a
 /// short request), within `budget_ms`.
-fn transferThroughRelay(relay: *Relay, server_port: u16, direction: Direction, size: usize, budget_ms: i64) !Outcome {
+fn transferThroughRelay(relay: *Relay, server_ep: *endpoint_mod.Endpoint, direction: Direction, size: usize, budget_ms: i64) !Outcome {
     const allocator = testing.allocator;
     const payload = try allocator.alloc(u8, size);
     defer allocator.free(payload);
     for (payload, 0..) |*b, i| b.* = patternByte(i);
-
-    var bind_buf: [32]u8 = undefined;
-    const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{server_port});
-    var server_cfg = cfg.QuicConfig{
-        .alpn = &test_alpn,
-        .inline_server_cert_der = test_certs.server_cert_der,
-        .inline_server_priv_p256 = test_certs.server_key_der,
-        .allow_insecure = true,
-    };
-    var server_ep = try endpoint_mod.Endpoint.init(allocator, bind_addr, &server_cfg);
-    defer server_ep.deinit();
 
     var server_done = std.atomic.Value(bool).init(false);
     var progress = std.atomic.Value(u64).init(0);
     var corrupt = std.atomic.Value(bool).init(false);
     var server_conn = std.atomic.Value(?*api.Connection).init(null);
     const srv_thread = try std.Thread.spawn(.{}, serverThread, .{ServerCtx{
-        .ep = &server_ep,
+        .ep = server_ep,
         .done = &server_done,
         .direction = direction,
         .size = size,
@@ -283,14 +278,22 @@ fn dropFirstUpdatedGeneration(st: *RuleState, info: ShortInfo, g: u32) bool {
 fn keyUpdateBurstLoss(direction: Direction) !void {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const server_port = next_port.fetchAdd(1, .seq_cst);
-    var relay = try Relay.init(server_port);
+    var server_cfg = cfg.QuicConfig{
+        .alpn = &test_alpn,
+        .inline_server_cert_der = test_certs.server_cert_der,
+        .inline_server_priv_p256 = test_certs.server_key_der,
+        .allow_insecure = true,
+    };
+    var server_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &server_cfg);
+    defer server_ep.deinit();
+
+    var relay = try Relay.init(try serverPort(&server_ep));
     defer relay.deinit();
     const link = if (direction == .upload) &relay.up else &relay.down;
     link.rule = dropFirstUpdatedGeneration;
 
     const size = 4 * MiB;
-    const out = try transferThroughRelay(&relay, server_port, direction, size, 60_000);
+    const out = try transferThroughRelay(&relay, &server_ep, direction, size, 60_000);
     const st = link.state;
     testlog.print("\n  SONNY-6522 key update ({s}): dropped={d} gen1 delivered={d} max gen={d} gen2 before gen1 delivered={}\n", .{ @tagName(direction), st.dropped, st.delivered_gen1, st.max_gen, st.gen2_before_gen1_delivered });
 
@@ -324,17 +327,15 @@ test "SONNY-6522 the client has an RTT sample once the handshake is confirmed" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
     const allocator = testing.allocator;
-    const port = next_port.fetchAdd(1, .seq_cst);
-    var bind_buf: [32]u8 = undefined;
-    const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
     var server_cfg = cfg.QuicConfig{
         .alpn = &test_alpn,
         .inline_server_cert_der = test_certs.server_cert_der,
         .inline_server_priv_p256 = test_certs.server_key_der,
         .allow_insecure = true,
     };
-    var server_ep = try endpoint_mod.Endpoint.init(allocator, bind_addr, &server_cfg);
+    var server_ep = try endpoint_mod.Endpoint.init(allocator, "127.0.0.1:0", &server_cfg);
     defer server_ep.deinit();
+    const port = try serverPort(&server_ep);
     var server_done = std.atomic.Value(bool).init(false);
     const st = try std.Thread.spawn(.{}, struct {
         fn run(ep: *endpoint_mod.Endpoint, done: *std.atomic.Value(bool)) void {
@@ -397,17 +398,15 @@ test "SONNY-6522 a server port in use cannot be bound by a second endpoint" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
     const allocator = testing.allocator;
-    const port = next_port.fetchAdd(1, .seq_cst);
-    var bind_buf: [32]u8 = undefined;
-    const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
     var server_cfg = cfg.QuicConfig{
         .alpn = &test_alpn,
         .inline_server_cert_der = test_certs.server_cert_der,
         .inline_server_priv_p256 = test_certs.server_key_der,
         .allow_insecure = true,
     };
-    var first = try endpoint_mod.Endpoint.init(allocator, bind_addr, &server_cfg);
+    var first = try endpoint_mod.Endpoint.init(allocator, "127.0.0.1:0", &server_cfg);
     defer first.deinit();
+    const port = try serverPort(&first);
 
     var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
     var client_ep = try endpoint_mod.Endpoint.init(allocator, "127.0.0.1:0", &cli_cfg);
@@ -415,7 +414,7 @@ test "SONNY-6522 a server port in use cannot be bound by a second endpoint" {
     var target_buf: [32]u8 = undefined;
     const target = try std.fmt.bufPrint(&target_buf, "127.0.0.1:{d}", .{port});
 
-    if (endpoint_mod.Endpoint.init(allocator, bind_addr, &server_cfg)) |second_ep| {
+    if (endpoint_mod.Endpoint.init(allocator, target, &server_cfg)) |second_ep| {
         var second = second_ep;
         defer second.deinit();
         // Show what the second binding does to the first server.

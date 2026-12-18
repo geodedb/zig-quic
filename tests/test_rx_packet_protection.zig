@@ -28,7 +28,6 @@ const sleepUs = relay_mod.sleepUs;
 const skip_under_fips = build_options.fips;
 
 const test_alpn = [_][]const u8{"h3"};
-var next_port = std.atomic.Value(u16).init(23800);
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -43,16 +42,14 @@ const Server = struct {
     thread: std.Thread = undefined,
     config: cfg.QuicConfig,
 
-    fn start(self: *Server, port: u16) !void {
-        var bind_buf: [32]u8 = undefined;
-        const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
+    fn start(self: *Server) !void {
         self.config = .{
             .alpn = &test_alpn,
             .inline_server_cert_der = test_certs.server_cert_der,
             .inline_server_priv_p256 = test_certs.server_key_der,
             .allow_insecure = true,
         };
-        self.ep = try endpoint_mod.Endpoint.init(testing.allocator, bind_addr, &self.config);
+        self.ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &self.config);
         errdefer self.ep.deinit();
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
@@ -141,11 +138,12 @@ test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC
     // knows a connection ID and its peer's address can send.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    try server.start();
     defer server.stop();
+    const port = api.getPort(&server.ep);
+    try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
     const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
@@ -234,11 +232,12 @@ test "SONNY-6649 1-RTT packet numbers stay decodable after a long blackout (RFC 
     // runner (SONNY-6649, main pipeline 3073168754).
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    try server.start();
     defer server.stop();
+    const port = api.getPort(&server.ep);
+    try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
     relay.up.state.drop_from = blackout_from;
@@ -342,11 +341,12 @@ test "SONNY-6649 no key update before the handshake is confirmed (RFC 9001 §6.1
     // included, while the client sends 700 packets; then lets them through.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    try server.start();
     defer server.stop();
+    const port = api.getPort(&server.ep);
+    try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
     relay.down.block_short.store(true, .release);
@@ -531,11 +531,12 @@ const Releaser = struct {
 /// and releases them once the server opened 16 packets with the new keys:
 /// at once, or after the server's retention period for the previous keys.
 fn reorderAcrossKeyUpdate(hold_from_pn: u64, when: Release) !PrevKeysOutcome {
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    try server.start();
     defer server.stop();
+    const port = api.getPort(&server.ep);
+    try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
     relay.up.hold_from_pn = hold_from_pn;
@@ -687,11 +688,12 @@ test "SONNY-6649 small STREAM frames behind one lost packet are not a flow contr
     // through.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    try server.start();
     defer server.stop();
+    const port = api.getPort(&server.ep);
+    try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
     const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
@@ -816,11 +818,12 @@ test "SONNY-4379 no two server packets share a packet number while FINs race the
     // packets carrying PATH_CHALLENGE.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    try server.start();
     defer server.stop();
+    const port = api.getPort(&server.ep);
+    try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
     var dups = DuplicatePns{ .seen = try std.DynamicBitSetUnmanaged.initEmpty(testing.allocator, 1 << 20) };
@@ -898,11 +901,12 @@ test "SONNY-6649 spurious retransmissions into a full window behind a hole are n
     // the server already has; then everything gets through.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server: Server = undefined;
     server = .{ .ep = undefined, .config = undefined };
-    try server.start(port);
+    try server.start();
     defer server.stop();
+    const port = api.getPort(&server.ep);
+    try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
     const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
@@ -997,4 +1001,20 @@ test "SONNY-6649 spurious retransmissions into a full window behind a hole are n
     try testing.expect(server.finished.load(.acquire));
     try testing.expectEqual(sent, server.received.load(.acquire));
     _ = api.close(conn, 0, "done") catch {};
+}
+
+test "SONNY-4894 concurrent packet protection fixtures own distinct loopback ports" {
+    if (builtin.os.tag != .linux or skip_under_fips) return error.SkipZigTest;
+    var first: Server = .{ .ep = undefined, .config = undefined };
+    try first.start();
+    defer first.stop();
+    const port = api.getPort(&first.ep);
+    try testing.expect(port != 0);
+
+    var second: Server = .{ .ep = undefined, .config = undefined };
+    try second.start();
+    defer second.stop();
+    try testing.expect(api.getPort(&second.ep) != 0);
+    try testing.expect(api.getPort(&second.ep) != port);
+    try testing.expectEqual(port, api.getPort(&first.ep));
 }
