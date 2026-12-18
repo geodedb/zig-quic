@@ -440,6 +440,7 @@ e2e-test-go:
   artifacts:
     when: always
     paths:
+      - test-clients/quic-go-client/quic-go-test-client
       - e2e-logs/
     expire_in: 7 days
   # Pre-existing TLS-engine HelloRetryRequest interop bug with quic-go and
@@ -499,8 +500,27 @@ e2e-test-rust:
   artifacts:
     when: always
     paths:
+      - test-clients/quinn-client/target/release/quinn-test-client
       - e2e-logs/
     expire_in: 7 days
+
+# Exercise the compiled clients against an independent loopback peer.
+# The Go job retains its binary even when its Zig-server handshake fails.
+benchmark-client-trust:
+  extends: e2e-test-python
+  needs:
+    - job: e2e-test-go
+      artifacts: true
+    - job: e2e-test-rust
+      artifacts: true
+  before_script:
+    - apt-get update -o Acquire::Retries=3 -o APT::Update::Error-Mode=any && apt-get install -y --no-install-recommends openssl
+    - pip install -r test-clients/aioquic-client/requirements.txt
+  script:
+    - python scripts/test_interop_certs.py
+    - python scripts/test_benchmark_clients.py
+  after_script: []
+  artifacts: null
 
 e2e-test-zig:
   stage: e2e

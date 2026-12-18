@@ -2,6 +2,7 @@
 """
 Simple aioquic test client for QUIC interoperability testing.
 """
+
 import argparse
 import asyncio
 import logging
@@ -53,7 +54,13 @@ class HttpClient(QuicConnectionProtocol):
         return self._response_data
 
 
-async def run_client(host: str, port: int, verbose: bool = False, insecure: bool = False):
+async def run_client(
+    host: str,
+    port: int,
+    verbose: bool = False,
+    insecure: bool = False,
+    benchmark_ca=None,
+):
     """Run the QUIC client test"""
     logger.info(f"Connecting to {host}:{port}")
 
@@ -62,6 +69,10 @@ async def run_client(host: str, port: int, verbose: bool = False, insecure: bool
         alpn_protocols=["hq-interop"],
         is_client=True,
     )
+    if benchmark_ca:
+        if insecure:
+            raise ValueError("benchmark requires certificate verification")
+        configuration.load_verify_locations(cafile=benchmark_ca)
     if insecure:
         configuration.verify_mode = ssl.CERT_NONE
 
@@ -87,20 +98,24 @@ async def run_client(host: str, port: int, verbose: bool = False, insecure: bool
             # Wait for response
             try:
                 response = await asyncio.wait_for(
-                    client.wait_for_response(),
-                    timeout=5.0
+                    client.wait_for_response(), timeout=5.0
                 )
+                if benchmark_ca and response != b"HTTP/0.9 200 OK\r\nOK\n":
+                    logger.error(
+                        "Unexpected benchmark response (%d bytes)", len(response)
+                    )
+                    return 1
                 logger.info(f"✓ Received response ({len(response)} bytes)")
 
                 if response:
                     print("\n--- Response ---")
-                    print(response.decode('utf-8', errors='replace'))
+                    print(response.decode("utf-8", errors="replace"))
                     print("--- End ---\n")
 
                 logger.info("✓ Test completed successfully!")
                 return 0
 
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.error("Timeout waiting for response")
                 return 1
 
@@ -112,25 +127,21 @@ async def run_client(host: str, port: int, verbose: bool = False, insecure: bool
 def main():
     parser = argparse.ArgumentParser(description="aioquic test client")
     parser.add_argument(
-        "--host",
-        default="127.0.0.1",
-        help="Server host (default: 127.0.0.1)"
+        "--host", default="127.0.0.1", help="Server host (default: 127.0.0.1)"
     )
     parser.add_argument(
-        "--port",
-        type=int,
-        default=3141,
-        help="Server port (default: 3141)"
+        "--port", type=int, default=3141, help="Server port (default: 3141)"
     )
     parser.add_argument(
-        "-v", "--verbose",
-        action="store_true",
-        help="Enable verbose logging"
+        "-v", "--verbose", action="store_true", help="Enable verbose logging"
     )
     parser.add_argument(
         "--insecure",
         action="store_true",
-        help="Skip certificate verification for local self-signed interop tests"
+        help="Skip certificate verification for local self-signed interop tests",
+    )
+    parser.add_argument(
+        "--benchmark-ca", help="Verify benchmark server and check complete response"
     )
     args = parser.parse_args()
 
@@ -142,7 +153,11 @@ def main():
 
     # Run client
     try:
-        exit_code = asyncio.run(run_client(args.host, args.port, args.verbose, args.insecure))
+        exit_code = asyncio.run(
+            run_client(
+                args.host, args.port, args.verbose, args.insecure, args.benchmark_ca
+            )
+        )
         sys.exit(exit_code)
     except KeyboardInterrupt:
         logger.info("Interrupted")
