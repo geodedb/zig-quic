@@ -359,6 +359,7 @@ fn notMeasuredRow(allocator: std.mem.Allocator, io: std.Io, spec: ScenarioSpec, 
         .connection_count = spec.connection_count,
         .streams_count = spec.streams_count,
         .payload_bytes = spec.payload_bytes,
+        .retained_run_count = 0,
         .not_measured = try allocator.dupe(u8, reason),
     };
 }

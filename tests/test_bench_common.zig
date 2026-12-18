@@ -362,3 +362,21 @@ test "SONNY-4887 invalid sampling plans cannot execute a workload" {
         try std.testing.expectEqual(@as(usize, 0), CoverageScenario.calls);
     }
 }
+
+test "SONNY-4887 unmeasured scenarios retain no runs regardless of the plan" {
+    try prewarmBenchmarkEnv();
+    var report = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer report.deinit();
+    const Scenario = struct {
+        fn run(allocator: std.mem.Allocator, _: common.ScenarioSpec) !common.RunOutput {
+            return common.notMeasured(allocator, "UnsupportedPlatform");
+        }
+    };
+    for ([_]u16{ 6, 192 }) |runs| {
+        const row = try common.runRepeated(report.allocator(), std.testing.allocator, std.testing.io, .{ .name = "unavailable", .retained_runs = runs }, Scenario.run);
+        try std.testing.expectEqualStrings("UnsupportedPlatform", row.not_measured.?);
+        try std.testing.expectEqual(@as(u16, 0), row.retained_run_count);
+        try std.testing.expectEqual(@as(u64, 0), row.latency_sample_count);
+        try std.testing.expect(row.latency_samples_per_run == null);
+    }
+}

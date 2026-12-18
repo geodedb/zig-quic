@@ -131,8 +131,15 @@ fn validateSampling(row: common.ResultRow) !void {
 pub fn latencyChangePercent(base: common.ResultRow, cur: common.ResultRow) !f64 {
     try validateSampling(base);
     try validateSampling(cur);
+    // Legacy captures used six runs without sampling constraints. Validate
+    // first so a modern capture must still account for each retained run.
+    const legacy_policy: common.SamplingPolicy = .{
+        .min_latency_samples = 0,
+        .min_latency_samples_per_run = 0,
+        .max_run_sample_share_percent = 0,
+    };
     if (base.retained_run_count != cur.retained_run_count or
-        !std.meta.eql(base.sampling_policy, cur.sampling_policy))
+        !std.meta.eql(base.sampling_policy orelse legacy_policy, cur.sampling_policy orelse legacy_policy))
         return error.IncompatibleSamplingPlans;
     try validateLatencyBatch(base);
     try validateLatencyBatch(cur);

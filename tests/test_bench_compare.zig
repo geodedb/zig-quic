@@ -637,3 +637,16 @@ test "SONNY-4798 legacy JSON defaults to unbatched and incomplete precision fail
     defer allocator.free(partial);
     try std.testing.expectError(error.MissingField, std.json.parseFromSlice(common.ResultRow, allocator, partial, .{}));
 }
+
+test "SONNY-4887 six unconstrained runs compare with legacy captures in either order" {
+    const legacy = latencyRow(100, null);
+    var current = legacy;
+    current.latency_sample_count = 6;
+    current.latency_samples_per_run = &.{ 1, 1, 1, 1, 1, 1 };
+    current.sampling_policy = .{ .min_latency_samples = 0, .min_latency_samples_per_run = 0, .max_run_sample_share_percent = 0 };
+    try std.testing.expectEqual(@as(f64, 0), try compare.latencyChangePercent(legacy, current));
+    try std.testing.expectEqual(@as(f64, 0), try compare.latencyChangePercent(current, legacy));
+    try checkComparatorCli(legacy, current, 0, "0.00%");
+    current.latency_sample_count = 7;
+    try std.testing.expectError(error.InvalidLatencySampleCounts, compare.latencyChangePercent(legacy, current));
+}
