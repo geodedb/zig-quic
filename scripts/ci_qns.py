@@ -72,6 +72,20 @@ class Runner:
     def call(self, *args, **kwargs):
         return self.command(self.compose + list(args), env=self.env, **kwargs)
 
+    def remove_endpoints(self):
+        services = ("server", "client", "sim")
+        self.call("rm", "-fsv", *services)
+        # Compose rm can skip containers whose creation timed out before
+        # start. Only remove created containers from this project's services.
+        ids = self.call(
+            "ps", "--all", "--quiet", "--status", "created", *services
+        ).splitlines()
+        if not ids:
+            return
+        if not all(re.fullmatch(r"[a-f0-9]{64}", ident) for ident in ids):
+            raise RuntimeError("Invalid created container identifier")
+        self.command(["docker", "rm", "-v", *ids], env=self.env)
+
     def archive_outputs(self, destination):
         for name, path in (
             ("sim", self.logs / "sim"),
@@ -118,7 +132,7 @@ class Runner:
         try:
             # Endpoint recreation changes link-layer identities. Give each
             # case a fresh simulator instead of retaining its previous peers.
-            self.call("rm", "-fsv", "server", "client", "sim")
+            self.remove_endpoints()
             before = case / "previous-output"
             before.mkdir()
             self.archive_outputs(before)
@@ -188,7 +202,7 @@ class Runner:
                             log=case / "endpoints.log",
                         )
                     elif action == "remove":
-                        self.call("rm", "-fsv", "server", "client", "sim")
+                        self.remove_endpoints()
                     else:
                         self.archive_outputs(case)
                 except (

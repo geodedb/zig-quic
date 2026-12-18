@@ -59,11 +59,19 @@ class FakeDocker:
         self.down = False
         self.attempts = 0
         self.removals = 0
+        self.created = False
+        self.reaped = 0
         self.simulator_fresh = False
 
     def __call__(self, command, *, env, timeout=30, log=None):
         if log:
             log.write_text("container diagnostics\n")
+        if command[1] == "rm":
+            if command[2:] != ["-v", "c" * 64] or not self.created:
+                raise AssertionError("Unexpected container removal")
+            self.created = False
+            self.reaped += 1
+            return ""
         if command[1] == "inspect":
             client = command[-1] == "a" * 64
             state = {
@@ -102,12 +110,23 @@ class FakeDocker:
             if "sim" in args:
                 self.simulator_fresh = False
         elif args[0] == "ps":
+            if "created" in args:
+                if args[-3:] != ["server", "client", "sim"]:
+                    raise AssertionError("Missing service selection")
+                if self.failure == "invalid-created-id":
+                    return "unexpected"
+                return "c" * 64 if self.created else ""
             if "--status" in args:
                 return "sim\n"
             if self.failure == "missing-container":
                 return ""
             return ("a" if args[-1] == "client" else "b") * 64
         elif args[0] == "up" and args[-1] == "sim":
+            if self.created:
+                raise RuntimeError("Container name already in use")
+            if self.failure == "create-timeout" and not self.reaped:
+                self.created = True
+                raise subprocess.TimeoutExpired(command, timeout)
             self.simulator_fresh = True
         elif args[0] == "up" and "server" in args:
             self.attempts += 1
@@ -165,6 +184,21 @@ class SimulatorTests(unittest.TestCase):
                 (runner.results / case["name"] / "downloads/5000").read_bytes(),
                 (self.assets / "www/5000").read_bytes(),
             )
+
+    def test_created_simulator_after_timeout_does_not_block_remaining_cases(self):
+        code, report, docker, _ = self.run_driver("create-timeout")
+        self.assertEqual(code, 1)
+        self.assertEqual(docker.reaped, 1)
+        self.assertFalse(docker.created)
+        self.assertEqual(
+            [c["passed"] for c in report["cases"]], [False, True, True, True]
+        )
+
+    def test_unknown_container_identifier_is_never_removed(self):
+        code, report, docker, _ = self.run_driver("invalid-created-id")
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
+        self.assertEqual(docker.reaped, 0)
 
     def test_each_process_or_payload_failure_rejects_the_job(self):
         for failure in (
