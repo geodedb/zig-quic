@@ -202,7 +202,6 @@ const MiB: usize = 1024 * 1024;
 // later, so a 45 s budget failed 2 of 20 runs without any stall. A real
 // stall (frames never resent) never finishes.
 const LOSSY_BUDGET_MS: i64 = 240_000;
-var next_port = std.atomic.Value(u16).init(20900);
 
 fn nowMs() i64 {
     var ts: std.os.linux.timespec = undefined;
@@ -306,11 +305,10 @@ const Server = struct {
     }
 };
 
-fn startServer(alloc: std.mem.Allocator, port: u16, server_cfg: *cfg.QuicConfig) !*endpoint_mod.Endpoint {
-    var bind_buf: [32]u8 = undefined;
-    const bind_addr = try std.fmt.bufPrint(&bind_buf, "127.0.0.1:{d}", .{port});
+fn startServer(alloc: std.mem.Allocator, server_cfg: *cfg.QuicConfig) !*endpoint_mod.Endpoint {
     const ep = try alloc.create(endpoint_mod.Endpoint);
-    ep.* = try endpoint_mod.Endpoint.init(alloc, bind_addr, server_cfg);
+    errdefer alloc.destroy(ep);
+    ep.* = try endpoint_mod.Endpoint.init(alloc, "127.0.0.1:0", server_cfg);
     return ep;
 }
 
@@ -337,9 +335,8 @@ test "SONNY-6486 lossy loopback: a transfer past the stream window survives lost
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
     const alloc = testing.allocator;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .inline_server_cert_der = test_certs.server_cert_der, .inline_server_priv_p256 = test_certs.server_key_der, .allow_insecure = true };
-    const server_ep = try startServer(alloc, port, &server_cfg);
+    const server_ep = try startServer(alloc, &server_cfg);
     defer {
         server_ep.deinit();
         alloc.destroy(server_ep);
@@ -354,7 +351,7 @@ test "SONNY-6486 lossy loopback: a transfer past the stream window survives lost
     var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
     var client_ep = try endpoint_mod.Endpoint.init(alloc, "127.0.0.1:0", &cli_cfg);
     defer client_ep.deinit();
-    const conn = try connectClient(&client_ep, port);
+    const conn = try connectClient(&client_ep, api.getPort(server_ep));
     var cli_done = std.atomic.Value(bool).init(false);
     const ct = try std.Thread.spawn(.{}, struct {
         fn run(ep: *endpoint_mod.Endpoint, done: *std.atomic.Value(bool)) void {
@@ -428,9 +425,8 @@ test "SONNY-6486 lossy loopback: more streams than the initial limit despite los
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
     const alloc = testing.allocator;
-    const port = next_port.fetchAdd(1, .seq_cst);
     var server_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .inline_server_cert_der = test_certs.server_cert_der, .inline_server_priv_p256 = test_certs.server_key_der, .allow_insecure = true };
-    const server_ep = try startServer(alloc, port, &server_cfg);
+    const server_ep = try startServer(alloc, &server_cfg);
     defer {
         server_ep.deinit();
         alloc.destroy(server_ep);
@@ -445,7 +441,7 @@ test "SONNY-6486 lossy loopback: more streams than the initial limit despite los
     var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
     var client_ep = try endpoint_mod.Endpoint.init(alloc, "127.0.0.1:0", &cli_cfg);
     defer client_ep.deinit();
-    const conn = try connectClient(&client_ep, port);
+    const conn = try connectClient(&client_ep, api.getPort(server_ep));
     var client_drop = Dropper{ .orig_ctx = undefined, .orig_fn = undefined, .rule = dropStreamsBlocked };
     conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     client_drop.install(conn);

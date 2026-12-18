@@ -41,7 +41,6 @@ const SERVER_SNI = "localhost";
 const HANDSHAKE_TIMEOUT_MS: i64 = 5_000;
 
 // 20300+ avoids the ranges used by the other loopback tests.
-var next_port = std.atomic.Value(u16).init(20300);
 
 fn nowMs() i64 {
     var ts: std.os.linux.timespec = undefined;
@@ -86,9 +85,6 @@ test "client Finished refused with WouldBlock is retried and the handshake compl
     if (skip_under_fips) return error.SkipZigTest;
 
     const allocator = testing.allocator;
-    const port = next_port.fetchAdd(1, .seq_cst);
-    var addr_buf: [32]u8 = undefined;
-    const server_addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{port});
 
     var server_cfg = cfg.QuicConfig{
         .alpn = &test_alpn,
@@ -96,8 +92,12 @@ test "client Finished refused with WouldBlock is retried and the handshake compl
         .inline_server_priv_p256 = test_certs.server_key_der,
         .allow_insecure = true,
     };
-    var server_ep = try endpoint_mod.Endpoint.init(allocator, server_addr, &server_cfg);
+    var server_ep = try endpoint_mod.Endpoint.init(allocator, "127.0.0.1:0", &server_cfg);
     defer server_ep.deinit();
+    const port = api.getPort(&server_ep);
+    try testing.expect(port != 0);
+    var addr_buf: [32]u8 = undefined;
+    const server_addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{port});
 
     var cli_cfg = cfg.QuicConfig{
         .alpn = &test_alpn,
