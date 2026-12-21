@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.59] - 2026-12-21
+
+### Changed
+
+- Include the merged loss deadline, key discard and benchmark corrections (SONNY-4828, SONNY-4808, SONNY-4788).
+
 ## [0.1.58] - 2026-12-14
 
 ### Changed
