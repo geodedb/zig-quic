@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 CodePros
+//
+//! A failure on our own side, or reordering on the way, must not end a good
+//! handshake, and must not leave one waiting forever. The tests run real
+//! endpoints over loopback and refuse or reorder single packets.
+
+const std = @import("std");
+const testing = std.testing;
+const support = @import("peer_auth_support.zig");
+
+const Identity = support.Identity;
+const Pair = support.Pair;
+const Connection = support.api.Connection;
+const a = testing.allocator;
+
+const Fixture = struct {
+    id: Identity,
+    anchors: [1][]const u8 = undefined,
+    pair: Pair = undefined,
+
+    /// Endpoints that authenticate each other with `id`.
+    fn start(self: *Fixture, id: Identity) !void {
+        self.id = id;
+        self.anchors = .{id.ca};
+        self.pair = .{
+            .server_cfg = .{
+                .alpn = &support.alpn,
+                .inline_server_cert_der = id.cert,
+                .inline_server_priv_p256 = id.key,
+                .require_client_cert = true,
+                .inline_client_ca_der = &self.anchors,
+            },
+            .client_cfg = .{
+                .alpn = &support.alpn,
+                .inline_ca_chain_der = &self.anchors,
+                .inline_client_cert_der = id.cert,
+                .inline_client_priv_key = id.key,
+            },
+        };
+        try self.pair.start();
+    }
+
+    fn stop(self: *Fixture) void {
+        self.pair.stop();
+        self.id.deinit();
+    }
+
+    /// Poll the server alone until it has a connection.
+    fn accept(self: *Fixture) !*Connection {
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (support.nowMs() < deadline) {
+            try self.pair.pollServer();
+            if (self.pair.accepted) |s| return s;
+            try self.pair.pollClient();
+        }
+        return error.ServerDidNotAccept;
+    }
+
+    fn expectCompletes(self: *Fixture) !void {
+        const conn = self.pair.conn;
+        const s = self.pair.accepted.?;
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (support.nowMs() < deadline and !(conn.handshake_done_seen and s.handshake_done_sent)) try self.pair.poll();
+        errdefer std.debug.print("client error {?}, server error {?}\n", .{ conn.last_handshake_error, s.last_handshake_error });
+        try testing.expect(conn.handshake_done_seen);
+        try testing.expect(s.peer_finished_verified and s.handshake_done_sent);
+        try testing.expect(!conn.closed and !s.closed);
+    }
+};
+
+test "a server that cannot send HANDSHAKE_DONE keeps the connection and sends it later" {
+    try support.skipUnsupported();
+    var f: Fixture = undefined;
+    try f.start(try Identity.create());
+    defer f.stop();
+    const s = try f.accept();
+    var gate: support.SendGate = undefined;
+    try gate.install(s, .short_header, error.WouldBlock);
+    defer gate.remove();
+
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and gate.refused == 0) try f.pair.poll();
+    try testing.expect(gate.refused > 0);
+    try testing.expect(!s.closed);
+    try testing.expect(s.peer_finished_verified);
+    try testing.expect(!s.handshake_done_sent);
+    // TLS has consumed the client's flight, so it must not see it again.
+    try testing.expectEqual(f.pair.conn.crypto_tx_off_handshake, s.crypto_rx_off_handshake);
+    try testing.expect(!f.pair.conn.handshake_done_seen);
+
+    gate.open = true;
+    try f.expectCompletes();
+    try testing.expect(!s.pending_hs_send);
+    try testing.expect(s.hs_rx_keys == null and s.hs_tx_keys == null);
+}
+
+test "a client Finished that the network refuses is sent again" {
+    try support.skipUnsupported();
+    var f: Fixture = undefined;
+    try f.start(try Identity.create());
+    defer f.stop();
+    _ = try f.accept();
+    var gate: support.SendGate = undefined;
+    try gate.install(f.pair.conn, .handshake, error.NetworkUnreachable);
+    defer gate.remove();
+
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and gate.refused < 3) try f.pair.poll();
+    try testing.expect(gate.refused >= 3);
+    try testing.expect(!f.pair.conn.closed);
+    gate.open = true;
+    try f.expectCompletes();
+}
+
+test "a client flight that can never be sent closes the connection on both sides" {
+    try support.skipUnsupported();
+    // A certificate too large for the one packet that carries the flight.
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.appendSlice(a, "DNS:localhost");
+    for (0..60) |i| try names.print(a, ",DNS:{d}.a-rather-long-host-name.example.com", .{i});
+    var f: Fixture = undefined;
+    try f.start(try Identity.createNamed(names.items));
+    defer f.stop();
+    const s = try f.accept();
+    f.pair.client.test_capture_enabled = true;
+
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and !(f.pair.conn.closed and s.closed)) try f.pair.poll();
+    try testing.expect(f.pair.conn.closed);
+    try testing.expect(f.pair.conn.last_handshake_error != null);
+    try testing.expect(s.closed);
+    try testing.expect(!s.peer_finished_verified);
+    try support.expectHandshakeClose(&f.pair.client, f.pair.conn, 0x01);
+}
+
+/// Hold back the client's flight and take it from the connection.
+fn takeClientFlight(f: *Fixture, gate: *support.SendGate) ![]u8 {
+    const conn = f.pair.conn;
+    try gate.install(conn, .handshake, error.WouldBlock);
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and conn.pending_hs_messages == null) try f.pair.poll();
+    const flight = conn.pending_hs_messages orelse return error.NoClientFlight;
+    conn.pending_hs_messages = null;
+    gate.open = true;
+    return flight;
+}
+
+/// Send `data` at `offset` of the client's Handshake CRYPTO stream.
+fn sendFragment(conn: *Connection, offset: u64, data: []const u8) !void {
+    if (conn.crypto_retx_handshake) |old| conn.allocator.free(old);
+    conn.crypto_retx_handshake = null;
+    conn.crypto_tx_off_handshake = offset;
+    try conn.sendHandshakeCrypto(data);
+}
+
+test "a flight that arrives in many fragments, last one first, completes" {
+    try support.skipUnsupported();
+    var f: Fixture = undefined;
+    try f.start(try Identity.create());
+    defer f.stop();
+    const s = try f.accept();
+    var gate: support.SendGate = undefined;
+    const flight = try takeClientFlight(&f, &gate);
+    defer a.free(flight);
+    defer gate.remove();
+
+    const size = 20;
+    var offset = (flight.len - 1) / size * size;
+    while (offset > 0) : (offset -= size) {
+        try sendFragment(f.pair.conn, offset, flight[offset..@min(offset + size, flight.len)]);
+    }
+    const waiting = (flight.len - 1) / size;
+    try testing.expect(waiting > 8);
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and !s.closed and s.crypto_buffer_handshake.count < waiting) try f.pair.pollServer();
+    try testing.expect(!s.closed);
+    try testing.expectEqual(waiting, s.crypto_buffer_handshake.count);
+
+    try sendFragment(f.pair.conn, 0, flight[0..size]);
+    try f.expectCompletes();
+}
+
+test "Handshake CRYPTO data beyond the buffer limit closes with CRYPTO_BUFFER_EXCEEDED" {
+    try support.skipUnsupported();
+    var f: Fixture = undefined;
+    try f.start(try Identity.create());
+    defer f.stop();
+    const s = try f.accept();
+    var gate: support.SendGate = undefined;
+    const flight = try takeClientFlight(&f, &gate);
+    defer a.free(flight);
+    defer gate.remove();
+    f.pair.server.test_capture_enabled = true;
+
+    const chunk = [_]u8{0} ** 1000;
+    var offset: u64 = 1;
+    while (!s.closed and offset < 80 * chunk.len) : (offset += chunk.len) {
+        try sendFragment(f.pair.conn, offset, &chunk);
+        try f.pair.pollServer();
+        if (offset < 60 * chunk.len) try testing.expect(!s.closed);
+    }
+    try testing.expect(s.closed);
+    try testing.expectEqual(@as(?anyerror, error.BufferFull), s.last_handshake_error);
+    try support.expectHandshakeClose(&f.pair.server, s, 0x0d);
+}
+
+/// Refuses allocations of exactly `len` bytes while armed.
+const RefuseSize = struct {
+    inner: std.mem.Allocator,
+    len: usize,
+    armed: bool = true,
+    refused: usize = 0,
+
+    fn allocator(self: *RefuseSize) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *RefuseSize = @ptrCast(@alignCast(raw));
+        if (self.armed and len == self.len) {
+            self.refused += 1;
+            return null;
+        }
+        return self.inner.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *RefuseSize = @ptrCast(@alignCast(raw));
+        return self.inner.rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *RefuseSize = @ptrCast(@alignCast(raw));
+        return self.inner.rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn free(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *RefuseSize = @ptrCast(@alignCast(raw));
+        self.inner.rawFree(memory, alignment, ra);
+    }
+};
+
+test "a fragment that cannot be stored is not acknowledged and can be sent again" {
+    try support.skipUnsupported();
+    var f: Fixture = undefined;
+    try f.start(try Identity.create());
+    defer f.stop();
+    const s = try f.accept();
+    var gate: support.SendGate = undefined;
+    const flight = try takeClientFlight(&f, &gate);
+    defer a.free(flight);
+    defer gate.remove();
+
+    // A size that nothing else on the receive path allocates.
+    var refuse: RefuseSize = .{ .inner = f.pair.server.allocator, .len = 211 };
+    f.pair.server.allocator = refuse.allocator();
+    defer f.pair.server.allocator = refuse.inner;
+    const pn = f.pair.conn.pn_handshake_tx;
+    const start = flight.len - refuse.len;
+    try sendFragment(f.pair.conn, start, flight[start..]);
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and refuse.refused == 0) try f.pair.pollServer();
+    try testing.expect(refuse.refused > 0);
+    try testing.expect(!s.closed);
+    try testing.expectEqual(@as(usize, 0), s.crypto_buffer_handshake.count);
+    try testing.expect(!s.pn_handshake.have_any or s.pn_handshake.max < pn);
+
+    refuse.armed = false;
+    try sendFragment(f.pair.conn, start, flight[start..]);
+    try sendFragment(f.pair.conn, 0, flight[0..start]);
+    try f.expectCompletes();
+}

@@ -12,6 +12,8 @@ pub const api = @import("quic_api");
 pub const cfg = @import("quic_config");
 const endpoint_mod = @import("quic_endpoint");
 const key_schedule = @import("quic_tls");
+const frame = @import("quic_frame");
+const packet = @import("quic_packet");
 const build_options = @import("quic_build_options");
 
 pub const alpn = [_][]const u8{"h3"};
@@ -78,11 +80,18 @@ pub const Identity = struct {
     key: []u8,
 
     pub fn create() !Identity {
+        return createNamed("DNS:localhost");
+    }
+
+    /// An identity whose leaf carries `names` as subjectAltName.
+    pub fn createNamed(names: []const u8) !Identity {
+        const san = try std.mem.concat(testing.allocator, u8, &.{ "subjectAltName=", names });
+        defer testing.allocator.free(san);
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try openssl(tmp.dir, &.{ "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=QUIC test CA", "-days", "1", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign" });
         try openssl(tmp.dir, &.{ "openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "key.pem" });
-        try openssl(tmp.dir, &.{ "openssl", "req", "-new", "-key", "key.pem", "-out", "leaf.csr", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-addext", "extendedKeyUsage=serverAuth,clientAuth", "-addext", "basicConstraints=critical,CA:FALSE" });
+        try openssl(tmp.dir, &.{ "openssl", "req", "-new", "-key", "key.pem", "-out", "leaf.csr", "-subj", "/CN=localhost", "-addext", san, "-addext", "extendedKeyUsage=serverAuth,clientAuth", "-addext", "basicConstraints=critical,CA:FALSE" });
         try openssl(tmp.dir, &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-copy_extensions", "copy", "-days", "1", "-out", "cert.pem" });
         const ca = try load(tmp.dir, "ca.pem", api.pem.parseCertificate);
         errdefer testing.allocator.free(ca);
@@ -199,33 +208,77 @@ pub const Transcript = struct {
     }
 };
 
-/// Holds back the client's Handshake flight so that a test can replace it.
-pub const FlightGate = struct {
+/// Refuses the packets of one kind that a connection sends, until opened.
+pub const SendGate = struct {
     conn: *Connection,
+    kind: Kind,
+    refusal: anyerror,
     inner_ctx: *anyopaque,
     inner_fn: *const fn (ctx: *anyopaque, c: *Connection, data: []const u8) anyerror!usize,
     open: bool = false,
+    refused: usize = 0,
 
-    pub fn install(self: *FlightGate, conn: *Connection) !void {
+    pub const Kind = enum { handshake, short_header };
+
+    pub fn install(self: *SendGate, conn: *Connection, kind: Kind, refusal: anyerror) !void {
         self.* = .{
             .conn = conn,
+            .kind = kind,
+            .refusal = refusal,
             .inner_ctx = conn.sender_ctx orelse return error.NoEndpointSender,
             .inner_fn = conn.sender_fn orelse return error.NoEndpointSender,
         };
         conn.setSender(@ptrCast(self), send);
     }
 
-    pub fn remove(self: *FlightGate) void {
+    pub fn remove(self: *SendGate) void {
         self.conn.setSender(self.inner_ctx, self.inner_fn);
     }
 
+    fn matches(self: *const SendGate, data: []const u8) bool {
+        return data.len > 0 and switch (self.kind) {
+            // Long header, QUIC v1 Handshake type.
+            .handshake => data[0] & 0xf0 == 0xe0,
+            .short_header => data[0] & 0x80 == 0,
+        };
+    }
+
     fn send(raw: *anyopaque, c: *Connection, data: []const u8) anyerror!usize {
-        const self: *FlightGate = @ptrCast(@alignCast(raw));
-        // Long header, QUIC v1 Handshake type.
-        if (!self.open and data.len > 0 and data[0] & 0xf0 == 0xe0) return error.WouldBlock;
+        const self: *SendGate = @ptrCast(@alignCast(raw));
+        if (!self.open and self.matches(data)) {
+            self.refused += 1;
+            return self.refusal;
+        }
         return self.inner_fn(self.inner_ctx, c, data);
     }
 };
+
+/// Check that the endpoint sent `conn`'s Handshake CONNECTION_CLOSE with
+/// `code`. Set `ep.test_capture_enabled` before the failure.
+pub fn expectHandshakeClose(ep: *endpoint_mod.Endpoint, conn: *Connection, code: u64) !void {
+    const a = testing.allocator;
+    var close_buf: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&close_buf);
+    _ = try (frame.Frame{ .connection_close = .{ .error_code = code } }).write(&w);
+    // The close is the last Handshake packet of the connection.
+    const expected = try packet.encodeHandshakeProtected(
+        a,
+        conn.version,
+        conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len],
+        conn.our_scid.bytes[0..conn.our_scid.len],
+        @intCast(conn.pn_handshake_tx - 1),
+        2,
+        close_buf[0..w.end],
+        conn.hs_tx_keys orelse return error.MissingHandshakeKeys,
+    );
+    defer a.free(expected);
+    var found = false;
+    while (ep.capturePop()) |sent| {
+        defer a.free(sent.bytes);
+        if (std.mem.eql(u8, expected, sent.bytes)) found = true;
+    }
+    try testing.expect(found);
+}
 
 /// Makes the server's next Initial or Handshake datagrams fail, as a full UDP
 /// socket buffer does. Everything else passes.

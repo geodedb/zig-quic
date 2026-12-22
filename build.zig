@@ -3119,6 +3119,8 @@ pub fn build(b: *std.Build) void {
     peer_auth_tests.root_module.addImport("quic_api", quic_api_mod);
     peer_auth_tests.root_module.addImport("quic_config", quic_config_mod);
     peer_auth_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    peer_auth_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    peer_auth_tests.root_module.addImport("quic_packet", quic_packet_mod);
     peer_auth_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
     peer_auth_tests.root_module.addImport("quic_tls", quic_tls_mod);
     peer_auth_tests.root_module.addImport("test_certs", test_certs_mod);
@@ -3131,12 +3133,26 @@ pub fn build(b: *std.Build) void {
     handshake_order_tests.root_module.addImport("quic_api", quic_api_mod);
     handshake_order_tests.root_module.addImport("quic_config", quic_config_mod);
     handshake_order_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    handshake_order_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    handshake_order_tests.root_module.addImport("quic_packet", quic_packet_mod);
     handshake_order_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
     handshake_order_tests.root_module.addImport("quic_tls", quic_tls_mod);
     handshake_order_tests.root_module.addImport("quic_build_options", build_options_mod);
     const run_handshake_order = b.addRunArtifact(handshake_order_tests);
     b.step("test-handshake-order", "Verify that TLS messages out of order cannot change the peer's identity").dependOn(&run_handshake_order.step);
     if (filter == null) test_step.dependOn(&run_handshake_order.step);
+
+    const handshake_recovery_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_recovery.zig", target, optimize);
+    handshake_recovery_tests.root_module.addImport("quic_api", quic_api_mod);
+    handshake_recovery_tests.root_module.addImport("quic_config", quic_config_mod);
+    handshake_recovery_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    handshake_recovery_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    handshake_recovery_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    handshake_recovery_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    handshake_recovery_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_handshake_recovery = b.addRunArtifact(handshake_recovery_tests);
+    b.step("test-handshake-recovery", "Verify that local failures do not end or stall a good handshake").dependOn(&run_handshake_recovery.step);
+    if (filter == null) test_step.dependOn(&run_handshake_recovery.step);
 
     const order_guard_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order_guard.zig", target, optimize);
     order_guard_tests.root_module.addImport("quic_conn", quic_conn_mod);

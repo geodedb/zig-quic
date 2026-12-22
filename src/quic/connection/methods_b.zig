@@ -2172,7 +2172,9 @@ pub fn bind(comptime Connection: type) type {
                 // NOTE: Session tickets removed - Context API doesn't support queueNewSessionTicket yet
                 const sent_pn = self.pn_app_tx;
                 self.sendControlFrames(fbs.getWritten());
-                if (self.pn_app_tx != sent_pn) self.handshake_done_pn = sent_pn;
+                // Nothing was sent: pushCrypto sends it, or defers it.
+                if (self.pn_app_tx == sent_pn) return;
+                self.handshake_done_pn = sent_pn;
                 self.handshake_done_sent = true;
             }
         }

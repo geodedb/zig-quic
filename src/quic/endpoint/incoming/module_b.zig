@@ -64,6 +64,8 @@ fn sendHandshakeDatagramFull(send_fn: SendFn, peer: conn_mod.SockAddr, data: []c
 /// TLS alert that describes it.
 fn cryptoErrorCode(role: conn_mod.Role, err: anyerror) u64 {
     const alert: u8 = switch (err) {
+        error.BufferFull => return 0x0d, // CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5)
+        error.InvalidCryptoOffset => return 0x07, // FRAME_ENCODING_ERROR
         error.PeerNotAuthenticated => if (role == .Server) 116 else 10, // certificate_required, unexpected_message
         error.UnexpectedMessage => 10, // unexpected_message
         error.TooLarge => 50, // decode_error
@@ -75,35 +77,15 @@ fn cryptoErrorCode(role: conn_mod.Role, err: anyerror) u64 {
     return 0x0100 + @as(u64, alert);
 }
 
-/// End a connection that failed during the handshake: tell the peer `code` in
-/// a Handshake CONNECTION_CLOSE (RFC 9000 §10.2.3), then close.
-fn failHandshake(
-    ctx: *RxContext,
-    conn: *conn_mod.Connection,
-    peer: conn_mod.SockAddr,
-    send_fn: SendFn,
-    err: anyerror,
-    code: u64,
-) void {
-    conn.last_handshake_error = err;
-    defer conn.markClosed();
-    const tx_keys = conn.hs_tx_keys orelse return;
-
-    var frame_buf: [32]u8 = undefined;
-    var fbs = @import("compat").fixedBufWriter(&frame_buf);
-    _ = (frame.Frame{ .connection_close = .{ .error_code = code } }).write(fbs.writer()) catch return;
-    const pkt = packet.encodeHandshakeProtected(
-        ctx.allocator.*,
-        conn.version,
-        conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len],
-        conn.our_scid.bytes[0..conn.our_scid.len],
-        @as(u32, @truncate(conn.pn_handshake_tx)),
-        2,
-        fbs.getWritten(),
-        tx_keys,
-    ) catch return;
-    defer ctx.allocator.free(pkt);
-    if (sendHandshakeDatagramFull(send_fn, peer, pkt, "Handshake CONNECTION_CLOSE")) conn.pn_handshake_tx +%= 1;
+fn failHandshake(ctx: *RxContext, conn: *conn_mod.Connection, peer: conn_mod.SockAddr, send_fn: SendFn, err: anyerror, code: u64) void {
+    var hs_ctx = handshake_integration.HandshakeContext{
+        .conn = conn,
+        .peer = peer,
+        .allocator = ctx.allocator,
+        .send_fn = send_fn,
+        .cfg = ctx.cfg,
+    };
+    handshake_integration.failHandshake(&hs_ctx, err, code);
 }
 
 pub fn processHandshake(
@@ -243,6 +225,7 @@ fn processHandshakeResolvedWithHeader(
 
     // Update packet number tracking (under conn.mu to prevent PnWindow race)
     conn.*.lockForEndpoint();
+    const received_before = conn.*.pn_handshake;
     conn.*.trackRecvPnHandshake(decrypted.packet_number);
     conn.*.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
@@ -289,21 +272,23 @@ fn processHandshakeResolvedWithHeader(
                     ctx.allocator,
                     cr.offset,
                     cr.data,
-                ) catch |err| blk: {
-                    // Handshake packets are authenticated, so this is the
-                    // peer's own message and TLS cannot continue after it
-                    // (RFC 9001 §4.8).
-                    if (conn.peer_finished_verified and conn.pending_hs_messages != null) {
-                        // TLS accepted the message; only submitting our own
-                        // Finished failed, and it is still queued.
-                        conn.last_handshake_error = err;
-                        break :blk false;
+                ) catch |err| {
+                    if (err == error.CryptoNotStored) {
+                        // No memory for it. Forget the packet: it is then not
+                        // acknowledged, and the peer sends the data again.
+                        conn.*.lockForEndpoint();
+                        conn.*.pn_handshake = received_before;
+                        conn.*.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                        return;
                     }
+                    // Handshake packets are authenticated, so this is the
+                    // peer's own message and the handshake cannot continue
+                    // after it (RFC 9001 §4.8).
                     failHandshake(ctx, conn, peer, send_fn, err, cryptoErrorCode(conn.role, err));
                     return;
                 };
 
-                if (conn.role == .Client and conn.pending_hs_send) {
+                if (conn.pending_hs_send) {
                     if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
                 }
 
@@ -490,21 +475,7 @@ fn processHandshakeResolvedWithHeader(
 
     // RFC 9001 §4.9.3: Server MUST discard Handshake keys once HANDSHAKE_DONE is sent.
     // We do this after sending the Handshake ACK above so the client gets acknowledged.
-    if (conn.*.role == .Server and conn.*.handshake_done_sent) {
-        if (conn.*.hs_rx_keys != null or conn.*.hs_tx_keys != null or conn.*.crypto_retx_handshake != null or conn.*.pto_handshake_active) {
-            conn.*.hs_rx_keys = null;
-            conn.*.hs_tx_keys = null;
-            conn.*.discardSpaceRecovery(.Handshake);
-            if (conn.*.crypto_retx_handshake) |buf| {
-                ctx.allocator.free(buf);
-                conn.*.crypto_retx_handshake = null;
-            }
-            conn.*.crypto_retx_handshake_off = 0;
-            conn.*.pto_handshake_active = false;
-            conn.*.pto_handshake_id = 0;
-            conn.*.pto_handshake_count = 0;
-        }
-    }
+    conn.dropHandshakeKeysAfterDone();
 
     // Loss/corruption interop resilience: if the server keeps receiving Handshake
     // traffic after 1-RTT keys are ready, resend HANDSHAKE_DONE in 1-RTT so the

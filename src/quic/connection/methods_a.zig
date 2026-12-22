@@ -246,7 +246,11 @@ pub fn bind(comptime Connection: type) type {
                 self.tx_key_phase,
             );
             const pkt = packet_storage[0..pkt_len];
-            _ = try self.send(pkt);
+            const sent = self.send(pkt) catch |err| {
+                logger.warn("HANDSHAKE_DONE send failed: {s}", .{@errorName(err)});
+                return if (err == error.WouldBlock) error.WouldBlock else error.SendFailed;
+            };
+            if (sent != pkt.len) return error.ShortWrite;
             // MAX_DATA, MAX_STREAMS and NEW_CONNECTION_ID are resent if this
             // packet is lost (RFC 9000 §13.3; SONNY-6655), HANDSHAKE_DONE
             // through handshake_done_pn.
@@ -453,17 +457,19 @@ pub fn bind(comptime Connection: type) type {
             try flushClientHandshakeCryptoLocked(self);
         }
 
+        /// On any failure the Finished stays in pending_hs_messages and
+        /// pending_hs_send stays set, so the endpoint poll loop tries again
+        /// or closes the connection.
         fn flushClientHandshakeCryptoLocked(self: *Connection) !void {
             if (self.role != .Client) return error.NotClient;
-            self.pending_hs_send = false;
-            const outgoing = self.pending_hs_messages orelse return;
+            const outgoing = self.pending_hs_messages orelse {
+                self.pending_hs_send = false;
+                return;
+            };
+            self.pending_hs_send = true;
             const tls_ctx = self.tls_context orelse return error.NoTlsContext;
             self.sendHandshakeCrypto(outgoing) catch |err| {
-                if (err == error.WouldBlock) {
-                    self.pending_hs_send = true;
-                    return;
-                }
-                // Retain ownership for teardown even on permanent failures.
+                if (err == error.WouldBlock) return;
                 return err;
             };
             self.allocator.free(outgoing);
@@ -471,6 +477,57 @@ pub fn bind(comptime Connection: type) type {
             self.pending_hs_send = false;
             try tls_ctx.markLocalFinished();
             self.maybeDeriveAppKeysAfterFlush();
+        }
+
+        /// Whether sending the same handshake message again can succeed. The
+        /// other errors come from the message or the connection state, so
+        /// that the connection cannot complete its handshake.
+        pub fn isRetryableSendError(err: anyerror) bool {
+            return switch (err) {
+                error.WouldBlock, error.SendFailed, error.ShortWrite, error.OutOfMemory => true,
+                else => false,
+            };
+        }
+
+        /// Server: send HANDSHAKE_DONE when the handshake is complete. The
+        /// peer is authenticated by then, so a failure here is ours alone: the
+        /// endpoint poll loop tries again.
+        fn sendHandshakeDoneOrDefer(self: *Connection) void {
+            if (self.role != .Server or self.handshake_done_sent or !self.hasConfirmedAppTxKeys()) return;
+            self.sendHandshakeDoneControl() catch |err| {
+                logger.warn("HANDSHAKE_DONE deferred: {s}", .{@errorName(err)});
+                self.pending_hs_send = true;
+            };
+        }
+
+        /// Server: discard the Handshake keys once HANDSHAKE_DONE is sent
+        /// (RFC 9001 §4.9.2).
+        pub fn dropHandshakeKeysAfterDone(self: *Connection) void {
+            if (self.role != .Server or !self.handshake_done_sent) return;
+            if (self.hs_rx_keys == null and self.hs_tx_keys == null and
+                self.crypto_retx_handshake == null and !self.pto_handshake_active) return;
+            self.hs_rx_keys = null;
+            self.hs_tx_keys = null;
+            self.discardSpaceRecovery(.Handshake);
+            if (self.crypto_retx_handshake) |buf| {
+                self.allocator.free(buf);
+                self.crypto_retx_handshake = null;
+            }
+            self.crypto_retx_handshake_off = 0;
+            self.pto_handshake_active = false;
+            self.pto_handshake_id = 0;
+            self.pto_handshake_count = 0;
+        }
+
+        /// Apply the peer's transport parameters once. After an error nothing
+        /// is applied, and a later call tries again.
+        pub fn acceptPeerTransportParameters(self: *Connection, encoded: []const u8) !void {
+            if (self.transport_params_applied) return;
+            try self.applyPeerTransportParameters(encoded);
+            storePeerTransportParams(self, encoded) catch |err| {
+                // getPeerTransportParams falls back to the copy TLS holds.
+                logger.warn("peer transport parameters not cached: {s}", .{@errorName(err)});
+            };
         }
 
         /// CRYPTO streams that feed TLS. 1-RTT CRYPTO is checked and dropped
@@ -509,6 +566,10 @@ pub fn bind(comptime Connection: type) type {
         /// Process received, contiguous CRYPTO bytes: feed them to TLS and
         /// derive keys when secrets become available. The packet number space
         /// that carried the bytes is their encryption level (RFC 9001 §4.1.3).
+        ///
+        /// An error means that the peer's handshake cannot continue. Failures
+        /// to send our own messages are not returned: they set
+        /// pending_hs_send, and the endpoint poll loop deals with them.
         pub fn pushCrypto(self: *Connection, space: CryptoSpace, hs: []const u8) !void {
             const tls_ctx = self.tls_context orelse {
                 // No TLS Context (test scenarios): consume the bytes.
@@ -561,6 +622,8 @@ pub fn bind(comptime Connection: type) type {
                 return err;
             };
 
+            if (self.key_install_error) |err| return err;
+
             // Phase 24 FIX: Poll for client's Finished message after processing server's Finished
             // The server has separate code in handshake_integration.zig that sends its messages.
             // But the client needs to poll and send its Finished after verifying server's Finished.
@@ -584,7 +647,9 @@ pub fn bind(comptime Connection: type) type {
                 }
                 // A temporary send failure must not roll back the receive
                 // offset: TLS has already consumed these peer CRYPTO bytes.
-                try flushClientHandshakeCryptoLocked(self);
+                flushClientHandshakeCryptoLocked(self) catch |err| {
+                    logger.warn("client Finished deferred: {s}", .{@errorName(err)});
+                };
             }
 
             // Check for and install Handshake keys if now available
@@ -628,19 +693,17 @@ pub fn bind(comptime Connection: type) type {
                 }
             }
 
-            // Server: Send HANDSHAKE_DONE if Application keys installed but not yet sent
-            if (self.role == .Server and self.app_tx_keys != null and !self.handshake_done_sent and self.hasConfirmedAppTxKeys()) {
-                logger.debugPrint("Server: Sending HANDSHAKE_DONE\n", .{});
-                try self.sendHandshakeDoneControl();
+            // Before HANDSHAKE_DONE: the peer's limits must hold for 1-RTT.
+            if (tls_ctx.peer_quic_transport_parameters) |peer_tp_bytes| {
+                self.acceptPeerTransportParameters(peer_tp_bytes) catch |err| {
+                    if (err != error.OutOfMemory) return err;
+                    // Ours to retry, at the latest before the peer's Finished
+                    // is accepted (onPeerFinished).
+                    logger.warn("peer transport parameters deferred: {s}", .{@errorName(err)});
+                };
             }
 
-            // Apply peer transport parameters (once) when they first become available
-            if (!self.transport_params_applied) {
-                if (tls_ctx.peer_quic_transport_parameters) |peer_tp_bytes| {
-                    try self.applyPeerTransportParameters(peer_tp_bytes);
-                    try storePeerTransportParams(self, peer_tp_bytes);
-                }
-            }
+            sendHandshakeDoneOrDefer(self);
 
             // Store negotiated ALPN (ALPN validation removed - was incorrectly revoking peer_finished_verified)
             // Note: Applications should validate ALPN after handshake completion if needed
@@ -683,10 +746,16 @@ pub fn bind(comptime Connection: type) type {
         ) !bool {
             const expected = cryptoRxOffset(self, space).*;
             if (offset > expected) {
-                switch (space) {
-                    .Initial => try self.crypto_buffer_initial.add(offset, data, allocator.*),
-                    .Handshake => try self.crypto_buffer_handshake.add(offset, data, allocator.*),
-                }
+                const buffer = switch (space) {
+                    .Initial => &self.crypto_buffer_initial,
+                    .Handshake => &self.crypto_buffer_handshake,
+                };
+                buffer.add(offset, data, allocator.*) catch |err| return switch (err) {
+                    // Our failure, unlike an OutOfMemory from TLS: the peer
+                    // sends the data again if it is not acknowledged.
+                    error.OutOfMemory => error.CryptoNotStored,
+                    else => err,
+                };
                 return data.len > 0;
             }
             const consumed = expected - offset;

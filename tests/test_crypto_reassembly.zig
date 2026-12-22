@@ -59,7 +59,7 @@ test "reassembly emits each overlapping byte once and removes its exact queue pr
     try std.testing.expectEqualStrings("DEFGHIJKL", bytes[0..count]);
     buffer.removeProcessed(fragments.len, allocator);
     try std.testing.expectEqual(@as(usize, 1), buffer.count);
-    try std.testing.expectEqual(@as(u64, 20), buffer.fragments[0].?.offset);
+    try std.testing.expectEqual(@as(u64, 20), buffer.fragments.items[0].offset);
     try std.testing.expect(buffer.getContiguous(12) == null);
 }
 

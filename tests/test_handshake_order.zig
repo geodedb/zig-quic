@@ -67,8 +67,8 @@ fn attackServer(attack: ClientAttack, id: Identity, victim: []const u8) !ServerV
     };
     try pair.start();
     defer pair.stop();
-    var gate: support.FlightGate = undefined;
-    try gate.install(pair.conn);
+    var gate: support.SendGate = undefined;
+    try gate.install(pair.conn, .handshake, error.WouldBlock);
     defer gate.remove();
 
     var transcript = try support.Transcript.capture(&pair);

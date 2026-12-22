@@ -3,166 +3,120 @@
 
 //! Buffer for reassembling out-of-order CRYPTO frames.
 //!
-//! RFC 9000 §4.9.2 requires endpoints to handle out-of-order CRYPTO data until
-//! it becomes contiguous. This helper keeps fragments sorted so handshake
-//! processing can consume them in order without reallocation churn.
+//! RFC 9000 §19.6 lets CRYPTO data arrive in any order, and §7.5 requires an
+//! endpoint to buffer at least 4096 bytes of it. This helper keeps fragments
+//! sorted so handshake processing can consume them in order.
 
 const std = @import("std");
 const logger = @import("quic_logger");
+
+/// Most out-of-order bytes held for one CRYPTO stream. TLS buffers the same
+/// amount for one message, and no certificate chain in use comes near it.
+pub const max_buffered_bytes: usize = 65536;
+
+/// Most fragments held for one CRYPTO stream. It bounds the bookkeeping for a
+/// flood of tiny fragments, and still admits the 4096 bytes of RFC 9000 §7.5
+/// if every fragment holds a single byte.
+pub const max_fragments: usize = 4096;
 
 /// Fragment representing a piece of CRYPTO data at a specific offset.
 pub const Fragment = struct {
     offset: u64,
     data: []u8,
+
+    fn end(self: Fragment) u64 {
+        return self.offset + self.data.len;
+    }
 };
 
 /// CryptoBuffer manages out-of-order CRYPTO frame reassembly.
-///
-/// Maintains up to 8 fragments in sorted order by offset, allowing
-/// handshake processing to consume contiguous data as it becomes available.
 pub const CryptoBuffer = struct {
-    // Static array to avoid allocations - max 8 out-of-order fragments
-    fragments: [8]?Fragment = [_]?Fragment{null} ** 8,
+    /// Owned fragments, sorted by offset. They may overlap.
+    fragments: std.ArrayList(Fragment) = .empty,
+    /// Number of fragments held.
     count: usize = 0,
-    // Result buffer to avoid returning stack-allocated memory
-    result_buffer: [8]Fragment = undefined,
+    /// Number of data bytes held.
+    bytes: usize = 0,
+    /// Views returned by getContiguous. Capacity follows `fragments`.
+    contiguous: std.ArrayList(Fragment) = .empty,
 
-    /// Add a fragment to the buffer at the specified offset.
-    /// Returns error.BufferFull if the fragment array is full.
-    pub fn add(self: *CryptoBuffer, offset: u64, data: []const u8, allocator: std.mem.Allocator) !void {
+    pub const AddError = error{ BufferFull, InvalidCryptoOffset, OutOfMemory };
+
+    /// Keep a copy of `data`. Data that is already held is accepted without a
+    /// second copy. After an error the buffer is unchanged.
+    pub fn add(self: *CryptoBuffer, offset: u64, data: []const u8, allocator: std.mem.Allocator) AddError!void {
         _ = std.math.add(u64, offset, data.len) catch return error.InvalidCryptoOffset;
-        // Retransmitted future fragments must not exhaust the bounded queue.
-        // Exact duplicates already have an owned copy; keep that allocation.
-        for (self.fragments[0..self.count]) |entry| {
-            const fragment = entry orelse continue;
-            if (fragment.offset == offset and std.mem.eql(u8, fragment.data, data)) return;
-        }
-        // If buffer is full, skip adding this fragment to prevent memory corruption
-        // In normal operation with in-order CRYPTO frames, this should never happen
-        if (self.count >= self.fragments.len) {
-            logger.debugPrint("WARNING: CryptoBuffer full (count={}, max={}), skipping fragment at offset {}\n", .{ self.count, self.fragments.len, offset });
+        if (self.holds(offset, data.len)) return;
+        if (self.count >= max_fragments or data.len > max_buffered_bytes - self.bytes) {
+            logger.debugPrint("CryptoBuffer full (count={}, bytes={}), refusing {} bytes at offset {}\n", .{ self.count, self.bytes, data.len, offset });
             return error.BufferFull;
         }
-
-        // Copy data
-        const data_copy = try allocator.alloc(u8, data.len);
-        @memcpy(data_copy, data);
-
-        // Find the correct position to insert (sorted by offset)
-        var insert_pos: usize = 0;
-        var found_pos = false;
-
-        // Find first null slot or position where offset should be inserted
-        var i: usize = 0;
-        while (i < self.fragments.len) : (i += 1) {
-            if (self.fragments[i]) |frag| {
-                if (frag.offset > offset) {
-                    insert_pos = i;
-                    found_pos = true;
-                    break;
-                }
-            } else {
-                // Found a null slot, we can use this
-                if (!found_pos) {
-                    insert_pos = i;
-                    found_pos = true;
-                }
-            }
-        }
-
-        // If no position found, use the first available null slot
-        if (!found_pos) {
-            i = 0;
-            while (i < self.fragments.len) : (i += 1) {
-                if (self.fragments[i] == null) {
-                    insert_pos = i;
-                    break;
-                }
-            }
-        }
-
-        // If we need to shift elements right, do so
-        if (self.fragments[insert_pos] != null) {
-            // Find first null slot after insert_pos
-            var null_pos: ?usize = null;
-            i = insert_pos;
-            while (i < self.fragments.len) : (i += 1) {
-                if (self.fragments[i] == null) {
-                    null_pos = i;
-                    break;
-                }
-            }
-
-            // Shift elements right to make room
-            if (null_pos) |np| {
-                i = np;
-                while (i > insert_pos) : (i -= 1) {
-                    self.fragments[i] = self.fragments[i - 1];
-                }
-            }
-        }
-
-        self.fragments[insert_pos] = Fragment{ .offset = offset, .data = data_copy };
+        try self.fragments.ensureUnusedCapacity(allocator, 1);
+        try self.contiguous.ensureTotalCapacity(allocator, self.count + 1);
+        const copy = try allocator.dupe(u8, data);
+        self.fragments.insertAssumeCapacity(self.upperBound(offset), .{ .offset = offset, .data = copy });
         self.count += 1;
+        self.bytes += data.len;
+    }
+
+    /// Whether the fragments cover all of `len` bytes at `offset`.
+    fn holds(self: *const CryptoBuffer, offset: u64, len: usize) bool {
+        var covered = offset;
+        for (self.fragments.items) |fragment| {
+            if (fragment.offset > covered) return false;
+            if (len == 0 and fragment.offset == offset) return true;
+            covered = @max(covered, fragment.end());
+            if (len > 0 and covered >= offset + len) return true;
+        }
+        return false;
+    }
+
+    /// Index of the first fragment that starts after `offset`.
+    fn upperBound(self: *const CryptoBuffer, offset: u64) usize {
+        return std.sort.upperBound(Fragment, self.fragments.items, offset, struct {
+            fn order(key: u64, fragment: Fragment) std.math.Order {
+                return std.math.order(key, fragment.offset);
+            }
+        }.order);
     }
 
     /// Check if we have contiguous data starting from the given offset.
-    /// Returns the fragments that can be processed, or null if no contiguous data exists.
+    /// Returns the fragments that can be processed, or null if no contiguous
+    /// data exists. The result is valid until the buffer changes.
     pub fn getContiguous(self: *CryptoBuffer, start_offset: u64) ?[]const Fragment {
-        var result_count: usize = 0;
+        self.contiguous.clearRetainingCapacity();
         var expected_offset = start_offset;
-        for (self.fragments[0..self.count]) |entry| {
-            const fragment = entry orelse unreachable;
+        for (self.fragments.items) |fragment| {
             if (fragment.offset > expected_offset) break;
             const consumed: usize = @intCast(@min(expected_offset - fragment.offset, fragment.data.len));
             const tail = fragment.data[consumed..];
-            // Keep an entry for every consumed queue slot, including a fully
-            // duplicate fragment with an empty tail. Callers skip empty data,
-            // then removeProcessed(result.len) frees exactly this prefix.
-            self.result_buffer[result_count] = .{ .offset = expected_offset, .data = tail };
-            result_count += 1;
+            // Keep an entry for every consumed fragment, including a fully
+            // duplicate one with an empty tail. Callers skip empty data, then
+            // removeProcessed(result.len) frees exactly this prefix.
+            self.contiguous.appendAssumeCapacity(.{ .offset = expected_offset, .data = tail });
             expected_offset += tail.len;
         }
-        if (result_count == 0) return null;
-        return self.result_buffer[0..result_count];
+        if (self.contiguous.items.len == 0) return null;
+        return self.contiguous.items;
     }
 
-    /// Remove processed fragments from the buffer.
-    /// Frees the memory for the specified number of fragments and shifts remaining ones.
+    /// Free the first `count` fragments. An empty buffer keeps no memory: most
+    /// connections never need it again after the handshake.
     pub fn removeProcessed(self: *CryptoBuffer, count: usize, allocator: std.mem.Allocator) void {
-        // Free memory for processed fragments
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            if (self.fragments[i]) |frag| {
-                allocator.free(frag.data);
-                self.fragments[i] = null;
-            }
+        for (self.fragments.items[0..count]) |fragment| {
+            self.bytes -= fragment.data.len;
+            allocator.free(fragment.data);
         }
-
-        // Shift remaining fragments left
-        i = 0;
-        while (i < self.count - count) : (i += 1) {
-            self.fragments[i] = self.fragments[i + count];
-            self.fragments[i + count] = null;
-        }
-
+        self.fragments.replaceRangeAssumeCapacity(0, count, &.{});
         self.count -= count;
+        if (self.count == 0) self.clear(allocator);
     }
 
-    /// Clear all buffered fragments and free their memory.
+    /// Free all fragments and the bookkeeping. The buffer can be used again.
     pub fn clear(self: *CryptoBuffer, allocator: std.mem.Allocator) void {
-        // Only iterate up to count, not the full array length
-        // This avoids attempting to free already-freed fragments
-        var i: usize = 0;
-        while (i < self.count) : (i += 1) {
-            if (self.fragments[i]) |frag| {
-                // Only free non-empty allocations
-                if (frag.data.len > 0) {
-                    allocator.free(frag.data);
-                }
-                self.fragments[i] = null;
-            }
-        }
-        self.count = 0;
+        for (self.fragments.items) |fragment| allocator.free(fragment.data);
+        self.fragments.deinit(allocator);
+        self.contiguous.deinit(allocator);
+        self.* = .{};
     }
 };

@@ -96,6 +96,38 @@ fn sendDatagramFull(ctx: *HandshakeContext, data: []const u8) !void {
     }
 }
 
+/// End a connection that failed during the handshake: tell the peer `code` in
+/// a Handshake CONNECTION_CLOSE (RFC 9000 §10.2.3), then close.
+pub fn failHandshake(ctx: *HandshakeContext, err: anyerror, code: u64) void {
+    const conn = ctx.conn;
+    conn.last_handshake_error = err;
+    defer conn.markClosed();
+    sendHandshakeClose(ctx, code) catch |send_err| {
+        logger.warn("Handshake CONNECTION_CLOSE not sent: {s}", .{@errorName(send_err)});
+    };
+}
+
+fn sendHandshakeClose(ctx: *HandshakeContext, code: u64) !void {
+    const conn = ctx.conn;
+    const tx_keys = conn.hs_tx_keys orelse return error.NoHandshakeKeys;
+    var frame_buf: [32]u8 = undefined;
+    var fbs = @import("compat").fixedBufWriter(&frame_buf);
+    _ = try (frame.Frame{ .connection_close = .{ .error_code = code } }).write(fbs.writer());
+    const pkt = try packet.encodeHandshakeProtected(
+        ctx.allocator.*,
+        conn.version,
+        conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len],
+        conn.our_scid.bytes[0..conn.our_scid.len],
+        @as(u32, @truncate(conn.pn_handshake_tx)),
+        2,
+        fbs.getWritten(),
+        tx_keys,
+    );
+    defer ctx.allocator.free(pkt);
+    try sendDatagramFull(ctx, pkt);
+    conn.pn_handshake_tx +%= 1;
+}
+
 // =============================================================================
 // TLS Context Callbacks (Phase 6)
 // =============================================================================
@@ -142,7 +174,15 @@ fn onSecretAvailable(
         logger.debugPrint("onSecretAvailable ERROR - No current connection set!\n", .{});
         return error.NoConnectionContext;
     };
+    // TLS has accepted the peer's message. Report our failure after it, so
+    // that the message is not taken for unprocessed and fed again.
+    storeSecret(conn, level, secret) catch |err| {
+        conn.key_install_error = err;
+    };
+}
 
+/// Keep a traffic secret, and install the keys once both directions are known.
+fn storeSecret(conn: *conn_mod.Connection, level: tls13.EncryptionLevel, secret: []const u8) !void {
     logger.debugPrint("onSecretAvailable: conn={*} role={s} level={s} secret_len={}\n", .{
         conn,
         if (conn.role == .Server) "Server" else "Client",
@@ -299,6 +339,9 @@ fn onPeerFinished(ctx: *tls13.Context) !void {
     logger.debugPrint("[onPeerFinished] CALLBACK INVOKED for {s}, conn={*}\n", .{ if (conn.role == .Server) "Server" else "Client", conn });
 
     try requireAuthenticatedPeer(ctx);
+    // Finished authenticates the transport parameters; invalid ones, or ones
+    // that could not be applied yet, must not go unnoticed (RFC 9000 §7.4).
+    if (ctx.peer_quic_transport_parameters) |encoded| try conn.acceptPeerTransportParameters(encoded);
 
     // Mark that peer's Finished has been verified
     conn.peer_finished_verified = true;

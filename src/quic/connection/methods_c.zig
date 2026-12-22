@@ -439,7 +439,10 @@ pub fn bind(comptime Connection: type) type {
             var arena = std.heap.ArenaAllocator.init(self.allocator.*);
             defer arena.deinit();
             const alloc = arena.allocator();
-            const tp_dec = tparams.TransportParams.decode(alloc, encoded) catch return error.MalformedTransportParams;
+            const tp_dec = tparams.TransportParams.decode(alloc, encoded) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.MalformedTransportParams,
+            };
 
             // RFC 9000 §7.4: Validate required parameters are present
             // peer_is_server = true if we're a client receiving from server

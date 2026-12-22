@@ -1811,6 +1811,36 @@ pub const Endpoint = struct {
         return c;
     }
 
+    /// Send the message that completes our side of the handshake again: the
+    /// client's Finished or the server's HANDSHAKE_DONE. Caller holds the
+    /// connection's endpoint_rx_serial_mu.
+    fn retryHandshakeCompletion(self: *Endpoint, hs_ctx: *handshake_integration.HandshakeContext) void {
+        const c = hs_ctx.conn;
+        const result: anyerror!void = if (c.role == .Client)
+            c.flushClientHandshakeCrypto()
+        else if (!c.handshake_done_sent)
+            c.sendHandshakeDoneControl();
+        result catch |err| {
+            if (conn_mod.Connection.isRetryableSendError(err)) {
+                self.markPendingHandshakeSend(c);
+                return;
+            }
+            // It will fail the same way every time. Without it the peer waits
+            // for a handshake that never completes.
+            const internal_error = 0x01; // RFC 9000 §20.1
+            handshake_integration.failHandshake(hs_ctx, err, internal_error);
+            c.pending_hs_send = false;
+            return;
+        };
+        if (c.role == .Client) {
+            // WouldBlock leaves the flag set.
+            if (c.pending_hs_send) self.markPendingHandshakeSend(c);
+            return;
+        }
+        c.pending_hs_send = false;
+        c.dropHandshakeKeysAfterDone();
+    }
+
     pub fn markPendingHandshakeSend(self: *Endpoint, c: *conn_mod.Connection) void {
         c.pending_hs_send = true;
         self.pending_hs_send_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -2275,6 +2305,8 @@ pub const Endpoint = struct {
                     c.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
                     defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
+                    if (c.closed) continue;
+
                     // The TLS callback path (onSecretAvailable) reads the
                     // current connection from a thread-local; install it
                     // before calling sendHandshakePackets so a Handshake-
@@ -2283,16 +2315,6 @@ pub const Endpoint = struct {
                     handshake_integration.setCurrentConnection(c);
                     defer handshake_integration.clearCurrentConnection();
 
-                    if (c.role == .Client) {
-                        c.flushClientHandshakeCrypto() catch |err| {
-                            c.last_handshake_error = err;
-                            c.pending_hs_send = false;
-                            continue;
-                        };
-                        if (c.pending_hs_send) self.markPendingHandshakeSend(c);
-                        continue;
-                    }
-
                     var hs_ctx = handshake_integration.HandshakeContext{
                         .conn = c,
                         .peer = c.peer,
@@ -2300,6 +2322,10 @@ pub const Endpoint = struct {
                         .send_fn = RetrySend.send,
                         .cfg = &self.cfg,
                     };
+                    if (c.role == .Client or c.peer_finished_verified) {
+                        self.retryHandshakeCompletion(&hs_ctx);
+                        continue;
+                    }
                     handshake_integration.sendHandshakePackets(&hs_ctx) catch |err| {
                         if (err == error.NoHandshakeKeys) {
                             // Still no keys — leave the flag set; next tick

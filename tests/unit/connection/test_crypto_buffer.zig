@@ -8,7 +8,7 @@
 //! Coverage:
 //! - Positive cases: In-order addition, out-of-order reassembly, contiguous detection
 //! - Negative cases: Buffer overflow, duplicate fragments, overlapping data
-//! - Edge cases: Empty fragments, max capacity (8 fragments), offset wraparound
+//! - Edge cases: Empty fragments, byte and fragment limits, offset wraparound
 //! - RFC compliance: Out-of-order handling, contiguous data consumption
 
 const std = @import("std");
@@ -33,8 +33,7 @@ test "RFC 9000 §4.9.2 - CryptoBuffer add single fragment at offset 0" {
     defer buffer.clear(test_allocator);
 
     try testing.expectEqual(@as(usize, 1), buffer.count);
-    try testing.expect(buffer.fragments[0] != null);
-    try testing.expectEqual(@as(u64, 0), buffer.fragments[0].?.offset);
+    try testing.expectEqual(@as(u64, 0), buffer.fragments.items[0].offset);
 }
 
 test "RFC 9000 §4.9.2 - CryptoBuffer add sequential fragments" {
@@ -60,9 +59,9 @@ test "RFC 9000 §4.9.2 - CryptoBuffer add out-of-order fragments" {
     try testing.expectEqual(@as(usize, 3), buffer.count);
 
     // Verify sorted order
-    try testing.expectEqual(@as(u64, 0), buffer.fragments[0].?.offset);
-    try testing.expectEqual(@as(u64, 5), buffer.fragments[1].?.offset);
-    try testing.expectEqual(@as(u64, 10), buffer.fragments[2].?.offset);
+    try testing.expectEqual(@as(u64, 0), buffer.fragments.items[0].offset);
+    try testing.expectEqual(@as(u64, 5), buffer.fragments.items[1].offset);
+    try testing.expectEqual(@as(u64, 10), buffer.fragments.items[2].offset);
 }
 
 test "RFC 9000 §4.9.2 - CryptoBuffer preserves data content" {
@@ -72,7 +71,7 @@ test "RFC 9000 §4.9.2 - CryptoBuffer preserves data content" {
     const test_data = "Test Data";
     try buffer.add(0, test_data, test_allocator);
 
-    const stored_data = buffer.fragments[0].?.data;
+    const stored_data = buffer.fragments.items[0].data;
     try testing.expectEqualStrings(test_data, stored_data);
 }
 
@@ -159,7 +158,7 @@ test "RFC 9000 §4.9.2 - removeProcessed shifts remaining fragments" {
     buffer.removeProcessed(2, test_allocator);
 
     try testing.expectEqual(@as(usize, 1), buffer.count);
-    try testing.expectEqual(@as(u64, 2), buffer.fragments[0].?.offset);
+    try testing.expectEqual(@as(u64, 2), buffer.fragments.items[0].offset);
 }
 
 test "RFC 9000 §4.9.2 - removeProcessed updates count correctly" {
@@ -215,32 +214,45 @@ test "RFC 9000 §4.9.2 - clear on empty buffer is safe" {
 // Boundary and Edge Cases
 // =============================================================================
 
-test "boundary: CryptoBuffer max capacity (8 fragments)" {
+test "boundary: CryptoBuffer holds the bytes RFC 9000 §7.5 requires, one at a time" {
     var buffer: CryptoBuffer = .{};
     defer buffer.clear(test_allocator);
 
-    // Fill buffer to capacity
-    var i: u64 = 0;
-    while (i < 8) : (i += 1) {
-        try buffer.add(i * 10, "Data", test_allocator);
-    }
-
-    try testing.expectEqual(@as(usize, 8), buffer.count);
+    // Every second byte, so that no two fragments touch.
+    for (0..4096) |i| try buffer.add(1 + 2 * i, "x", test_allocator);
+    try testing.expectEqual(@as(usize, 4096), buffer.count);
+    try testing.expectError(error.BufferFull, buffer.add(9000, "x", test_allocator));
+    // Data that is held already needs no room.
+    try buffer.add(1, "x", test_allocator);
 }
 
-test "negative: CryptoBuffer add beyond capacity returns error" {
+test "negative: CryptoBuffer add beyond the byte limit returns error" {
     var buffer: CryptoBuffer = .{};
     defer buffer.clear(test_allocator);
 
-    // Fill to capacity
-    var i: u64 = 0;
-    while (i < 8) : (i += 1) {
-        try buffer.add(i * 10, "Data", test_allocator);
-    }
+    const half = [_]u8{'x'} ** (crypto_buffer.max_buffered_bytes / 2);
+    try buffer.add(1, &half, test_allocator);
+    try buffer.add(1 + half.len, half[1..], test_allocator);
+    try testing.expectError(error.BufferFull, buffer.add(200_000, "ab", test_allocator));
+    try buffer.add(200_000, "a", test_allocator);
+    try testing.expectEqual(crypto_buffer.max_buffered_bytes, buffer.bytes);
 
-    // Try to add one more
-    const result = buffer.add(100, "Extra", test_allocator);
-    try testing.expectError(error.BufferFull, result);
+    // Consumed data makes room again.
+    buffer.removeProcessed(buffer.getContiguous(1).?.len, test_allocator);
+    try testing.expectEqual(@as(usize, 1), buffer.bytes);
+    try buffer.add(300_000, &half, test_allocator);
+}
+
+test "retransmission with other frame boundaries is not stored twice" {
+    var buffer: CryptoBuffer = .{};
+    defer buffer.clear(test_allocator);
+
+    try buffer.add(10, "abcd", test_allocator);
+    try buffer.add(14, "efgh", test_allocator);
+    try buffer.add(12, "cdef", test_allocator);
+    try testing.expectEqual(@as(usize, 2), buffer.count);
+    try buffer.add(12, "cdefghi", test_allocator);
+    try testing.expectEqual(@as(usize, 3), buffer.count);
 }
 
 test "boundary: CryptoBuffer empty data" {
@@ -259,7 +271,7 @@ test "boundary: CryptoBuffer large offset" {
     const large_offset: u64 = 1_000_000_000;
     try buffer.add(large_offset, "Data", test_allocator);
 
-    try testing.expectEqual(large_offset, buffer.fragments[0].?.offset);
+    try testing.expectEqual(large_offset, buffer.fragments.items[0].offset);
 }
 
 test "boundary: CryptoBuffer adjacent fragments are contiguous" {
@@ -288,9 +300,9 @@ test "RFC 9000 §4.9.2 - Buffer handles out-of-order TLS handshake messages" {
     try buffer.add(1011, "Certificate", test_allocator);
 
     // Should be sorted by offset
-    try testing.expectEqual(@as(u64, 0), buffer.fragments[0].?.offset);
-    try testing.expectEqual(@as(u64, 1000), buffer.fragments[1].?.offset);
-    try testing.expectEqual(@as(u64, 1011), buffer.fragments[2].?.offset);
+    try testing.expectEqual(@as(u64, 0), buffer.fragments.items[0].offset);
+    try testing.expectEqual(@as(u64, 1000), buffer.fragments.items[1].offset);
+    try testing.expectEqual(@as(u64, 1011), buffer.fragments.items[2].offset);
 }
 
 test "RFC 9000 §7 - Progressive handshake consumption" {
@@ -323,7 +335,7 @@ test "RFC 9001 §4 - CRYPTO frame data integrity" {
     try buffer.add(0, original_data, test_allocator);
 
     // Verify data is not corrupted
-    const stored = buffer.fragments[0].?.data;
+    const stored = buffer.fragments.items[0].data;
     try testing.expectEqualStrings(original_data, stored);
 }
 
