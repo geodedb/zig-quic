@@ -3108,6 +3108,7 @@ pub fn build(b: *std.Build) void {
     crypto_buffer_tests.root_module.addImport("crypto_buffer", conn_crypto_buffer_mod);
     const run_crypto_buffer = b.addRunArtifact(crypto_buffer_tests);
     b.step("test-crypto-buffer", "Verify the shared bounded CRYPTO fragment buffer").dependOn(&run_crypto_buffer.step);
+    if (filter == null) test_step.dependOn(&run_crypto_buffer.step);
 
     const crypto_auth_tests = addTst(b, testlog_mod, compat_mod, "tests/test_crypto_reassembly_auth.zig", target, optimize);
     crypto_auth_tests.root_module.addImport("quic_api", quic_api_mod);

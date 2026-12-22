@@ -31,7 +31,10 @@ pub const Fragment = struct {
 
 /// CryptoBuffer manages out-of-order CRYPTO frame reassembly.
 pub const CryptoBuffer = struct {
-    /// Owned fragments, sorted by offset. They may overlap.
+    /// Owned fragments. They may overlap, but none lies inside another, so
+    /// both their offsets and their ends increase strictly. Lookups rely on
+    /// it: an unauthenticated peer chooses the fragments, and must not be
+    /// able to make each one cost a scan of all others.
     fragments: std.ArrayList(Fragment) = .empty,
     /// Number of fragments held.
     count: usize = 0,
@@ -43,41 +46,52 @@ pub const CryptoBuffer = struct {
     pub const AddError = error{ BufferFull, InvalidCryptoOffset, OutOfMemory };
 
     /// Keep a copy of `data`. Data that is already held is accepted without a
-    /// second copy. After an error the buffer is unchanged.
+    /// second copy, and fragments inside the new one are replaced by it.
+    /// After an error the buffer is unchanged.
     pub fn add(self: *CryptoBuffer, offset: u64, data: []const u8, allocator: std.mem.Allocator) AddError!void {
-        _ = std.math.add(u64, offset, data.len) catch return error.InvalidCryptoOffset;
-        if (self.holds(offset, data.len)) return;
-        if (self.count >= max_fragments or data.len > max_buffered_bytes - self.bytes) {
+        const end = std.math.add(u64, offset, data.len) catch return error.InvalidCryptoOffset;
+        if (self.holds(offset, end)) return;
+
+        const first = std.sort.lowerBound(Fragment, self.fragments.items, offset, orderByOffset);
+        var last = first;
+        var replaced_bytes: usize = 0;
+        while (last < self.count and self.fragments.items[last].end() <= end) : (last += 1) {
+            replaced_bytes += self.fragments.items[last].data.len;
+        }
+        const count = self.count - (last - first) + 1;
+        const bytes = self.bytes - replaced_bytes + data.len;
+        if (count > max_fragments or bytes > max_buffered_bytes) {
             logger.debugPrint("CryptoBuffer full (count={}, bytes={}), refusing {} bytes at offset {}\n", .{ self.count, self.bytes, data.len, offset });
             return error.BufferFull;
         }
         try self.fragments.ensureUnusedCapacity(allocator, 1);
-        try self.contiguous.ensureTotalCapacity(allocator, self.count + 1);
+        try self.contiguous.ensureTotalCapacity(allocator, count);
         const copy = try allocator.dupe(u8, data);
-        self.fragments.insertAssumeCapacity(self.upperBound(offset), .{ .offset = offset, .data = copy });
-        self.count += 1;
-        self.bytes += data.len;
+        for (self.fragments.items[first..last]) |fragment| allocator.free(fragment.data);
+        self.fragments.replaceRangeAssumeCapacity(first, last - first, &.{.{ .offset = offset, .data = copy }});
+        self.count = count;
+        self.bytes = bytes;
     }
 
-    /// Whether the fragments cover all of `len` bytes at `offset`.
-    fn holds(self: *const CryptoBuffer, offset: u64, len: usize) bool {
+    /// Whether the fragments cover `offset` to `end`. The loop advances by at
+    /// least one byte per fragment, so it is bounded by the length asked for.
+    fn holds(self: *const CryptoBuffer, offset: u64, end: u64) bool {
+        const first = std.sort.lowerBound(Fragment, self.fragments.items, offset, orderByEnd);
         var covered = offset;
-        for (self.fragments.items) |fragment| {
+        for (self.fragments.items[first..]) |fragment| {
             if (fragment.offset > covered) return false;
-            if (len == 0 and fragment.offset == offset) return true;
-            covered = @max(covered, fragment.end());
-            if (len > 0 and covered >= offset + len) return true;
+            covered = fragment.end();
+            if (covered >= end) return true;
         }
         return false;
     }
 
-    /// Index of the first fragment that starts after `offset`.
-    fn upperBound(self: *const CryptoBuffer, offset: u64) usize {
-        return std.sort.upperBound(Fragment, self.fragments.items, offset, struct {
-            fn order(key: u64, fragment: Fragment) std.math.Order {
-                return std.math.order(key, fragment.offset);
-            }
-        }.order);
+    fn orderByOffset(offset: u64, fragment: Fragment) std.math.Order {
+        return std.math.order(offset, fragment.offset);
+    }
+
+    fn orderByEnd(offset: u64, fragment: Fragment) std.math.Order {
+        return std.math.order(offset, fragment.end());
     }
 
     /// Check if we have contiguous data starting from the given offset.

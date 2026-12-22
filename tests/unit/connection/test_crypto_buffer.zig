@@ -251,8 +251,79 @@ test "retransmission with other frame boundaries is not stored twice" {
     try buffer.add(14, "efgh", test_allocator);
     try buffer.add(12, "cdef", test_allocator);
     try testing.expectEqual(@as(usize, 2), buffer.count);
+    // This one brings a new byte, and makes the second fragment useless.
     try buffer.add(12, "cdefghi", test_allocator);
-    try testing.expectEqual(@as(usize, 3), buffer.count);
+    try testing.expectEqual(@as(usize, 2), buffer.count);
+}
+
+/// Time to add data that a buffer of `count` separate fragments already holds.
+fn duplicateAddNs(count: usize) !u64 {
+    var buffer: CryptoBuffer = .{};
+    defer buffer.clear(test_allocator);
+    for (0..count) |i| try buffer.add(1 + 2 * i, "x", test_allocator);
+    const io = std.testing.io;
+    var best: u64 = std.math.maxInt(u64);
+    for (0..5) |_| {
+        const start = std.Io.Clock.awake.now(io).nanoseconds;
+        for (0..2000) |_| try buffer.add(1 + 2 * (count - 1), "x", test_allocator);
+        best = @min(best, @as(u64, @intCast(std.Io.Clock.awake.now(io).nanoseconds - start)));
+    }
+    try testing.expectEqual(count, buffer.count);
+    return best;
+}
+
+test "a full buffer finds a duplicate without a scan" {
+    // 256 times the fragments: a scan takes about 256 times as long, a
+    // binary search 3 times. The bound leaves room for a busy host.
+    const small = try duplicateAddNs(16);
+    const large = try duplicateAddNs(crypto_buffer.max_fragments);
+    errdefer std.debug.print("16 fragments: {d} ns, full: {d} ns\n", .{ small, large });
+    try testing.expect(large < small * 32);
+}
+
+test "a fragment replaces those that it covers" {
+    var buffer: CryptoBuffer = .{};
+    defer buffer.clear(test_allocator);
+    try buffer.add(20, "", test_allocator);
+    try buffer.add(12, "c", test_allocator);
+    try buffer.add(14, "ef", test_allocator);
+    try buffer.add(30, "z", test_allocator);
+    try buffer.add(10, "abcdefghijk", test_allocator);
+    try testing.expectEqual(@as(usize, 2), buffer.count);
+    try testing.expectEqual(@as(usize, 12), buffer.bytes);
+    try testing.expectEqualStrings("abcdefghijk", buffer.getContiguous(10).?[0].data);
+}
+
+test "random fragments reassemble to the stream" {
+    var prng = std.Random.DefaultPrng.init(0x0b);
+    const random = prng.random();
+    var stream: [600]u8 = undefined;
+    for (&stream, 0..) |*byte, i| byte.* = @truncate(i *% 31);
+    for (0..300) |_| {
+        var buffer: CryptoBuffer = .{};
+        defer buffer.clear(test_allocator);
+        var held = [_]bool{false} ** stream.len;
+        var read: usize = 0;
+        while (read < stream.len) {
+            const start = random.uintLessThan(usize, stream.len);
+            const len = random.uintAtMost(usize, @min(40, stream.len - start));
+            try buffer.add(start, stream[start..][0..len], test_allocator);
+            @memset(held[start..][0..len], true);
+            // Sorted, and no fragment inside another: lookups rely on it.
+            for (buffer.fragments.items[1..], buffer.fragments.items[0 .. buffer.count - 1]) |next, previous| {
+                try testing.expect(previous.offset < next.offset);
+                try testing.expect(previous.offset + previous.data.len < next.offset + next.data.len);
+            }
+            const ready = buffer.getContiguous(read) orelse continue;
+            for (ready) |fragment| {
+                try testing.expectEqualSlices(u8, stream[read..][0..fragment.data.len], fragment.data);
+                read += fragment.data.len;
+            }
+            buffer.removeProcessed(ready.len, test_allocator);
+            if (read < stream.len) try testing.expect(!held[read]);
+            if (buffer.count == 0) try testing.expectEqual(@as(usize, 0), buffer.bytes);
+        }
+    }
 }
 
 test "boundary: CryptoBuffer empty data" {
