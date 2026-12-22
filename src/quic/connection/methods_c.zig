@@ -455,7 +455,7 @@ pub fn bind(comptime Connection: type) type {
 
         /// Replace the provisional limits. An omitted one is 0 (RFC 9000
         /// §18.2). Caller holds Connection.mu.
-        fn applyPeerLimits(self: *Connection, params: *const tparams.TransportParams) void {
+        fn applyPeerLimits(self: *Connection, params: *const tparams.TransportParams) !void {
             self.peer_max_data = params.initial_max_data orelse 0;
             self.peer_max_streams_bidi = params.initial_max_streams_bidi orelse 0;
             self.peer_max_streams_uni = params.initial_max_streams_uni orelse 0;
@@ -467,6 +467,9 @@ pub fn bind(comptime Connection: type) type {
             var it = self.stream_txs.iterator();
             while (it.next()) |entry| {
                 entry.value_ptr.peer_max_stream_data = self.initialPeerStreamLimit(entry.key_ptr.*);
+                // The application learns when it can use a held stream. The
+                // entry exists, so this does not invalidate the iterator.
+                if (self.exceedsPeerStreamCount(entry.key_ptr.*)) try self.waitForCredit(entry.key_ptr.*, .data);
             }
         }
 
@@ -527,7 +530,7 @@ pub fn bind(comptime Connection: type) type {
             if (tp_dec.stateless_reset_token) |token| {
                 try self.reset_tokens.append(self.allocator.*, .{ .sequence = 0, .token = token });
             }
-            applyPeerLimits(self, &tp_dec);
+            try applyPeerLimits(self, &tp_dec);
             if (tp_dec.ack_delay_exponent) |v| {
                 if (v <= 20) self.ack_delay_exponent = @intCast(v); // cap defensively
             }

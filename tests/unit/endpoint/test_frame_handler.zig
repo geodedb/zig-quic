@@ -42,6 +42,14 @@ fn createTestConnection() !*conn_mod.Connection {
     conn.incoming_stream_queue = std.ArrayList(u64).empty; // CRITICAL: needed for pushStreamFrame
     conn.pending_fc_streams = std.ArrayList(u64).empty;
     conn.writable_streams = std.ArrayList(u64).empty;
+    conn.blocked_streams = std.ArrayList(u64).empty;
+    // The MAX_ handlers take Connection.mu and wake waiting streams.
+    conn.mu_endpoint_waiters = .init(0);
+    conn.stream_send_state = .Ready;
+    conn.stream_send_aborted = false;
+    conn.stream_send_fin_sent = false;
+    conn.stream_send_off = 0;
+    conn.conn_send_off = 0;
     conn.stream_recv_aborted = false; // CRITICAL: needed for pushStreamFrame
     conn.peer_initial_scid = .{ .len = 0 };
     // Receive-side flow-control fields: pushStreamFrame now enforces RFC 9000
@@ -131,6 +139,7 @@ fn destroyTestConnection(conn: *conn_mod.Connection) void {
     conn.incoming_stream_queue.deinit(test_allocator);
     conn.pending_fc_streams.deinit(test_allocator);
     conn.writable_streams.deinit(test_allocator);
+    conn.blocked_streams.deinit(test_allocator);
     conn.rec.deinit();
     test_allocator.destroy(conn);
 }

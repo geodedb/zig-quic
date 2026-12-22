@@ -20,67 +20,17 @@ const Connection = support.api.Connection;
 const Pair = support.Pair;
 const nowMs = support.nowMs;
 const skipUnsupported = support.skipUnsupported;
-
-const bidi_local: u64 = 64 * 1024;
-const bidi_remote: u64 = 16 * 1024;
-const uni: u64 = 4 * 1024;
-const unequal = tp.TransportParams{
-    .initial_max_data = 1 << 20,
-    .initial_max_stream_data_bidi_local = bidi_local,
-    .initial_max_stream_data_bidi_remote = bidi_remote,
-    .initial_max_stream_data_uni = uni,
-    .initial_max_streams_bidi = 10,
-    .initial_max_streams_uni = 10,
-};
-
-fn newPair(client_datagram: bool, server_datagram: bool) Pair {
-    return .{
-        .server_cfg = .{
-            .alpn = &support.alpn,
-            .inline_server_cert_der = test_certs.server_cert_der,
-            .inline_server_priv_p256 = test_certs.server_key_der,
-            .enable_datagram = server_datagram,
-        },
-        .client_cfg = .{
-            .alpn = &support.alpn,
-            // Identity is not the subject; tests/test_peer_authentication.zig covers it.
-            .allow_insecure = true,
-            .enable_datagram = client_datagram,
-        },
-    };
-}
-
-fn finishHandshake(pair: *Pair) !void {
-    const deadline = nowMs() + support.exchange_timeout_ms;
-    while (nowMs() < deadline) {
-        try pair.poll();
-        if (pair.accepted != null and pair.conn.handshake_done_seen) return;
-    }
-    return error.HandshakeTimeout;
-}
-
-/// Apply `params`, followed by the already encoded `extra`, as if the peer of
-/// `conn` had sent them in the handshake.
-fn applyAsPeer(conn: *Connection, params: tp.TransportParams, extra: []const u8) !void {
-    var scid = conn.peer_initial_scid;
-    var p = params;
-    p.initial_source_connection_id = scid.bytes[0..scid.len];
-    // Required after a Retry (RFC 9000 §7.3).
-    if (conn.retry_received) p.retry_source_connection_id = scid.bytes[0..scid.len];
-    const head = try p.encode(testing.allocator);
-    defer testing.allocator.free(head);
-    const encoded = try std.mem.concat(testing.allocator, u8, &.{ head, extra });
-    defer testing.allocator.free(encoded);
-    conn.transport_params_applied = false;
-    try conn.applyPeerTransportParameters(encoded);
-}
-
-/// max_datagram_frame_size (0x20, RFC 9221 §3) as a four-byte varint.
-fn datagramParameter(size: u30) [6]u8 {
-    var out = [_]u8{ 0x20, 4, 0, 0, 0, 0 };
-    std.mem.writeInt(u32, out[2..6], @as(u32, 0x8000_0000) | size, .big);
-    return out;
-}
+const limits = @import("peer_limits_support.zig");
+const bidi_local = limits.bidi_local;
+const bidi_remote = limits.bidi_remote;
+const uni = limits.uni;
+const unequal = limits.unequal;
+const newPair = limits.newPair;
+const finishHandshake = limits.finishHandshake;
+const applyAsPeer = limits.applyAsPeer;
+const datagramParameter = limits.datagramParameter;
+const enforceStreamLimit = limits.enforceStreamLimit;
+const sendFrames = limits.sendFrames;
 
 /// The value of parameter `id`. Every id and length used here is below 64, so
 /// each is one byte.
@@ -93,15 +43,6 @@ fn parameter(encoded: []const u8, id: u8) ?[]const u8 {
         i += 2 + len;
     }
     return null;
-}
-
-/// Make `receiver` hold its peer to `limit` on stream `id`, as an endpoint
-/// that advertised this limit does.
-fn enforceStreamLimit(receiver: *Connection, id: u64, limit: u64) void {
-    const rx = receiver.ensureStreamRx(id);
-    rx.local_max_stream_data = limit;
-    rx.last_sent_max_stream_data = limit;
-    rx.initial_window_size = limit;
 }
 
 /// Write to `id` until flow control stops the sender, then check that exactly
@@ -217,17 +158,6 @@ test "streams opened before the handshake get the limits it brings" {
     const deadline = nowMs() + support.exchange_timeout_ms;
     while (nowMs() < deadline and pair.conn.peer_max_streams_bidi < 3) try pair.poll();
     try expectStopsAt(&pair, pair.conn, server, beyond, bidi_remote);
-}
-
-/// Send `frames` from `conn` in one 1-RTT packet.
-fn sendFrames(conn: *Connection, frames: []const frame.Frame) !void {
-    var buf: [128]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    for (frames) |f| _ = try f.write(&w);
-    const io = std.Io.Threaded.global_single_threaded.io();
-    conn.mu.lockUncancelable(io);
-    defer conn.mu.unlock(io);
-    conn.sendControlFrames(buf[0..w.end]);
 }
 
 test "an omitted limit is zero until a MAX_ frame arrives" {
@@ -371,6 +301,46 @@ test "sendDatagram refuses a frame that the peer or the path does not take" {
         try testing.expectEqualSlices(u8, want, buf[0..try server.popDatagram(&buf)]);
     }
     try testing.expect(!server.closed);
+}
+
+test "maxDatagramPayload is exactly what sendDatagram takes" {
+    try skipUnsupported();
+    var pair = newPair(false, true);
+    try pair.start();
+    defer pair.stop();
+    const conn = pair.conn;
+    try testing.expectEqual(@as(usize, 0), support.api.maxDatagramPayload(conn));
+    try finishHandshake(&pair);
+    // The server did not get the extension from this client.
+    try testing.expectEqual(@as(usize, 0), support.api.maxDatagramPayload(pair.accepted.?));
+    pair.client.test_capture_enabled = true;
+
+    const data = [_]u8{0xd5} ** 3000;
+    var sent: std.ArrayList(limits.Sent) = .empty;
+    defer sent.deinit(testing.allocator);
+    // The limit counts one byte of type and one or two of length. From 64
+    // bytes of data on, the length takes two.
+    const cases = [_][2]u30{ .{ 2, 0 }, .{ 3, 1 }, .{ 10, 8 }, .{ 65, 63 }, .{ 66, 63 }, .{ 67, 64 }, .{ 1000, 997 }, .{ 65535, 0 } };
+    for (cases) |case| {
+        errdefer std.debug.print("peer limit {d}\n", .{case[0]});
+        try applyAsPeer(conn, unequal, &datagramParameter(case[0]));
+        const max = support.api.maxDatagramPayload(conn);
+        // The last case is limited by the packet size alone.
+        if (case[0] == 65535) try testing.expect(max > 1100 and max < 1350) else try testing.expectEqual(@as(usize, case[1]), max);
+        try testing.expectError(error.DatagramTooLarge, conn.sendDatagram(data[0 .. max + 1]));
+        try conn.sendDatagram(data[0..max]);
+        sent.clearRetainingCapacity();
+        try limits.takeSent(&pair.client, conn, &sent);
+        try testing.expectEqual(@as(usize, 1), sent.items.len);
+        try testing.expectEqual(limits.Sent{ .kind = .datagram, .value = max }, sent.items[0]);
+    }
+    // One byte has no room for the length, so not even an empty one fits.
+    try applyAsPeer(conn, unequal, &datagramParameter(1));
+    try testing.expectEqual(@as(usize, 0), support.api.maxDatagramPayload(conn));
+    try testing.expectError(error.DatagramTooLarge, conn.sendDatagram(""));
+    try applyAsPeer(conn, unequal, "");
+    try testing.expectEqual(@as(usize, 0), support.api.maxDatagramPayload(conn));
+    try testing.expectError(error.DatagramNotSupported, conn.sendDatagram(""));
 }
 
 /// The error code of the CONNECTION_CLOSE among the 1-RTT packets that

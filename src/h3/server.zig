@@ -32,24 +32,41 @@ pub const H3Server = struct {
         };
     }
 
+    /// The control stream and the QPACK encoder and decoder streams (RFC 9114
+    /// §6.2.1, RFC 9204 §4.2). A client should leave credit for them but may
+    /// not, so each is opened and written as credit arrives.
+    const OwnStreams = struct {
+        streams: [3]OwnStream = .{
+            // Stream type 0x00, then a SETTINGS frame (0x04) of length 0.
+            .{ .data = &.{ 0x00, 0x04, 0x00 } },
+            .{ .data = &.{0x02} },
+            .{ .data = &.{0x03} },
+        },
+
+        const OwnStream = struct { data: []const u8, id: ?u64 = null };
+
+        /// Send what the client's limits allow now. Never waits.
+        fn advance(self: *OwnStreams, conn: *api.QuicConnection) !void {
+            for (&self.streams) |*s| {
+                if (s.data.len == 0) continue;
+                const id = s.id orelse api.openUni(conn) catch |err| switch (err) {
+                    error.OutOfStreams => return,
+                    else => return err,
+                };
+                s.id = id;
+                const n = api.writeStream(conn, id, s.data, false) catch |err| blk: {
+                    if (!isRetryableTransportError(err)) return err;
+                    break :blk 0;
+                };
+                s.data = s.data[n..];
+            }
+        }
+    };
+
     /// Serve a single QUIC connection: send control streams and respond once per bidi request.
     pub fn serveConnection(self: *H3Server, ep: *api.QuicEndpoint, conn: *api.QuicConnection) !void {
-        // Control stream
-        const ctrl = try api.openUni(conn);
-        var ctrl_buf: [24]u8 = undefined;
-        var i: usize = 0;
-        i += encodeVarint(0x00, ctrl_buf[i..]); // uni stream type: control
-        i += encodeVarint(0x04, ctrl_buf[i..]); // SETTINGS
-        i += encodeVarint(0, ctrl_buf[i..]); // len=0
-        try writeAll(ep, conn, ctrl, ctrl_buf[0..i]);
-        // QPACK encoder/decoder streams
-        const enc_sid = try api.openUni(conn);
-        var enc_type: [1]u8 = .{0};
-        try writeAll(ep, conn, enc_sid, enc_type[0..encodeVarint(0x02, enc_type[0..])]);
-
-        const dec_sid = try api.openUni(conn);
-        var dec_type: [1]u8 = .{0};
-        try writeAll(ep, conn, dec_sid, dec_type[0..encodeVarint(0x03, dec_type[0..])]);
+        var own = OwnStreams{};
+        try own.advance(conn);
         api.flush(ep, 5);
         // Event loop: serve each bidi request once
         var tmp: [4096]u8 = undefined;
@@ -71,6 +88,7 @@ pub const H3Server = struct {
             // QUIC-H3-003: Use pollReady to detect connection-level events.
             const ready = api.pollReady(conn);
             if (ready.connection_closed) break;
+            try own.advance(conn);
 
             // QUIC-H3-002: Drain any queued datagrams (echo back to peer).
             if (ready.has_datagram) {

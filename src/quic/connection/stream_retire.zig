@@ -120,7 +120,10 @@ pub fn bind(comptime Connection: type) type {
                     rx.deinit(self.allocator);
                 }
             }
-            if (self.stream_txs_init) _ = self.stream_txs.remove(id);
+            if (self.stream_txs_init) {
+                self.forgetWaitingStream(id);
+                _ = self.stream_txs.remove(id);
+            }
             if (!had_state) return;
             self.streams_retired +%= 1;
             if (!self.isPeerInitiatedStream(id)) return;

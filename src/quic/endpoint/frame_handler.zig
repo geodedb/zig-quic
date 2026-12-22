@@ -389,6 +389,15 @@ pub fn handleMaxStreamData(
     ctx: *FrameContext,
     m: frame.MaxStreamData,
 ) FrameResult {
+    // Application threads use the same limits, maps and lists.
+    ctx.conn.lockForEndpoint();
+    const valid = applyMaxStreamData(ctx, m);
+    ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    return if (valid) .{ .saw_ack_eliciting = true } else closeStreamStateError(ctx);
+}
+
+/// False if we cannot send on the stream. Caller holds Connection.mu.
+fn applyMaxStreamData(ctx: *FrameContext, m: frame.MaxStreamData) bool {
     // Stream 0 uses dedicated flow-control state in Connection.peer_max_stream_data.
     // Keep this in sync so legacy stream-0 senders can make forward progress.
     if (m.stream_id == 0) {
@@ -406,7 +415,7 @@ pub fn handleMaxStreamData(
     // Check if stream_txs is initialized before accessing
     if (!ctx.conn.stream_txs_init) {
         logger.debugPrint("[FC-TX] Received MAX_STREAM_DATA(stream={}, max={}) but stream_txs not initialized\n", .{ m.stream_id, m.max });
-        return .{ .saw_ack_eliciting = true };
+        return true;
     }
     if (ctx.conn.stream_txs.getPtr(m.stream_id)) |tx| {
         if (m.max > tx.peer_max_stream_data) {
@@ -414,11 +423,10 @@ pub fn handleMaxStreamData(
             tx.peer_max_stream_data = m.max;
             logger.debugPrint("[FC-TX] Received MAX_STREAM_DATA(stream={}, max={}) increased window from {}\n", .{ m.stream_id, m.max, old_max });
             // QUIC-H3-004: If the stream was blocked at the old limit, it is now writable.
-            if (tx.off >= old_max and tx.off < m.max) {
-                ctx.conn.writable_streams.append(ctx.allocator.*, m.stream_id) catch |err| {
-                    logger.err("writable_streams.append failed (OOM): {s}", .{@errorName(err)});
-                };
-            }
+            if (tx.off >= old_max) ctx.conn.waitForCredit(m.stream_id, .data) catch |err| {
+                logger.err("stream {d} cannot wait for credit: {s}", .{ m.stream_id, @errorName(err) });
+            };
+            ctx.conn.wakeStream(m.stream_id);
         } else {
             logger.debugPrint("[FC-TX] Received MAX_STREAM_DATA(stream={}, max={}) ignored (current={})\n", .{ m.stream_id, m.max, tx.peer_max_stream_data });
         }
@@ -427,16 +435,16 @@ pub fn handleMaxStreamData(
         // send on. A frame for a peer-initiated unidirectional stream (which is
         // receive-only for us) is a STREAM_STATE_ERROR.
         if (isPeerInitiatedUniStream(ctx.conn, m.stream_id)) {
-            return closeStreamStateError(ctx);
+            return false;
         }
         // Credit for a retired stream is moot; do not recreate its state
         // (SONNY-6478).
-        if (ctx.conn.isStreamRetired(m.stream_id)) return .{ .saw_ack_eliciting = true };
+        if (ctx.conn.isStreamRetired(m.stream_id)) return true;
         // QC-05: bound pre-created TX state so a peer cannot grow stream_txs
         // without limit by advertising windows for streams we will never open.
         if (ctx.conn.stream_txs.count() >= max_pre_created_stream_tx) {
             logger.debugPrint("[FC-TX] stream_txs at cap ({}); ignoring MAX_STREAM_DATA for stream {}\n", .{ max_pre_created_stream_tx, m.stream_id });
-            return .{ .saw_ack_eliciting = true };
+            return true;
         }
         // Stream not yet created on our side - store for when it is created
         // Create TX state entry with the advertised limit
@@ -447,7 +455,7 @@ pub fn handleMaxStreamData(
             logger.debugPrint("[FC-TX] Failed to create TX state for stream {}\n", .{m.stream_id});
         };
     }
-    return .{ .saw_ack_eliciting = true };
+    return true;
 }
 
 /// Handle MAX_DATA frame (RFC 9000 §19.9).
@@ -459,15 +467,32 @@ pub fn handleMaxData(
     ctx: *FrameContext,
     md: frame.MaxData,
 ) FrameResult {
+    // Under Connection.mu: writers read the limit, and wait for it.
+    ctx.conn.lockForEndpoint();
+    defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
     // PHASE 57 PART 11: Only update if new limit is greater (RFC 9000 §4.1)
     if (md.max > ctx.conn.peer_max_data) {
         const old_max = ctx.conn.peer_max_data;
         ctx.conn.peer_max_data = md.max;
+        ctx.conn.wakeStreams();
         logger.debugPrint("[FC-CONN] Received MAX_DATA(max={}) increased from {}\n", .{ md.max, old_max });
     } else {
         logger.debugPrint("[FC-CONN] Received MAX_DATA(max={}) ignored (current={})\n", .{ md.max, ctx.conn.peer_max_data });
     }
     return .{ .saw_ack_eliciting = true };
+}
+
+/// Raise one of the peer's stream limits. If streams were held beyond it, wake
+/// the application and send the flow control that waited for them.
+fn raiseStreamLimit(conn: *conn_mod.Connection, limit: *u64, opened: *const u64, max: u64) void {
+    conn.lockForEndpoint();
+    defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    if (max <= limit.*) return;
+    const held = opened.* > limit.*;
+    limit.* = max;
+    if (!held) return;
+    conn.wakeStreams();
+    conn.advertiseInitialFlowControl();
 }
 
 /// Handle MAX_STREAMS (bidi) frame (RFC 9000 §19.11).
@@ -484,7 +509,7 @@ pub fn handleMaxStreamsBidi(
     if (msb.max > max_streams_limit) {
         return closeFrameEncodingError(ctx);
     }
-    if (msb.max > ctx.conn.peer_max_streams_bidi) ctx.conn.peer_max_streams_bidi = msb.max;
+    raiseStreamLimit(ctx.conn, &ctx.conn.peer_max_streams_bidi, &ctx.conn.opened_bidi, msb.max);
     return .{ .saw_ack_eliciting = true };
 }
 
@@ -502,7 +527,7 @@ pub fn handleMaxStreamsUni(
     if (msu.max > max_streams_limit) {
         return closeFrameEncodingError(ctx);
     }
-    if (msu.max > ctx.conn.peer_max_streams_uni) ctx.conn.peer_max_streams_uni = msu.max;
+    raiseStreamLimit(ctx.conn, &ctx.conn.peer_max_streams_uni, &ctx.conn.opened_uni, msu.max);
     return .{ .saw_ack_eliciting = true };
 }
 

@@ -115,6 +115,7 @@ pub const readStream = api.readStream;
 pub const isStreamFinished = api.isStreamFinished;
 pub const closeStream = api.closeStream;
 pub const sendDatagram = api.sendDatagram;
+pub const maxDatagramPayload = api.maxDatagramPayload;
 pub const recvDatagram = api.recvDatagram;
 pub const getNegotiatedAlpn = api.getNegotiatedAlpn;
 pub const getPeerTransportParams = api.getPeerTransportParams;

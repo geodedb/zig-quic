@@ -331,6 +331,16 @@ pub const StreamTx = struct {
     /// retransmission and not yet acknowledged. With the FIN sent, zero means
     /// the peer has everything: RFC 9000 §3.1 "Data Recvd" (SONNY-6478).
     retx_outstanding: u32 = 0,
+    /// What the stream waits for; see connection/writable.zig.
+    wait: enum {
+        none,
+        /// MAX_STREAMS, before any frame may name the stream.
+        stream_limit,
+        /// Credit to send data.
+        data,
+        /// In `writable_streams`, until the application takes it.
+        reported,
+    } = .none,
 
     /// RFC 9000 §3.1: the send side needs no more state once all data and
     /// the FIN are acknowledged ("Data Recvd") or the stream was reset.

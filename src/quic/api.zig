@@ -308,6 +308,15 @@ pub fn sendDatagram(conn: *Connection, data: []const u8) !usize {
     return data.len;
 }
 
+/// The largest payload `sendDatagram` takes on this connection now.
+///
+/// 0 if the peer does not support DATAGRAM (RFC 9221 §3) or the handshake is
+/// not complete. The value can change with the path MTU, so query it again
+/// after `error.DatagramTooLarge`.
+pub fn maxDatagramPayload(conn: *Connection) usize {
+    return conn.maxDatagramPayload();
+}
+
 /// Receive a pending DATAGRAM frame into `buf`, returning the payload length.
 ///
 /// Per RFC 9221 §5, DATAGRAM reception is unreliable and unordered. The helper
@@ -358,9 +367,12 @@ pub fn pollReady(conn: *const Connection) ReadinessFlags {
 
 /// Check whether any streams became writable after flow-control unblock.
 ///
-/// QUIC-H3-004: MAX_STREAM_DATA / MAX_DATA receipt may unblock previously
-/// stalled streams. This helper lets callers detect that without scanning
-/// the full stream map.
+/// QUIC-H3-004: MAX_STREAM_DATA, MAX_DATA and MAX_STREAMS may unblock streams
+/// on which a call failed with `error.FlowControlBlocked` or a write used up
+/// the credit, and streams opened before the handshake beyond the limit the
+/// peer then set. This helper lets callers detect that without scanning the
+/// full stream map. It says nothing about `openStream` after
+/// `error.OutOfStreams`: that stream does not exist yet, so try again.
 pub fn hasWritableStreams(conn: *const Connection) bool {
     return conn.writable_streams.items.len > 0;
 }
@@ -372,8 +384,10 @@ pub fn hasWritableStreams(conn: *const Connection) bool {
 /// actual flow-control headroom before writing.
 /// Uses swapRemove for O(1) dequeue — writable stream notification order is not guaranteed.
 pub fn popWritableStream(conn: *Connection) ?QuicStreamId {
-    if (conn.writable_streams.items.len == 0) return null;
-    return conn.writable_streams.swapRemove(0);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
+    return conn.popWritableStream();
 }
 
 /// Allocate a new stream, optionally bidirectional.

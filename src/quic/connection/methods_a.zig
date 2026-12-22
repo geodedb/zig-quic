@@ -1333,6 +1333,11 @@ pub fn bind(comptime Connection: type) type {
             self.zero_rtt_accepted = true;
         }
 
+        /// Start another packet once this many bytes of flow-control frames are
+        /// collected: with the frames that can still follow (17 + 3 * 9 bytes)
+        /// and the packet overhead they fit in the 1200 bytes every path carries.
+        const max_control_payload = 1024;
+
         /// Mark initial flow-control limits for transmission (sets flags so MAX_* frames are sent).
         pub fn advertiseInitialFlowControl(self: *Connection) void {
             if (!self.hasConfirmedAppTxKeys()) return;
@@ -1349,6 +1354,9 @@ pub fn bind(comptime Connection: type) type {
                 while (it.next()) |entry| {
                     const stream_id = entry.key_ptr.*;
                     const stream_rx = entry.value_ptr;
+                    // Held until MAX_STREAMS allows it (RFC 9000 §4.6); its
+                    // handler calls this again.
+                    if (self.exceedsPeerStreamCount(stream_id)) continue;
 
                     // Calculate the increase amount
                     const increase = stream_rx.local_max_stream_data -| stream_rx.last_sent_max_stream_data;
@@ -1372,6 +1380,10 @@ pub fn bind(comptime Connection: type) type {
                         _ = (frame.Frame{ .max_stream_data = .{ .stream_id = stream_id, .max = stream_rx.local_max_stream_data } }).write(w) catch 0;
                         stream_rx.last_sent_max_stream_data = stream_rx.local_max_stream_data;
                         wrote = true;
+                        if (frames.items.len >= max_control_payload) {
+                            sendControlFrames(self, frames.items);
+                            frames.clearRetainingCapacity();
+                        }
                         logger.debugPrint("[PHASE 46] Sending MAX_STREAM_DATA for stream {}: max={} (increase={}, threshold={})\n", .{ stream_id, stream_rx.local_max_stream_data, increase, effective_threshold });
                     }
                 }
@@ -1394,7 +1406,7 @@ pub fn bind(comptime Connection: type) type {
                 _ = (frame.Frame{ .max_streams_uni = .{ .max = self.local_max_streams_uni } }).write(w) catch 0;
                 self.last_sent_max_streams_uni = self.local_max_streams_uni;
             }
-            sendControlFrames(self, frames.items);
+            if (frames.items.len > 0) sendControlFrames(self, frames.items);
         }
     };
 }

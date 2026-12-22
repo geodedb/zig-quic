@@ -10,7 +10,6 @@ const builtin = @import("builtin");
 const crypto_utils = @import("crypto_utils.zig");
 const stream_mod = @import("stream.zig");
 const key_update = @import("quic_key_update");
-const varint = @import("quic_varint");
 
 /// Compile-time toggle for verbose method-level tracing in connection helpers.
 /// Set to `true` and rebuild (`zig build`) to emit detailed debug prints via
@@ -536,18 +535,37 @@ pub fn bind(comptime Connection: type) type {
             // (ACK range membership), so the map stays bounded by unacked data.
         }
 
-        /// Whether a DATAGRAM frame with `len` bytes of data may be sent: the
-        /// peer must have advertised the extension, and the whole frame must
-        /// fit its limit (RFC 9221 §3) and one packet on this path. DATAGRAM
-        /// frames cannot be fragmented (§5).
+        /// Largest DATAGRAM frame the peer and this path take, 0 if the peer
+        /// did not advertise the extension (RFC 9221 §3). DATAGRAM frames
+        /// cannot be fragmented (§5).
+        fn maxDatagramFrame(self: *const Connection) usize {
+            return @intCast(@min(self.peer_max_datagram_frame_size, maxStreamPayload(self)));
+        }
+
+        /// The data that fits in a DATAGRAM frame of `max_frame` bytes, after
+        /// the type and a length of one byte (up to 63) or two. A frame fits in
+        /// a packet, so the length never takes more.
+        fn datagramRoom(max_frame: usize) usize {
+            const room = max_frame -| 2;
+            return if (room <= 63) room else @max(63, room - 1);
+        }
+
+        /// Whether a DATAGRAM frame with `len` bytes of data may be sent.
         pub fn checkDatagramSize(self: *const Connection, len: usize) error{ DatagramNotSupported, DatagramTooLarge }!void {
-            if (self.peer_max_datagram_frame_size == 0) return error.DatagramNotSupported;
-            const max_frame = @min(self.peer_max_datagram_frame_size, maxStreamPayload(self));
-            if (len >= max_frame) return error.DatagramTooLarge;
-            var length_buf: [8]u8 = undefined;
-            // Cannot fail: `len` is below the size of a packet.
-            const length_len = varint.encode(len, &length_buf) catch return error.DatagramTooLarge;
-            if (1 + length_len + len > max_frame) return error.DatagramTooLarge;
+            const max_frame = maxDatagramFrame(self);
+            if (max_frame == 0) return error.DatagramNotSupported;
+            // Not even an empty DATAGRAM fits in one byte.
+            if (max_frame < 2 or len > datagramRoom(max_frame)) return error.DatagramTooLarge;
+        }
+
+        /// The most data `sendDatagram` takes now; 0 if the peer does not
+        /// support DATAGRAM or the connection cannot send application data.
+        pub fn maxDatagramPayload(self: *Connection) usize {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.closed or !self.hasConfirmedAppTxKeys()) return 0;
+            return datagramRoom(maxDatagramFrame(self));
         }
 
         /// Send `data` in a DATAGRAM frame, whole or not at all.
@@ -788,7 +806,7 @@ pub fn bind(comptime Connection: type) type {
                 trace("DEBUG writeStream: No confirmed app TX keys yet\n", .{});
                 return 0;
             }
-            if (self.exceedsPeerStreamCount(id)) return error.FlowControlBlocked;
+            try self.requirePeerStreamCredit(id);
             const tx = self.app_tx_keys.?;
             // Allow zero-length writes ONLY if fin=true (FIN-only frame)
             if (data.len == 0 and !fin) return 0;
@@ -820,6 +838,7 @@ pub fn bind(comptime Connection: type) type {
                     _ = (frame.Frame{ .stream_data_blocked = .{ .stream_id = id, .limit = peer_stream_limit } }).write(w1) catch 0;
                     self.sendControlFrames(fbs1.getWritten());
                 }
+                try self.waitForCredit(id, .data);
                 return error.FlowControlBlocked;
             }
             // Enforce connection-level MAX_DATA
@@ -838,6 +857,7 @@ pub fn bind(comptime Connection: type) type {
                     _ = (frame.Frame{ .data_blocked = .{ .limit = peer_conn_limit } }).write(w2) catch 0;
                     self.sendControlFrames(fbs2.getWritten());
                 }
+                try self.waitForCredit(id, .data);
                 return error.FlowControlBlocked;
             }
             const window_left_stream: u64 = peer_stream_limit - cur_off;
@@ -874,6 +894,9 @@ pub fn bind(comptime Connection: type) type {
                 localhost_cwnd_exempt,
                 if (bytes_in_flight < cwnd) cwnd - bytes_in_flight else 0,
             });
+
+            // This write uses up the credit: report the stream when there is more.
+            if (to_send == window_left) try self.waitForCredit(id, .data);
 
             var frame_storage: [2048]u8 = undefined;
             var frame_stream = @import("compat").fixedBufWriter(&frame_storage);
@@ -1053,7 +1076,7 @@ pub fn bind(comptime Connection: type) type {
                 try st.canWrite();
             }
             if (!self.hasConfirmedAppTxKeys()) return error.KeysNotReady;
-            if (self.exceedsPeerStreamCount(id)) return error.FlowControlBlocked;
+            try self.requirePeerStreamCredit(id);
             const tx = self.app_tx_keys.?;
             var frame_buf: [64]u8 = undefined;
             var frame_w: std.Io.Writer = .fixed(&frame_buf);
@@ -1111,6 +1134,8 @@ pub fn bind(comptime Connection: type) type {
                 try st.canWrite();
             }
             if (!self.hasConfirmedAppTxKeys()) return error.KeysNotReady;
+            // Like closeStream; the stream stays open and can be reset later.
+            try self.requirePeerStreamCredit(id);
             const tx = self.app_tx_keys.?;
             // Mark stream as aborted
             if (id == 0) {
@@ -1167,6 +1192,9 @@ pub fn bind(comptime Connection: type) type {
             // RFC 9000 §19.5: STOP_SENDING for a receive-only stream is
             // STREAM_STATE_ERROR (SONNY-6486).
             if (self.isPeerInitiatedStream(stream_id) and (stream_id & 0x2) != 0) return error.StreamStateError;
+            // The same goes for a stream we have not told the peer about. A
+            // RESET_STREAM would exceed the peer's stream limit (§4.6).
+            if (self.exceedsPeerStreamCount(stream_id)) return error.StreamStateError;
             // Mark stream as aborted for sending further STREAM frames
             if (stream_id == 0) {
                 if (!self.stream_send_state.canWrite()) return error.StreamStopped;

@@ -272,6 +272,8 @@ pub fn bind(comptime Connection: type) type {
             if (!self.streams_rx_init) return;
             const rx = self.streams_rx.getPtr(stream_id) orelse return;
             if (rx.state != .Recv or rx.local_max_stream_data <= limit) return;
+            // The peer cannot know this stream yet and must not see its ID.
+            if (self.exceedsPeerStreamCount(stream_id)) return;
             var buf: [32]u8 = undefined;
             var w: std.Io.Writer = .fixed(&buf);
             _ = (frame.Frame{ .max_stream_data = .{ .stream_id = stream_id, .max = rx.local_max_stream_data } }).write(&w) catch return;

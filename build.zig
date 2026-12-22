@@ -3145,6 +3145,21 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-transport-params", "Verify that the peer's transport parameters limit what is sent").dependOn(&run_peer_tp.step);
     if (filter == null) test_step.dependOn(&run_peer_tp.step);
 
+    const stream_limit_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_stream_limits.zig", target, optimize);
+    stream_limit_tests.root_module.addImport("quic_api", quic_api_mod);
+    stream_limit_tests.root_module.addImport("quic_config", quic_config_mod);
+    stream_limit_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    stream_limit_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    stream_limit_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    stream_limit_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    stream_limit_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    stream_limit_tests.root_module.addImport("h3_server", h3_server_mod);
+    stream_limit_tests.root_module.addImport("test_certs", test_certs_mod);
+    stream_limit_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_stream_limits = b.addRunArtifact(stream_limit_tests);
+    b.step("test-peer-stream-limits", "Verify that no frame names a stream beyond the peer's limit and that credit wakes the application").dependOn(&run_stream_limits.step);
+    if (filter == null) test_step.dependOn(&run_stream_limits.step);
+
     const handshake_order_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order.zig", target, optimize);
     handshake_order_tests.root_module.addImport("quic_api", quic_api_mod);
     handshake_order_tests.root_module.addImport("quic_config", quic_config_mod);

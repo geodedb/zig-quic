@@ -777,8 +777,10 @@ pub const Connection = struct {
     endpoint_destroying: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     // Streams needing MAX_STREAM_DATA emission; avoids full-map scans on ACK assembly.
     pending_fc_streams: std.ArrayList(u64) = .empty,
-    // QUIC-H3-004: Streams that became writable after MAX_STREAM_DATA/MAX_DATA unblocked them.
+    // QUIC-H3-004: Streams that became writable after MAX_STREAM_DATA, MAX_DATA or MAX_STREAMS
+    // unblocked them, and those that still wait (connection/writable.zig).
     writable_streams: std.ArrayList(u64) = .empty,
+    blocked_streams: std.ArrayList(u64) = .empty,
     // Track highest peer-initiated stream ID seen (for each type)
     highest_peer_bidi_stream: ?u64 = null,
     highest_peer_uni_stream: ?u64 = null,
@@ -1130,6 +1132,9 @@ pub const Connection = struct {
     /// Mark stream for deferred MAX_STREAM_DATA emission without scanning all streams.
     pub fn markStreamFlowControlDirty(self: *Connection, stream_id: u64) void {
         if (!self.streams_rx_init) return;
+        // The peer must not see this ID yet; advertiseInitialFlowControl sends
+        // the limit once MAX_STREAMS allows the stream.
+        if (self.exceedsPeerStreamCount(stream_id)) return;
         if (self.streams_rx.getPtr(stream_id)) |stream| {
             if (stream.fc_dirty) return;
             stream.fc_dirty = true;
@@ -1300,6 +1305,7 @@ pub const Connection = struct {
         self.endpoint_destroying = std.atomic.Value(bool).init(false);
         self.pending_fc_streams = .empty;
         self.writable_streams = .empty;
+        self.blocked_streams = .empty;
         self.highest_peer_bidi_stream = null;
         self.highest_peer_uni_stream = null;
         self.stream_recv_fin = false;
@@ -1649,6 +1655,7 @@ pub const Connection = struct {
         if (self.incoming_stream_queue.capacity != 0) self.incoming_stream_queue.deinit(self.allocator.*);
         if (self.pending_fc_streams.capacity != 0) self.pending_fc_streams.deinit(self.allocator.*);
         if (self.writable_streams.capacity != 0) self.writable_streams.deinit(self.allocator.*);
+        if (self.blocked_streams.capacity != 0) self.blocked_streams.deinit(self.allocator.*);
         // Free reset tokens / initial token buffers once (previous code double-deinited)
         if (self.reset_tokens.capacity != 0) self.reset_tokens.deinit(self.allocator.*);
         if (self.initial_token.capacity != 0) self.initial_token.deinit(self.allocator.*);
@@ -2285,6 +2292,7 @@ pub const Connection = struct {
     const methods_b = @import("connection/methods_b.zig").bind(@This());
     const methods_c = @import("connection/methods_c.zig").bind(@This());
     const methods_retire = @import("connection/stream_retire.zig").bind(@This());
+    const methods_writable = @import("connection/writable.zig").bind(@This());
     const methods_ctrl = ctrl_retx_mod.bind(@This());
     const methods_crypto = crypto_retx.bind(@This());
 
@@ -2339,6 +2347,7 @@ pub const Connection = struct {
     pub const maybeEmitRxKeyUpdateLog = methods_a.maybeEmitRxKeyUpdateLog;
 
     pub const checkDatagramSize = methods_b.checkDatagramSize;
+    pub const maxDatagramPayload = methods_b.maxDatagramPayload;
     pub const sendDatagram = methods_b.sendDatagram;
     pub const openStream = methods_b.openStream;
     pub const openStreamUnlocked = methods_b.openStreamUnlocked;
@@ -2428,6 +2437,12 @@ pub const Connection = struct {
     pub const noteStreamPacketTracked = methods_retire.noteStreamPacketTracked;
     pub const noteStreamPacketReleased = methods_retire.noteStreamPacketReleased;
     pub const maybeSendMaxStreams = methods_retire.maybeSendMaxStreams;
+    pub const requirePeerStreamCredit = methods_writable.requirePeerStreamCredit;
+    pub const waitForCredit = methods_writable.waitForCredit;
+    pub const wakeStream = methods_writable.wakeStream;
+    pub const wakeStreams = methods_writable.wakeStreams;
+    pub const popWritableStream = methods_writable.popWritableStream;
+    pub const forgetWaitingStream = methods_writable.forgetWaitingStream;
     pub const noteControlPacket = methods_ctrl.noteControlPacket;
     pub const onAckControlFrames = methods_ctrl.onAckControlFrames;
     pub const flushPendingRetireConnectionIds = methods_ctrl.flushPendingRetireConnectionIds;
