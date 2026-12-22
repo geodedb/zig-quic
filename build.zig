@@ -3203,6 +3203,13 @@ pub fn build(b: *std.Build) void {
     b.step("test-crypto-retx", "Verify which CRYPTO bytes are sent again").dependOn(&run_crypto_retx.step);
     if (filter == null) test_step.dependOn(&run_crypto_retx.step);
 
+    const vn_pin_tests = addTst(b, testlog_mod, compat_mod, "tests/test_version_negotiation_pin.zig", target, optimize);
+    vn_pin_tests.root_module.addImport("quic_api", quic_api_mod);
+    vn_pin_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    const run_vn_pin = b.addRunArtifact(vn_pin_tests);
+    b.step("test-version-negotiation-pin", "Verify that Version Negotiation pins the connection it changes").dependOn(&run_vn_pin.step);
+    if (filter == null) test_step.dependOn(&run_vn_pin.step);
+
     const peer_identity_tests = addTst(b, testlog_mod, compat_mod, "tests/test_transport_peer_identity.zig", target, optimize);
     peer_identity_tests.root_module.addImport("transport", transport_public);
     peer_identity_tests.root_module.addImport("quic_api", quic_api_mod);

@@ -1266,7 +1266,7 @@ pub const Endpoint = struct {
             .send_initial_probe_fn = struct {
                 fn probe(conn_arg: *conn_mod.Connection) anyerror!void {
                     const ep = current_io_endpoint.?;
-                    return ep.clientSendInitialProbe(conn_arg);
+                    return ep.clientSendInitialProbeSerialized(conn_arg);
                 }
             }.probe,
             .setup_sender_fn = struct {
@@ -1344,7 +1344,7 @@ pub const Endpoint = struct {
             .send_initial_probe_fn = struct {
                 fn probe(conn_arg: *conn_mod.Connection) anyerror!void {
                     const ep = current_io_endpoint.?;
-                    return ep.clientSendInitialProbe(conn_arg);
+                    return ep.clientSendInitialProbeSerialized(conn_arg);
                 }
             }.probe,
             .setup_sender_fn = struct {
@@ -1740,7 +1740,7 @@ pub const Endpoint = struct {
             .send_initial_probe_fn = struct {
                 fn probe(conn_arg: *conn_mod.Connection) anyerror!void {
                     const ep = current_io_endpoint.?;
-                    return ep.clientSendInitialProbe(conn_arg);
+                    return ep.clientSendInitialProbeSerialized(conn_arg);
                 }
             }.probe,
             .setup_sender_fn = struct {
@@ -2840,7 +2840,7 @@ pub const Endpoint = struct {
             .send_initial_probe_fn = struct {
                 fn probe(conn: *conn_mod.Connection) anyerror!void {
                     const ep = current_io_endpoint.?;
-                    return ep.clientSendInitialProbe(conn);
+                    return ep.clientSendInitialProbeSerialized(conn);
                 }
             }.probe,
             .setup_sender_fn = struct {
@@ -2860,6 +2860,7 @@ pub const Endpoint = struct {
             .test_capture_enabled = self.test_capture_enabled,
             .endpoint_role = role_converted,
             .endpoint_ctx = self,
+            .endpoint_mu = &self.mu,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
             .anti_replay_cache = self.anti_replay_cache,

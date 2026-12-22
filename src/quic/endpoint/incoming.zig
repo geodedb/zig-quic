@@ -296,22 +296,17 @@ pub fn processVersionNegotiation(
     // Decode Version Negotiation packet
     const vn = packet.decodeVersionNegotiation(aa, bytes) catch return;
 
-    // Look up connection by peer + DCID or SCID
-    const ph = hashSockaddr(&peer.storage, peer.len);
-    var found: ?*conn_mod.Connection = null;
-    const k1 = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(vn.dcid) };
-    const k2 = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(vn.scid) };
-
-    if (ctx.conns.getPtr(k1)) |e| {
-        found = e.*;
-    } else if (ctx.conns.getPtr(k2)) |e2| {
-        found = e2.*;
-    }
-
-    const c = found orelse return;
-
     // Check if VN is enabled in config
     if (!ctx.cfg.compatible_vn) return; // Ignore VN when disabled
+
+    // Pin the connection under the map lock, and wait for its receive state
+    // only after releasing that lock (see processRetryPacket).
+    const c = pinVersionNegotiationConnection(ctx, peer, vn.dcid, vn.scid) orelse return;
+    defer c.releaseEndpointRxRef();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    c.endpoint_rx_serial_mu.lockUncancelable(io);
+    defer c.endpoint_rx_serial_mu.unlock(io);
+    if (c.closed) return;
 
     // Validate VN packet per RFC 9000 §6.2.1
     if (!packet.shouldAcceptVersionNegotiation(c.initial_version, vn.versions)) return;
@@ -348,6 +343,22 @@ pub fn processVersionNegotiation(
     ctx.send_initial_probe_fn(c) catch |err| {
         logger.debugPrint("[INCOMING] Initial probe after VN failed: {s}\n", .{@errorName(err)});
     };
+}
+
+/// The connection that a Version Negotiation packet names, pinned.
+fn pinVersionNegotiationConnection(
+    ctx: *RxContext,
+    peer: conn_mod.SockAddr,
+    dcid: []const u8,
+    scid: []const u8,
+) ?*conn_mod.Connection {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (ctx.endpoint_mu) |mu| mu.lockUncancelable(io);
+    defer if (ctx.endpoint_mu) |mu| mu.unlock(io);
+    const ph = hashSockaddr(&peer.storage, peer.len);
+    const c = ctx.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(dcid) }) orelse
+        ctx.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(scid) }) orelse return null;
+    return if (c.acquireEndpointRxRef()) c else null;
 }
 
 /// DCID length enumeration result

@@ -26,12 +26,15 @@ pub const RxContext = struct {
     cfg: *const cfg.QuicConfig,
     send_fn: SendFn,
     schedule_timer_fn: ScheduleTimerFn,
+    /// Called with the connection's endpoint_rx_serial_mu held.
     send_initial_probe_fn: SendInitialProbeFn,
     setup_sender_fn: SetupSenderFn,
     mark_pending_hs_send_fn: ?MarkPendingHsSendFn = null,
     test_capture_enabled: bool,
     endpoint_role: endpoint_types.EndpointRole,
     endpoint_ctx: ?*anyopaque = null,
+    /// Protects `conns`. Set when the caller does not hold it.
+    endpoint_mu: ?*std.Io.Mutex = null,
     generated_token_secret: *const [32]u8 = undefined,
     max_connections: usize = 10000,
     short_header_timing: ?*ShortHeaderTimingStats = null,
