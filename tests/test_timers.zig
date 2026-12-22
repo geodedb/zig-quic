@@ -263,7 +263,7 @@ test "app ack time-threshold loss retransmits retained STREAM data" {
     try std.testing.expectEqual(@as(u64, 3), conn.pn_app_tx);
     try std.testing.expectEqual(@as(usize, 3), conn.app_stream_retx.count());
 
-    conn.onAckReceivedSpace(.Application, 2, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, 2, 0, &.{}, null);
 
     try std.testing.expect(conn.pn_app_tx > 3);
     // AAAA and BBBB stay tracked, retransmitted (together, SONNY-6649) or
@@ -309,7 +309,7 @@ test "app ack burst loss retains every unretransmitted STREAM packet" {
     try std.testing.expectEqual(@as(usize, sent_packets), conn.app_stream_retx.count());
 
     // Peer received only the newest packet: PNs 0..38 are lost.
-    conn.onAckReceivedSpace(.Application, sent_packets - 1, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, sent_packets - 1, 0, &.{}, null);
 
     // The acked packet is dropped; the data of every lost packet is either
     // retransmitted (re-tracked under a new PN, possibly together with the
@@ -360,7 +360,7 @@ test "app ack burst loss of small STREAM packets is retransmitted in full packet
     try std.testing.expectEqual(@as(usize, sent_packets), conn.app_stream_retx.count());
 
     // Peer received only the newest packet: PNs 0..998 are lost.
-    conn.onAckReceivedSpace(.Application, sent_packets - 1, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, sent_packets - 1, 0, &.{}, null);
 
     // Two retransmission packets (the per-ACK budget), each carrying as
     // many whole lost frames as fit in max(path_mtu - 50, 1350) bytes.
@@ -387,7 +387,7 @@ test "app ack burst loss of small STREAM packets is retransmitted in full packet
     // Acknowledging both retransmissions releases their data, and the next
     // lost frames go out the same way.
     const ranges = [_]conn_mod.AckRange{};
-    conn.onAckReceivedSpace(.Application, sent_packets + 1, 1, &ranges, null);
+    try conn.onAckReceivedSpace(.Application, sent_packets + 1, 1, &ranges, null);
     try std.testing.expectEqual(@as(u64, 4), conn.stream_retx_packets);
     try expectTrackedCoversOnce(conn, 2 * per_packet, (sent_packets - 1) * chunk.len);
     try std.testing.expectEqual(@as(u32, @intCast(conn.app_stream_retx.count())), conn.stream_txs.getPtr(0).?.retx_outstanding);
@@ -418,7 +418,7 @@ test "app ack burst loss does not merge STREAM data of different streams" {
         try std.testing.expectEqual(@as(usize, 4), try conn.writeStream(s1, "BBBB", false));
     }
     const sent_packets = 2 * rounds;
-    conn.onAckReceivedSpace(.Application, sent_packets - 1, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, sent_packets - 1, 0, &.{}, null);
 
     try std.testing.expectEqual(@as(u64, 2), conn.stream_retx_packets);
     try std.testing.expectEqual(@as(usize, sent_packets - 1), conn.app_stream_retx.count());
@@ -457,7 +457,7 @@ test "app ack wide range drops all acknowledged STREAM tracking" {
     // Two ranges: [150, 299] and [0, 147]; gap=1 skips PNs 148..149
     // (RFC 9000 §19.3.1: largest = previous_smallest - gap - 2).
     const ranges = [_]conn_mod.AckRange{.{ .gap = 1, .len = 147 }};
-    conn.onAckReceivedSpace(.Application, sent_packets - 1, 149, &ranges, null);
+    try conn.onAckReceivedSpace(.Application, sent_packets - 1, 149, &ranges, null);
 
     // Only the data of the two unacknowledged packets (148, 149) remains
     // tracked, under its original PN or as a retransmission (one, since

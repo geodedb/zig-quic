@@ -417,9 +417,9 @@ fn readyServerConn(conn: *conn_mod.Connection, alloc: *std.mem.Allocator) void {
 }
 
 /// Acknowledge every packet the connection has sent so far.
-fn ackAll(conn: *conn_mod.Connection) void {
+fn ackAll(conn: *conn_mod.Connection) !void {
     const largest = conn.pn_app_tx - 1;
-    conn.onAckReceived(largest, largest, &.{});
+    try conn.onAckReceived(largest, largest, &.{});
 }
 
 test "SONNY-6478 a finished peer stream is retired, returns stream credit and ignores late frames" {
@@ -442,7 +442,7 @@ test "SONNY-6478 a finished peer stream is retired, returns stream credit and ig
     try testing.expect(!conn.isStreamRetired(sid));
     try testing.expect(conn.stream_txs.contains(sid));
 
-    ackAll(&conn);
+    try ackAll(&conn);
     try testing.expect(conn.isStreamRetired(sid));
     try testing.expect(!conn.streams_rx.contains(sid));
     try testing.expect(!conn.stream_txs.contains(sid));
@@ -503,7 +503,7 @@ test "SONNY-6478 a closed local stream is retired once its FIN is acknowledged a
     try testing.expectEqual(@as(usize, 4), try conn.readStream(sid, &buf));
     try testing.expect(!conn.isStreamRetired(sid)); // FIN not acknowledged yet
 
-    ackAll(&conn);
+    try ackAll(&conn);
     try testing.expect(conn.isStreamRetired(sid));
     try testing.expectEqual(@as(usize, 0), try conn.readStream(sid, &buf));
     // Retiring a locally initiated stream returns no credit to the peer.
@@ -529,10 +529,10 @@ test "SONNY-6478 data acknowledged under its original packet number is not sent 
     conn.sendPtoProbeApp();
     try testing.expectEqual(@as(u64, 1), conn.stream_retx_packets);
     // The ACK for the ORIGINAL packet then arrives: the data is delivered.
-    conn.onAckReceived(0, 0, &.{});
+    try conn.onAckReceived(0, 0, &.{});
     // pn 1 is then lost (three later packets acknowledged).
     for (0..3) |_| conn.sendControlFrames(&[_]u8{0x01});
-    conn.onAckReceived(4, 2, &.{});
+    try conn.onAckReceived(4, 2, &.{});
 
     // The delivered data must not be sent a third time, and nothing of it
     // may stay tracked.

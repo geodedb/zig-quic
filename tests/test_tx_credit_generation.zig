@@ -21,19 +21,25 @@ test "tx_credit_generation_advances_for_handshake_space_ack_credit" {
     conn.init(&allocator, .Server, -1, quic_conn.SockAddr.ipv4(127, 0, 0, 1, 4433));
     defer conn.deinit();
 
+    // Packet numbers 0 and 1 of every space are sent.
+    conn.pn_initial_tx = 2;
+    conn.pn_handshake_tx = 2;
+    conn.pn_app_tx = 2;
+
     conn.onPacketSent(.Initial, 1, 1200, true);
-    conn.onAckReceivedSpace(.Initial, 1, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Initial, 1, 0, &.{}, null);
     try std.testing.expectEqual(@as(u32, 1), conn.tx_credit_generation.load(.acquire));
 
     conn.onPacketSent(.Handshake, 1, 1200, true);
-    conn.onAckReceivedSpace(.Handshake, 1, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Handshake, 1, 0, &.{}, null);
     try std.testing.expectEqual(@as(u32, 2), conn.tx_credit_generation.load(.acquire));
 
     conn.onPacketSent(.Application, 1, 1200, true);
-    conn.onAckReceivedSpace(.Application, 1, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, 1, 0, &.{}, null);
     try std.testing.expectEqual(@as(u32, 3), conn.tx_credit_generation.load(.acquire));
 
-    conn.onAckReceivedSpace(.Initial, 99, 0, &.{}, null);
+    // A refused ACK (RFC 9000 §13.1) returns no credit.
+    try std.testing.expectError(error.AckOfUnsentPacket, conn.onAckReceivedSpace(.Initial, 99, 0, &.{}, null));
     try std.testing.expectEqual(@as(u32, 3), conn.tx_credit_generation.load(.acquire));
 }
 

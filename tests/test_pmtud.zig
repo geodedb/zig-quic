@@ -250,7 +250,7 @@ test "pmtud validation raises path_mtu on ACK of probe PN" {
     // Build an ACK for that PN in Application space
     const pn = c.probe_pending_pn.?;
     var ranges = [_]frame.AckRange{};
-    c.onAckReceivedSpace(.Application, pn, 0, ranges[0..0], null);
+    try c.onAckReceivedSpace(.Application, pn, 0, ranges[0..0], null);
     try std.testing.expectEqual(@as(u16, target), c.path_mtu);
     try std.testing.expect(c.path_mtu >= old_mtu);
 }
@@ -351,7 +351,7 @@ test "pmtud: send multiple probe sizes and accept only acked size" {
     try std.testing.expect(pn2 != pn1);
     // Ack only the latest; path_mtu should become s2
     var ranges = [_]frame.AckRange{};
-    c.onAckReceivedSpace(.Application, pn2, 0, ranges[0..0], null);
+    try c.onAckReceivedSpace(.Application, pn2, 0, ranges[0..0], null);
     try std.testing.expectEqual(@as(u16, s2), c.path_mtu);
 }
 
@@ -381,7 +381,7 @@ test "pmtud state machine sends probes and raises mtu upon ack progression" {
     // Now pretend the probe PN was acked so path_mtu increases to at least 1280
     if (c.probe_pending_pn) |pn| {
         var empty = [_]frame.AckRange{};
-        c.onAckReceivedSpace(.Application, pn, 0, empty[0..0], null);
+        try c.onAckReceivedSpace(.Application, pn, 0, empty[0..0], null);
     }
     try std.testing.expect(c.path_mtu >= 1280);
 }

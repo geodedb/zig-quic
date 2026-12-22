@@ -33,6 +33,8 @@ const anti_replay = @import("anti_replay.zig");
 const pmtud_mod = @import("connection/pmtud.zig");
 
 pub const AckRange = frame.AckRange;
+pub const AckError = @import("connection/methods_b.zig").AckError;
+pub const ackErrorCloseCode = @import("connection/methods_b.zig").ackErrorCloseCode;
 pub const PmtudState = pmtud_mod.PmtudState;
 
 pub const ResetTokenEntry = struct {

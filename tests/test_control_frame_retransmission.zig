@@ -79,10 +79,10 @@ const Fixture = struct {
 
     /// Send three PINGs and acknowledge only them: every earlier packet is
     /// then lost by packet threshold (RFC 9002 §6.1.1).
-    fn loseEarlierPackets(self: *Fixture) void {
+    fn loseEarlierPackets(self: *Fixture) !void {
         const first = self.conn.pn_app_tx;
         for (0..3) |_| self.conn.sendControlFrames(&[_]u8{0x01});
-        self.conn.onAckReceived(first + 2, 2, &.{});
+        try self.conn.onAckReceived(first + 2, 2, &.{});
     }
 };
 
@@ -119,7 +119,7 @@ test "SONNY-6486 a lost MAX_STREAMS is sent again with the current limit" {
     // More streams retire before the loss is noticed.
     f.conn.local_max_streams_bidi = 1700;
     const mark = f.capture.sent.items.len;
-    f.loseEarlierPackets();
+    try f.loseEarlierPackets();
     var again: Seen = .{};
     f.capture.frames(mark, &again, Seen.visit);
     try testing.expectEqual(@as(?u64, 1700), again.max_streams_bidi);
@@ -138,7 +138,7 @@ test "SONNY-6486 a lost MAX_STREAM_DATA is sent again with the current limit" {
     const rx = f.conn.streams_rx.getPtr(4).?;
     rx.local_max_stream_data += 100_000;
     const mark = f.capture.sent.items.len;
-    f.loseEarlierPackets();
+    try f.loseEarlierPackets();
     var again: Seen = .{};
     f.capture.frames(mark, &again, Seen.visit);
     try testing.expectEqual(@as(?u64, rx.local_max_stream_data), again.msd);
@@ -155,7 +155,7 @@ test "SONNY-6486 a lost MAX_DATA is sent again with the current limit" {
 
     f.conn.local_max_data += 4096;
     const mark = f.capture.sent.items.len;
-    f.loseEarlierPackets();
+    try f.loseEarlierPackets();
     var again: Seen = .{};
     f.capture.frames(mark, &again, Seen.visit);
     try testing.expectEqual(@as(?u64, f.conn.local_max_data), again.max_data);
@@ -168,7 +168,7 @@ test "SONNY-6486 a lost RESET_STREAM is sent again" {
     _ = try f.conn.writeStream(4, "x", false);
     try f.conn.resetStream(4, 7);
     const mark = f.capture.sent.items.len;
-    f.loseEarlierPackets();
+    try f.loseEarlierPackets();
     var again: Seen = .{};
     f.capture.frames(mark, &again, Seen.visit);
     try testing.expectEqual(@as(?u64, 1), again.reset_final);
@@ -180,9 +180,9 @@ test "SONNY-6486 an acknowledged MAX_DATA is not sent again" {
     f.conn.local_max_data += 1;
     f.conn.advertiseInitialFlowControl();
     const pn = f.conn.pn_app_tx - 1;
-    f.conn.onAckReceived(pn, 0, &.{});
+    try f.conn.onAckReceived(pn, 0, &.{});
     const mark = f.capture.sent.items.len;
-    f.loseEarlierPackets();
+    try f.loseEarlierPackets();
     var again: Seen = .{};
     f.capture.frames(mark, &again, Seen.visit);
     try testing.expectEqual(@as(?u64, null), again.max_data);

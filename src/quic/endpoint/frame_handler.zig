@@ -310,7 +310,14 @@ pub fn handleAck(
 
     // PHASE 56 FIX: Re-enable ACK processing (was disabled for unit testing)
     // Forward Application ACK to recovery with actual ranges
-    ctx.conn.onAckReceivedSpace(.Application, a.largest, a.first_range, a.ranges, a.ecn);
+    ctx.conn.onAckReceivedSpace(.Application, a.largest, a.first_range, a.ranges, a.ecn) catch |err| {
+        // Connection.mu is held, so not through closeWithError().
+        ctx.conn.sendConnectionClose(conn_mod.ackErrorCloseCode(err), @errorName(err)) catch |close_err| {
+            logger.debugPrint("Failed to send CONNECTION_CLOSE ({s}): {}\n", .{ @errorName(err), close_err });
+            ctx.conn.markClosed();
+        };
+        return .{ .saw_close = true };
+    };
 
     // Cancel PTO timer on ACK receipt (RFC 9002 §6.2.1)
     ctx.conn.pto_app_count = 0;

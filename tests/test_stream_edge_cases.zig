@@ -54,10 +54,11 @@ test "stream: recovery interplay—acked stream bytes update send offset" {
     defer c.deinit();
     // Simulate sent bytes
     c.stream_send_off = 10;
+    c.pn_app_tx = 1;
     // Recovery ack callback should not decrease offset; idempotent on duplicate ack
-    c.onAckReceived(0, 0, &[_]conn_mod.AckRange{});
+    try c.onAckReceived(0, 0, &[_]conn_mod.AckRange{});
     try std.testing.expectEqual(@as(u64, 10), c.stream_send_off);
-    c.onAckReceived(0, 0, &[_]conn_mod.AckRange{});
+    try c.onAckReceived(0, 0, &[_]conn_mod.AckRange{});
     try std.testing.expectEqual(@as(u64, 10), c.stream_send_off);
 }
 

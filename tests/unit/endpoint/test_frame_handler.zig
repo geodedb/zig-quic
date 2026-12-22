@@ -275,6 +275,7 @@ test "RFC 9221 §5.2 - DATAGRAM frame is ack-eliciting" {
 test "RFC 9000 §19.3 - ACK frame is not ack-eliciting" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
+    conn.pn_app_tx = 11; // packets 0..10 are sent
     var ctx = createTestContext(conn);
 
     const a = frame.Ack{
@@ -293,6 +294,7 @@ test "RFC 9000 §19.3 - ACK frame is not ack-eliciting" {
 test "RFC 9000 §19.3 - ACK resets PTO count" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
+    conn.pn_app_tx = 11; // packets 0..10 are sent
     conn.pto_app_count = 5;
     var ctx = createTestContext(conn);
 
@@ -650,6 +652,7 @@ test "processFrame dispatches CONNECTION_CLOSE correctly" {
 test "RFC 9000 §13.2.1 - Ack-eliciting frames are correctly identified" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
+    conn.pn_app_tx = 11; // packets 0..10 are sent
     var ctx = createTestContext(conn);
 
     // Ack-eliciting frames

@@ -73,10 +73,10 @@ test "tx key update: repeated updates each wait for an acknowledgement of the ne
         // An acknowledgement of the last old-key packet does not complete
         // the update; one of the first new-key packet does, and the old
         // keys are discarded.
-        c.onAckReceivedSpace(.Application, start_pn - 1, 0, empty[0..0], null);
+        try c.onAckReceivedSpace(.Application, start_pn - 1, 0, empty[0..0], null);
         try std.testing.expect(c.tx_update_in_progress);
         try std.testing.expect(c.tx_prev_keys != null);
-        c.onAckReceivedSpace(.Application, start_pn, 0, empty[0..0], null);
+        try c.onAckReceivedSpace(.Application, start_pn, 0, empty[0..0], null);
         try std.testing.expect(!c.tx_update_in_progress);
         try std.testing.expect(c.tx_prev_keys == null);
     }

@@ -73,14 +73,15 @@ fn cryptoErrorCode(role: conn_mod.Role, err: anyerror) u64 {
     return 0x0100 + @as(u64, alert);
 }
 
-/// End a connection whose TLS handshake failed: tell the peer in a Handshake
-/// CONNECTION_CLOSE (RFC 9000 §10.2.3), then close.
+/// End a connection that failed during the handshake: tell the peer `code` in
+/// a Handshake CONNECTION_CLOSE (RFC 9000 §10.2.3), then close.
 fn failHandshake(
     ctx: *RxContext,
     conn: *conn_mod.Connection,
     peer: conn_mod.SockAddr,
     send_fn: SendFn,
     err: anyerror,
+    code: u64,
 ) void {
     conn.last_handshake_error = err;
     defer conn.markClosed();
@@ -88,7 +89,7 @@ fn failHandshake(
 
     var frame_buf: [32]u8 = undefined;
     var fbs = @import("compat").fixedBufWriter(&frame_buf);
-    _ = (frame.Frame{ .connection_close = .{ .error_code = cryptoErrorCode(conn.role, err) } }).write(fbs.writer()) catch return;
+    _ = (frame.Frame{ .connection_close = .{ .error_code = code } }).write(fbs.writer()) catch return;
     const pkt = packet.encodeHandshakeProtected(
         ctx.allocator.*,
         conn.version,
@@ -292,7 +293,7 @@ fn processHandshakeResolvedWithHeader(
                         conn.last_handshake_error = err;
                         break :blk false;
                     }
-                    failHandshake(ctx, conn, peer, send_fn, err);
+                    failHandshake(ctx, conn, peer, send_fn, err, cryptoErrorCode(conn.role, err));
                     return;
                 };
 
@@ -310,7 +311,10 @@ fn processHandshakeResolvedWithHeader(
             },
             .ack => |a| {
                 // Process ACK frame for PTO cancellation
-                conn.*.onAckReceivedSpace(.Handshake, a.largest, a.first_range, a.ranges, a.ecn);
+                conn.*.onAckReceivedSpace(.Handshake, a.largest, a.first_range, a.ranges, a.ecn) catch |err| {
+                    failHandshake(ctx, conn, peer, send_fn, err, conn_mod.ackErrorCloseCode(err));
+                    return;
+                };
 
                 // Cancel Handshake PTO timer
                 conn.*.pto_handshake_count = 0;

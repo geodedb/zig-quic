@@ -387,9 +387,14 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
     logger.debugPrint(" payload_len={}\n", .{fbs.pos});
 
     defer ctx.allocator.free(pkt);
-    const sent = try ctx.send_fn(ctx.sender_ctx, ctx.peer, pkt);
-    c.onPacketSent(.Initial, c.pn_initial_tx, sent, true);
+    // Count the packet before sending it: this runs without the receive
+    // path's lock, and an ACK that another poll thread reads before the
+    // packet is counted would be refused as an ACK of an unsent packet.
+    // After a failed send the number is skipped (RFC 9000 §12.3 permits it).
+    const pn = c.pn_initial_tx;
     c.pn_initial_tx +%= 1;
+    const sent = try ctx.send_fn(ctx.sender_ctx, ctx.peer, pkt);
+    c.onPacketSent(.Initial, pn, sent, true);
 }
 
 /// Helper function to hash bytes (for connection lookup).

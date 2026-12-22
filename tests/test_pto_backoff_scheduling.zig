@@ -286,7 +286,8 @@ test "ACK completion and handshake key discard cancel obsolete loss alarms" {
         _ = try ep.pollWithStats(0);
         try std.testing.expect(conn.loss_timer_id != 0);
         if (space == .Application) {
-            conn.onAckReceivedSpace(space, 0, 0, &.{}, null);
+            conn.pn_app_tx = 2; // seedLossDeadline recorded packets 0 and 1
+            try conn.onAckReceivedSpace(space, 0, 0, &.{}, null);
         } else {
             conn.discardSpaceRecovery(space);
         }
@@ -321,7 +322,7 @@ test "loss expiry resends compacted STREAM payload and preserves later in-flight
     for (conn.rec.spaces[@intFromEnum(Space.Application)].sent.items) |*sent| {
         sent.time_ns = if (sent.pn == 0) now_ns - 500 * std.time.ns_per_ms else now_ns;
     }
-    conn.onAckReceivedSpace(.Application, 2, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, 2, 0, &.{}, null);
     try std.testing.expectEqual(@as(u64, 3), conn.pn_app_tx);
     try std.testing.expectEqual(@as(usize, 2), conn.app_stream_retx.count());
     ep.captureClear();
@@ -425,7 +426,7 @@ test "loss expiry resends only expired control frames and preserves later in-fli
     for (conn.rec.spaces[@intFromEnum(Space.Application)].sent.items) |*sent| {
         sent.time_ns = if (sent.pn == 0) now_ns - 500 * std.time.ns_per_ms else now_ns;
     }
-    conn.onAckReceivedSpace(.Application, 2, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, 2, 0, &.{}, null);
     try std.testing.expectEqual(@as(u64, 3), conn.pn_app_tx);
     try std.testing.expectEqual(@as(usize, 2), conn.ctrl_retx.count());
     ep.captureClear();

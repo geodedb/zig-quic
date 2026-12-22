@@ -3127,6 +3127,19 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-auth", "Verify that a handshake completes only with an authenticated peer").dependOn(&run_peer_auth.step);
     if (filter == null) test_step.dependOn(&run_peer_auth.step);
 
+    const ack_validation_tests = addTst(b, testlog_mod, compat_mod, "tests/test_ack_validation.zig", target, optimize);
+    ack_validation_tests.root_module.addImport("quic_api", quic_api_mod);
+    ack_validation_tests.root_module.addImport("quic_config", quic_config_mod);
+    ack_validation_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    ack_validation_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    ack_validation_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    ack_validation_tests.root_module.addImport("quic_recovery", quic_recovery_mod);
+    ack_validation_tests.root_module.addImport("test_certs", test_certs_mod);
+    ack_validation_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_ack_validation = b.addRunArtifact(ack_validation_tests);
+    b.step("test-ack-validation", "Verify that ACK frames for unsent packets or with malformed ranges are refused").dependOn(&run_ack_validation.step);
+    if (filter == null) test_step.dependOn(&run_ack_validation.step);
+
     const pto_backoff_tests = addTst(b, testlog_mod, compat_mod, "tests/test_pto_backoff_scheduling.zig", target, optimize);
     pto_backoff_tests.root_module.addImport("quic_api", quic_api_mod);
     pto_backoff_tests.root_module.addImport("quic_conn", quic_conn_mod);

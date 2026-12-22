@@ -122,7 +122,7 @@ const RxRanges = struct {
 /// the packets it newly acknowledged plus a constant.
 fn deliverAck(conn: *conn_mod.Connection, a: RxRanges.Ack, newly_acked: u64, max_work: *u64) !void {
     const before = ackWork(conn);
-    conn.onAckReceivedSpace(.Application, a.largest, a.first_range, a.ranges[0..a.ranges_len], null);
+    try conn.onAckReceivedSpace(.Application, a.largest, a.first_range, a.ranges[0..a.ranges_len], null);
     const work = ackWork(conn) - before;
     if (work > max_work.*) max_work.* = work;
     if (work > newly_acked + per_ack_work_slack) {
@@ -152,7 +152,7 @@ test "SONNY-6434 one ACK frame acknowledging more than 256 packets acknowledges 
     try std.testing.expect(in_flight > 0);
 
     // One contiguous range [0, 999]: every packet was delivered.
-    conn.onAckReceivedSpace(.Application, packets - 1, packets - 1, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, packets - 1, packets - 1, &.{}, null);
 
     // RFC 9002 §7.3.1 (slow start): every acknowledged byte grows cwnd, and
     // no packet may be declared lost (§6.1) when all of them were acked.
@@ -294,7 +294,7 @@ test "SONNY-6434 ACK retransmits only packet-threshold losses, oldest first" {
 
     // Peer acknowledges only PN 10. PNs 0..7 are lost (10 - pn >= 3); 8 and 9
     // are within the threshold; 11..13 were sent after the largest acked.
-    conn.onAckReceivedSpace(.Application, 10, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, 10, 0, &.{}, null);
     try std.testing.expectEqual(@as(u64, 16), conn.pn_app_tx); // two retransmissions
     try std.testing.expect(!conn.app_stream_retx.contains(0));
     try std.testing.expect(!conn.app_stream_retx.contains(1));
@@ -305,7 +305,7 @@ test "SONNY-6434 ACK retransmits only packet-threshold losses, oldest first" {
     }
 
     // A repeated ACK continues with the next-oldest lost packets.
-    conn.onAckReceivedSpace(.Application, 10, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, 10, 0, &.{}, null);
     try std.testing.expectEqual(@as(u64, 18), conn.pn_app_tx);
     try std.testing.expectEqual(@as(u64, 2000), conn.app_stream_retx.get(16).?.offset);
     try std.testing.expectEqual(@as(u64, 3000), conn.app_stream_retx.get(17).?.offset);
@@ -344,12 +344,12 @@ test "SONNY-6434 ACK-path retransmit send failure keeps lost data tracked" {
     while (i < 8) : (i += 1) try std.testing.expectEqual(big_chunk.len, try conn.writeStream(0, &big_chunk, false));
 
     sender.fail = true;
-    conn.onAckReceivedSpace(.Application, 7, 0, &.{}, null); // 0..4 lost
+    try conn.onAckReceivedSpace(.Application, 7, 0, &.{}, null); // 0..4 lost
     try std.testing.expectEqual(@as(u64, 8), conn.pn_app_tx);
     try std.testing.expectEqual(@as(usize, 7), conn.app_stream_retx.count());
 
     sender.fail = false;
-    conn.onAckReceivedSpace(.Application, 7, 0, &.{}, null);
+    try conn.onAckReceivedSpace(.Application, 7, 0, &.{}, null);
     try std.testing.expectEqual(@as(u64, 10), conn.pn_app_tx);
     try std.testing.expectEqual(@as(u64, 0), conn.app_stream_retx.get(8).?.offset);
     try std.testing.expectEqual(@as(u64, 1000), conn.app_stream_retx.get(9).?.offset);

@@ -900,7 +900,14 @@ pub fn processInitialResolved(
             },
             .ack => |a| {
                 // Process ACK frame for PTO cancellation
-                conn.onAckReceivedSpace(.Initial, a.largest, a.first_range, a.ranges, a.ecn);
+                conn.onAckReceivedSpace(.Initial, a.largest, a.first_range, a.ranges, a.ecn) catch |err| {
+                    // Initial keys derive from public values (RFC 9001
+                    // §5.2), so an observer can forge this packet. Closing
+                    // would let it end the connection: drop the rest of
+                    // the packet instead.
+                    logger.debugPrint("[processInitial] ACK refused, dropping the rest of the packet: {}\n", .{err});
+                    break;
+                };
 
                 // Cancel Initial PTO timer
                 conn.pto_initial_count = 0;
