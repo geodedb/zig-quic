@@ -239,6 +239,9 @@ fn processHandshakeResolvedWithHeader(
         conn.*.address_validated = true;
         conn.*.bytes_rx_unvalidated = 0;
         conn.*.bytes_tx_unvalidated = 0;
+        // Another worker may have recomputed the PTO just now, seen that the
+        // budget was spent and armed no timer.
+        conn.*.markPtoDirty();
     }
 
     // Process frames from decrypted payload
@@ -373,11 +376,10 @@ fn processHandshakeResolvedWithHeader(
             var crypto_offset: usize = 0;
             const base_off = conn.*.crypto_tx_off_handshake;
 
-            if (conn.*.crypto_retx_handshake) |old_buf| ctx.allocator.free(old_buf);
-            const owned = ctx.allocator.alloc(u8, n) catch return;
-            @memcpy(owned[0..n], data[0..n]);
-            conn.*.crypto_retx_handshake = owned;
-            conn.*.crypto_retx_handshake_off = base_off;
+            conn.*.retainFlight(.Handshake, base_off, data) catch |err| {
+                logger.warn("processHandshake: CRYPTO flight not kept, not sent: {s}", .{@errorName(err)});
+                return;
+            };
 
             while (crypto_offset < n) {
                 const chunk_size = @min(max_crypto_per_packet, n - crypto_offset);

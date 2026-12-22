@@ -740,16 +740,9 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
         defer ctx.allocator.free(hs_msgs);
         logger.debugPrint("sendServerHello: Context provided {} bytes at Handshake level\n", .{hs_msgs.len});
 
-        // Free old buffer if exists
-        if (conn.pending_hs_messages) |old_buf| {
-            ctx.allocator.free(old_buf);
-        }
-
-        // Allocate and copy Handshake messages
-        const hs_buf = ctx.allocator.alloc(u8, hs_msgs.len) catch {
-            return error.AllocFailed;
-        };
-        @memcpy(hs_buf, hs_msgs);
+        // Allocate first: after a failure the old buffer must stay valid.
+        const hs_buf = ctx.allocator.dupe(u8, hs_msgs) catch return error.AllocFailed;
+        if (conn.pending_hs_messages) |old_buf| ctx.allocator.free(old_buf);
         conn.pending_hs_messages = hs_buf;
     }
 
@@ -836,11 +829,8 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
         // If this is the last Initial packet and we have Handshake keys, buffer it for coalescing
         if (is_last_chunk and will_send_handshake) {
             // Store Initial packet for coalescing
-            if (conn.pending_initial_packet) |old_pkt| {
-                ctx.allocator.free(old_pkt);
-            }
-            const initial_copy = ctx.allocator.alloc(u8, pkt.len) catch return error.AllocFailed;
-            @memcpy(initial_copy, pkt);
+            const initial_copy = ctx.allocator.dupe(u8, pkt) catch return error.AllocFailed;
+            if (conn.pending_initial_packet) |old_pkt| ctx.allocator.free(old_pkt);
             conn.pending_initial_packet = initial_copy;
             conn.crypto_recovery.pending_initial = .{ .start = crypto_frame_offset, .end = crypto_frame_offset + chunk.len };
             logger.debugPrint("sendServerHello: Buffered Initial packet ({} bytes) for coalescing\n", .{pkt.len});
@@ -856,15 +846,8 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
     }
 
     // Save retransmit buffer (only ServerHello, not Handshake messages)
-    if (conn.crypto_retx_initial) |old_buf| ctx.allocator.free(old_buf);
-    const owned = ctx.allocator.alloc(u8, serverhello_len) catch {
-        conn.crypto_tx_off_initial += serverhello_len;
-        return error.AllocFailed;
-    };
-    @memcpy(owned[0..serverhello_len], serverhello_data);
-    conn.crypto_retx_initial = owned;
-    conn.crypto_retx_initial_off = base_off;
     conn.crypto_tx_off_initial += serverhello_len;
+    conn.retainFlight(.Initial, base_off, serverhello_data) catch return error.AllocFailed;
 
     // Mark ServerHello as sent
     conn.server_hello_sent = true;
@@ -1256,13 +1239,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
     }
 
     // Save retransmit buffer
-    if (conn.crypto_retx_handshake) |old_buf| ctx.allocator.free(old_buf);
-    const owned = ctx.allocator.alloc(u8, n) catch {
-        return error.AllocFailed;
-    };
-    @memcpy(owned[0..n], pending_data[0..n]);
-    conn.crypto_retx_handshake = owned;
-    conn.crypto_retx_handshake_off = base_off;
+    conn.retainFlight(.Handshake, base_off, pending_data) catch return error.AllocFailed;
     conn.crypto_tx_off_handshake += n;
 
     if (conn.pending_hs_messages) |buffered| {

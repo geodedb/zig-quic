@@ -39,6 +39,9 @@ const LossyLink = struct {
     random: ?std.Random = null,
     /// Lose the Handshake packets behind the first Initial packet instead.
     strip: bool = false,
+    /// Lose this many Handshake packets that carry CRYPTO data.
+    drop_flight: usize = 0,
+    closer: ?*Closer = null,
     sent: usize = 0,
     bytes: usize = 0,
     /// One entry per datagram: the kinds of its packets, `!` when lost.
@@ -75,6 +78,10 @@ const LossyLink = struct {
             self.drop_short -= 1;
             return true;
         }
+        if (self.drop_flight > 0 and isFlight(data)) {
+            self.drop_flight -= 1;
+            return true;
+        }
         if (self.hold) |peer| return self.sent > 0 and peer.sent < self.hold_until;
         const first = self.drop_index orelse return false;
         return self.sent >= first and self.sent - first < self.drop_count;
@@ -82,6 +89,7 @@ const LossyLink = struct {
 
     fn send(raw: *anyopaque, peer: SockAddr, data: []const u8) anyerror!usize {
         const self = from(raw);
+        if (self.closer) |c| c.beforeSend(data);
         const lost = self.loses(data);
         self.sent += 1;
         self.bytes += data.len;
@@ -122,6 +130,51 @@ const LossyLink = struct {
     }
 
     const RecvResult = @typeInfo(@typeInfo(@typeInfo(@FieldType(Transport, "recvFn")).pointer.child).@"fn".return_type.?).error_union.payload;
+};
+
+/// Whether a client's datagram carries a part of its large flight. A Handshake
+/// packet with an ACK has about 50 bytes.
+fn isFlight(data: []const u8) bool {
+    return data[0] & 0xf0 == 0xe0 and data.len > 200;
+}
+
+/// Closes the connection from another thread, as api.close allows, while the
+/// polling thread sends the first of several lost parts of a flight again.
+const Closer = struct {
+    conn: *Connection,
+    seen: usize = 0,
+    after: usize = 0,
+    closed: bool = false,
+    result: anyerror!void = {},
+    kept: bool = false,
+
+    fn beforeSend(self: *Closer, data: []const u8) void {
+        if (!isFlight(data)) return;
+        if (self.closed) {
+            self.after += 1;
+            return;
+        }
+        self.seen += 1;
+        if (self.seen == 1) return; // the flight itself
+        const io = std.Io.Threaded.global_single_threaded.io();
+        // A probe timeout holds Connection.mu, so a close waits for it. Only
+        // the resend that an ACK causes runs without it.
+        if (!self.conn.mu.tryLock()) return;
+        self.conn.mu.unlock(io);
+        self.closed = true;
+        const before = self.conn.crypto_retx_handshake.?;
+        const thread = std.Thread.spawn(.{}, close, .{self}) catch |err| {
+            self.result = err;
+            return;
+        };
+        thread.join();
+        const now = self.conn.crypto_retx_handshake orelse return;
+        self.kept = now.ptr == before.ptr and now.len == before.len;
+    }
+
+    fn close(self: *Closer) void {
+        self.result = support.api.close(self.conn, 0, "");
+    }
 };
 
 const Setup = struct {
@@ -474,4 +527,202 @@ test "a TLS alert is never sent as CRYPTO data" {
     for (r.server_link.initials.items) |bytes| {
         try testing.expectEqual(@as(usize, 0), (try readInitial(bytes, dcid, .server)).crypto);
     }
+}
+
+test "a close from another thread leaves the flight that an ACK is resending" {
+    try support.skipUnsupported();
+    const id = try wide(25); // a client's flight has to fit one 2 KiB packet
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id, .client_id = &id, .retry = false });
+    defer r.stop();
+    // Lose the flight and the first part that the probe timeout sends. The ACK
+    // of the second part then shows a loss. At 1200 bytes that would be all of
+    // it; at this size several parts are missing, and the resend is a loop.
+    r.pair.conn.path_mtu = 500;
+    r.client_link.drop_flight = 2;
+    var closer: Closer = .{ .conn = r.pair.conn };
+    r.client_link.closer = &closer;
+    const began = support.nowMs();
+    while (!closer.closed) {
+        if (support.nowMs() - began > repeated_loss_ptos * r.pto_ms) {
+            r.print();
+            return error.NoResend;
+        }
+        try r.pair.poll();
+    }
+    try closer.result;
+    if (!closer.kept) std.debug.print("freed during the resend; packets then built from it: {d}\n", .{closer.after});
+    try testing.expect(closer.kept);
+    // Nothing is sent after CONNECTION_CLOSE (RFC 9000 §10.2.1).
+    try testing.expectEqual(@as(usize, 0), closer.after);
+}
+
+/// Polls the client until it has processed a Retry packet.
+const RetryPoller = struct {
+    run: *Run,
+    deadline: i64,
+    done: std.atomic.Value(bool) = .init(false),
+    result: anyerror!void = {},
+
+    fn poll(self: *RetryPoller) void {
+        defer self.done.store(true, .release);
+        while (self.run.pair.conn.retry_packets_observed == 0) {
+            if (support.nowMs() > self.deadline) {
+                self.result = error.NoRetry;
+                return;
+            }
+            self.run.pair.pollClient() catch |err| {
+                self.result = err;
+                return;
+            };
+        }
+    }
+};
+
+test "a Retry waits for the owner of the CRYPTO state without the endpoint lock" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id });
+    defer r.stop();
+    const c = r.pair.conn;
+    const began = support.nowMs();
+    while (r.server_link.sent == 0) {
+        try testing.expect(support.nowMs() - began < few_ptos * r.pto_ms);
+        try r.pair.pollServer();
+    }
+
+    var poller: RetryPoller = .{ .run = &r, .deadline = support.nowMs() + repeated_loss_ptos * r.pto_ms };
+    {
+        c.endpoint_rx_serial_mu.lockUncancelable(io);
+        const thread = std.Thread.spawn(.{}, RetryPoller.poll, .{&poller}) catch |err| {
+            c.endpoint_rx_serial_mu.unlock(io);
+            return err;
+        };
+        defer thread.join();
+        defer c.endpoint_rx_serial_mu.unlock(io);
+        while (!poller.done.load(.acquire) and c.endpoint_rx_serial_mu.state.load(.acquire) != .contended) {
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        try testing.expect(!poller.done.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), c.initial_token.items.len);
+        // The receive path takes Endpoint.mu while it holds the serial mutex.
+        try testing.expect(r.pair.client.mu.tryLock());
+        r.pair.client.mu.unlock(io);
+    }
+    try poller.result;
+    try testing.expect(c.initial_token.items.len > 0);
+    _ = try r.complete(few_ptos);
+}
+
+/// Lets another thread run the endpoint's dirty pass as soon as `conn` is
+/// marked dirty, before the caller of markPtoDirty continues.
+const EagerPass = struct {
+    ep: *Endpoint,
+    inner_ctx: *anyopaque,
+    inner_fn: *const fn (ctx: *anyopaque, conn: *Connection) void,
+    ran: bool = false,
+    result: anyerror!void = {},
+
+    fn notify(raw: *anyopaque, conn: *Connection) void {
+        const self: *EagerPass = @ptrCast(@alignCast(raw));
+        self.inner_fn(self.inner_ctx, conn);
+        if (self.ran) return;
+        self.ran = true;
+        const thread = std.Thread.spawn(.{}, pass, .{self}) catch |err| {
+            self.result = err;
+            return;
+        };
+        thread.join();
+    }
+
+    fn pass(self: *EagerPass) void {
+        _ = self.ep.pollWithStats(0) catch |err| {
+            self.result = err;
+        };
+    }
+};
+
+test "validating the client's address arms the probe timer" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id, .retry = false, .exempt_localhost = false });
+    defer r.stop();
+    const s = try r.accept();
+    try testing.expect(!s.address_validated);
+    // The budget is spent, so no timer is armed.
+    s.bytes_tx_unvalidated = 4 * s.bytes_rx_unvalidated;
+    s.pto_handshake_active = false;
+    _ = try r.pair.server.pollWithStats(0);
+    try testing.expect(!s.pto_handshake_active);
+    try testing.expect(!s.pto_dirty.load(.acquire));
+
+    var eager: EagerPass = .{ .ep = &r.pair.server, .inner_ctx = s.pto_dirty_notify_ctx.?, .inner_fn = s.pto_dirty_notify_fn.? };
+    s.setPtoDirtyNotifier(@ptrCast(&eager), EagerPass.notify);
+    defer s.setPtoDirtyNotifier(eager.inner_ctx, eager.inner_fn);
+    // The client's probe: a Handshake packet with nothing but a PING.
+    const ping = try packet.encodeHandshakeProtected(
+        a,
+        s.version,
+        s.our_scid.bytes[0..s.our_scid.len],
+        s.peer_initial_scid.bytes[0..s.peer_initial_scid.len],
+        0,
+        2,
+        &.{ 1, 0, 0, 0 },
+        s.hs_rx_keys.?,
+    );
+    defer a.free(ping);
+    r.pair.server.testInject(s.peer, ping);
+    try testing.expect(s.address_validated);
+    try testing.expect(eager.ran);
+    try eager.result;
+    _ = try r.pair.server.pollWithStats(0);
+    try testing.expect(s.pto_handshake_active);
+}
+
+test "a Handshake probe is a PING when all CRYPTO data is acknowledged" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id, .client_id = &id });
+    defer r.stop();
+    // Without HANDSHAKE_DONE the client keeps its Handshake keys and flight.
+    r.server_link.drop_short = std.math.maxInt(usize);
+    const c = r.pair.conn;
+    const tracker = &c.crypto_recovery.handshake;
+    const began = support.nowMs();
+    while (tracker.acked.items.len == 0 or tracker.sent.items.len > 0) {
+        try testing.expect(support.nowMs() - began < few_ptos * r.pto_ms);
+        try r.pair.poll();
+    }
+    try testing.expectEqual(c.crypto_tx_off_handshake, tracker.acked.items[0].end);
+
+    const expected = try packet.encodeHandshakeProtected(
+        a,
+        c.version,
+        c.peer_initial_scid.bytes[0..c.peer_initial_scid.len],
+        c.our_scid.bytes[0..c.our_scid.len],
+        @intCast(c.pn_handshake_tx),
+        2,
+        &.{ 1, 0, 0, 0 },
+        c.hs_tx_keys.?,
+    );
+    defer a.free(expected);
+    r.pair.client.test_capture_enabled = true;
+    {
+        c.endpoint_rx_serial_mu.lockUncancelable(io);
+        defer c.endpoint_rx_serial_mu.unlock(io);
+        try r.pair.client.sendPtoProbe(c, .PtoHandshake);
+    }
+    const probe = r.pair.client.capturePop() orelse return error.NoProbe;
+    defer a.free(probe.bytes);
+    try testing.expectEqualSlices(u8, expected, probe.bytes);
+    try testing.expectEqual(@as(usize, 0), r.pair.client.captureLen());
 }

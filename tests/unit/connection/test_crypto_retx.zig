@@ -6,7 +6,8 @@
 
 const std = @import("std");
 const testing = std.testing;
-const crypto_retx = @import("quic_conn").crypto_retx;
+const conn_mod = @import("quic_conn");
+const crypto_retx = conn_mod.crypto_retx;
 const Range = crypto_retx.Range;
 const Tracker = crypto_retx.Tracker;
 const Interval = struct { lo: u64, hi: u64 };
@@ -50,4 +51,24 @@ test "without memory the bytes stay missing" {
     t.noteSent(testing.failing_allocator, 0, all);
     t.onAck(testing.allocator, &[_]Interval{.{ .lo = 0, .hi = 0 }});
     try expectMissing(all, t.nextMissing(all, true));
+}
+
+test "a flight that cannot be replaced for lack of memory stays valid" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    conn.init(&alloc, .Client, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
+    defer conn.deinit();
+    for ([_]@FieldType(conn_mod.Connection, "crypto_retx_initial_off"){ 0, 5 }) |offset| {
+        try conn.retainFlight(.Initial, offset, "hello");
+        try conn.retainFlight(.Handshake, offset, "finished");
+    }
+    var none = testing.failing_allocator;
+    conn.allocator = &none;
+    try testing.expectError(error.OutOfMemory, conn.retainFlight(.Initial, 10, "other"));
+    try testing.expectError(error.OutOfMemory, conn.retainFlight(.Handshake, 13, "other"));
+    conn.allocator = &alloc;
+    try testing.expectEqualStrings("hello", conn.crypto_retx_initial.?);
+    try testing.expectEqual(@as(u64, 5), conn.crypto_retx_initial_off);
+    try testing.expectEqualStrings("finished", conn.crypto_retx_handshake.?);
+    try testing.expectEqual(@as(u64, 5), conn.crypto_retx_handshake_off);
 }
