@@ -7,6 +7,8 @@
 
 const std = @import("std");
 const testing = std.testing;
+const frame = @import("quic_frame");
+const packet = @import("quic_packet");
 const support = @import("peer_auth_support.zig");
 
 const Identity = support.Identity;
@@ -345,4 +347,42 @@ test "a 1-RTT packet that arrives before Finished is dropped and accepted later"
     var data: [8]u8 = undefined;
     const n = try support.api.readStream(s, try support.api.acceptStream(s), &data);
     try testing.expectEqualStrings("DATA", data[0..n]);
+}
+
+test "1-RTT CRYPTO data beyond the buffer limit closes with CRYPTO_BUFFER_EXCEEDED" {
+    try support.skipUnsupported();
+    var f: Fixture = undefined;
+    try f.start(try Identity.create());
+    defer f.stop();
+    const s = try f.accept();
+    try f.expectCompletes();
+    f.pair.server.test_capture_enabled = true;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const chunk = [_]u8{0} ** 1000;
+    var offset: u64 = 1;
+    while (!s.closed and offset < 80 * chunk.len) : (offset += chunk.len) {
+        var buf: [1100]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        _ = try (frame.Frame{ .crypto = .{ .offset = offset, .data = &chunk } }).write(&w);
+        {
+            f.pair.conn.mu.lockUncancelable(io);
+            defer f.pair.conn.mu.unlock(io);
+            f.pair.conn.sendControlFrames(buf[0..w.end]);
+        }
+        try f.pair.pollServer();
+        if (offset < 60 * chunk.len) try testing.expect(!s.closed);
+    }
+    try testing.expect(s.closed);
+    try testing.expectEqual(@as(?anyerror, error.BufferFull), s.last_handshake_error);
+
+    var code: ?u64 = null;
+    while (f.pair.server.capturePop()) |sent| {
+        defer a.free(sent.bytes);
+        const decoded = packet.decodeShortProtected(a, sent.bytes, s.shortHeaderDcid().len, s.app_tx_keys.?, s.pn_app_tx - 1) catch continue;
+        defer a.free(decoded.payload);
+        const first = try frame.decodeOne(decoded.payload);
+        if (first.f == .connection_close) code = first.f.connection_close.error_code;
+    }
+    try testing.expectEqual(@as(?u64, 0x0d), code);
 }
