@@ -288,6 +288,12 @@ pub const SendFault = struct {
     /// Datagrams that still have to fail.
     remaining: usize = 0,
     failed: usize = 0,
+    /// Delay every Handshake packet, including those behind an Initial packet
+    /// in the same datagram, until releaseHandshake.
+    hold_handshake: bool = false,
+    held: std.ArrayList(Held) = .empty,
+
+    const Held = struct { peer: SockAddr, data: []u8 };
 
     const Transport = @FieldType(endpoint_mod.Endpoint, "transport");
 
@@ -304,6 +310,21 @@ pub const SendFault = struct {
 
     pub fn remove(self: *SendFault) void {
         self.ep.transport = self.inner;
+        for (self.held.items) |held| testing.allocator.free(held.data);
+        self.held.deinit(testing.allocator);
+    }
+
+    fn hold(self: *SendFault, peer: SockAddr, data: []const u8) !void {
+        const copy = try testing.allocator.dupe(u8, data);
+        errdefer testing.allocator.free(copy);
+        try self.held.append(testing.allocator, .{ .peer = peer, .data = copy });
+    }
+
+    pub fn releaseHandshake(self: *SendFault) !void {
+        self.hold_handshake = false;
+        for (self.held.items) |held| {
+            if (try self.inner.send(held.peer, held.data) != held.data.len) return error.ShortWrite;
+        }
     }
 
     fn from(raw: *anyopaque) *SendFault {
@@ -315,12 +336,37 @@ pub const SendFault = struct {
         // QUIC v1 long header type: 0 is Initial, 2 is Handshake.
         const long = data.len > 0 and data[0] & 0x80 != 0;
         const kind = if (long) (data[0] >> 4) & 3 else 1;
+        if (self.hold_handshake and (kind == 0 or kind == 2)) {
+            const initial = if (kind == 0) try firstPacket(data) else data[0..0];
+            if (initial.len > 0 and try self.inner.send(peer, initial) != initial.len) return error.ShortWrite;
+            if (initial.len < data.len) try self.hold(peer, data[initial.len..]);
+            return data.len;
+        }
         if (self.remaining > 0 and (kind == 0 or kind == 2)) {
             self.remaining -= 1;
             self.failed += 1;
             return error.WouldBlock;
         }
         return self.inner.send(peer, data);
+    }
+
+    /// The Initial packet at the start of `datagram` (RFC 9000 §17.2.2).
+    fn firstPacket(datagram: []const u8) ![]const u8 {
+        var r: std.Io.Reader = .fixed(datagram);
+        r.toss(5); // first byte and version
+        r.toss(try r.takeByte()); // destination connection ID
+        r.toss(try r.takeByte()); // source connection ID
+        r.toss(@intCast(try takeVarint(&r))); // token
+        const len = try takeVarint(&r);
+        return datagram[0..@intCast(r.seek + len)];
+    }
+
+    fn takeVarint(r: *std.Io.Reader) !u64 {
+        const first = try r.takeByte();
+        var value: u64 = first & 0x3f;
+        const more = (@as(usize, 1) << @intCast(first >> 6)) - 1;
+        for (0..more) |_| value = value << 8 | try r.takeByte();
+        return value;
     }
 
     fn recv(raw: *anyopaque, buf: []u8) anyerror!RecvResult {

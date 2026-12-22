@@ -8,6 +8,8 @@
 
 const std = @import("std");
 const testing = std.testing;
+const frame = @import("quic_frame");
+const packet = @import("quic_packet");
 const support = @import("peer_auth_support.zig");
 const handshake = @import("handshake_integration");
 
@@ -247,4 +249,42 @@ test "a ClientHello retransmitted after a failed first answer completes the hand
     defer fault.remove();
     try expectHandshakeCompletes(&pair);
     try testing.expectEqual(@as(usize, 2), fault.failed);
+}
+
+test "a forged Initial with CRYPTO after ServerHello does not break the genuine handshake" {
+    try support.skipUnsupported();
+    const id = try Identity.create();
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    var pair = plainPair(&id, &anchors);
+    try pair.start();
+    defer pair.stop();
+    // The client gets ServerHello, but no Handshake packet yet, as when an
+    // attacker passes on that part of the first datagram only. It then has
+    // Handshake keys and still accepts Initial packets.
+    var fault: support.SendFault = undefined;
+    fault.install(&pair.server, 0);
+    fault.hold_handshake = true;
+    defer fault.remove();
+    const conn = pair.conn;
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and conn.hs_rx_keys == null) try pair.poll();
+    try testing.expect(conn.hs_rx_keys != null and !conn.initial_keys_dropped);
+    const end = conn.crypto_rx_off_initial;
+
+    // An observer can protect Initial packets: their keys come from the
+    // connection ID on the wire (RFC 9001 §5.2). The message is a Finished.
+    const s = pair.accepted.?;
+    var payload: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&payload);
+    const finished = [_]u8{ msg.finished, 0, 0, 32 } ++ [_]u8{0} ** 32;
+    _ = try (frame.Frame{ .crypto = .{ .offset = end, .data = &finished } }).write(&w);
+    const forged = try packet.encodeInitialProtected(a, s.version, s.peer_initial_scid.bytes[0..s.peer_initial_scid.len], s.our_scid.bytes[0..s.our_scid.len], "", @intCast(s.pn_initial_tx + 1), 2, payload[0..w.end], s.initial_tx_keys.?);
+    defer a.free(forged);
+    try testing.expectEqual(forged.len, try s.send(forged));
+    while (support.nowMs() < deadline and conn.last_handshake_error == null) try pair.pollClient();
+    try testing.expectEqual(end, conn.crypto_rx_off_initial);
+
+    try fault.releaseHandshake();
+    try expectHandshakeCompletes(&pair);
 }
