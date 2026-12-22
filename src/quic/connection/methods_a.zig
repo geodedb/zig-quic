@@ -226,6 +226,10 @@ pub fn bind(comptime Connection: type) type {
             // Do not send MAX_STREAM_DATA for stream 0 unconditionally.
             _ = try (frame.Frame{ .max_data = .{ .max = self.local_max_data } }).write(w);
             _ = try (frame.Frame{ .max_streams_bidi = .{ .max = self.local_max_streams_bidi } }).write(w);
+            // Writing the frames clears their pending bits. The retry must
+            // send them again if this packet does not go out.
+            const pending_new_cid = self.pending_new_cid;
+            errdefer self.pending_new_cid = pending_new_cid;
             _ = try self.writePendingNewConnectionIds(w, 4);
 
             logger.debugPrint("Server: Sending control frames ({} bytes):", .{frames_list.items.len});
@@ -469,7 +473,8 @@ pub fn bind(comptime Connection: type) type {
         /// that the connection cannot complete its handshake.
         pub fn isRetryableSendError(err: anyerror) bool {
             return switch (err) {
-                error.WouldBlock, error.SendFailed, error.ShortWrite, error.OutOfMemory => true,
+                // PoolExhausted: other sends hold every packet buffer now.
+                error.WouldBlock, error.SendFailed, error.ShortWrite, error.OutOfMemory, error.PoolExhausted => true,
                 else => false,
             };
         }

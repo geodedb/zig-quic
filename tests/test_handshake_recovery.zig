@@ -8,7 +8,6 @@
 const std = @import("std");
 const testing = std.testing;
 const frame = @import("quic_frame");
-const packet = @import("quic_packet");
 const support = @import("peer_auth_support.zig");
 
 const Identity = support.Identity;
@@ -90,11 +89,50 @@ test "a server that cannot send HANDSHAKE_DONE keeps the connection and sends it
     // TLS has consumed the client's flight, so it must not see it again.
     try testing.expectEqual(f.pair.conn.crypto_tx_off_handshake, s.crypto_rx_off_handshake);
     try testing.expect(!f.pair.conn.handshake_done_seen);
+    try testing.expect(s.pending_new_cid.count() > 0);
 
     gate.open = true;
     try f.expectCompletes();
+    // The connection IDs that went with the refused packet arrive too.
+    try expectKnowsConnectionIds(f.pair.conn, s);
     try testing.expect(!s.pending_hs_send);
     try testing.expect(s.hs_rx_keys == null and s.hs_tx_keys == null);
+}
+
+/// `peer` knows every connection ID that `s` issued for it, except those that
+/// still wait for a packet: HANDSHAKE_DONE carries at most four.
+fn expectKnowsConnectionIds(peer: *const Connection, s: *const Connection) !void {
+    var issued: usize = 0;
+    for (s.local_cids, 0..) |local, i| {
+        if (!local.in_use or local.sequence == 0 or s.pending_new_cid.isSet(i)) continue;
+        issued += 1;
+        const known = for (peer.peer_cids) |cid| {
+            if (cid.in_use and cid.sequence == local.sequence) break true;
+        } else false;
+        errdefer std.debug.print("connection ID {d} unknown\n", .{local.sequence});
+        try testing.expect(known);
+    }
+    try testing.expect(issued > 0);
+}
+
+test "a server without a free packet buffer keeps the connection and sends HANDSHAKE_DONE later" {
+    try support.skipUnsupported();
+    var f: Fixture = undefined;
+    try f.start(try Identity.create());
+    defer f.stop();
+    const s = try f.accept();
+    s.packet_pool.in_use = @splat(true);
+
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and !s.peer_finished_verified and !s.closed) try f.pair.poll();
+    for (0..20) |_| try f.pair.poll();
+    try testing.expect(s.peer_finished_verified and !s.handshake_done_sent);
+    errdefer std.debug.print("server error {?}\n", .{s.last_handshake_error});
+    try testing.expect(!s.closed);
+
+    s.packet_pool.in_use = @splat(false);
+    try f.expectCompletes();
+    try expectKnowsConnectionIds(f.pair.conn, s);
 }
 
 test "a client Finished that the network refuses is sent again" {
@@ -358,31 +396,18 @@ test "1-RTT CRYPTO data beyond the buffer limit closes with CRYPTO_BUFFER_EXCEED
     try f.expectCompletes();
     f.pair.server.test_capture_enabled = true;
 
-    const io = std.Io.Threaded.global_single_threaded.io();
     const chunk = [_]u8{0} ** 1000;
     var offset: u64 = 1;
     while (!s.closed and offset < 80 * chunk.len) : (offset += chunk.len) {
         var buf: [1100]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         _ = try (frame.Frame{ .crypto = .{ .offset = offset, .data = &chunk } }).write(&w);
-        {
-            f.pair.conn.mu.lockUncancelable(io);
-            defer f.pair.conn.mu.unlock(io);
-            f.pair.conn.sendControlFrames(buf[0..w.end]);
-        }
+        support.sendAppFrames(f.pair.conn, buf[0..w.end]);
         try f.pair.pollServer();
         if (offset < 60 * chunk.len) try testing.expect(!s.closed);
     }
     try testing.expect(s.closed);
     try testing.expectEqual(@as(?anyerror, error.BufferFull), s.last_handshake_error);
 
-    var code: ?u64 = null;
-    while (f.pair.server.capturePop()) |sent| {
-        defer a.free(sent.bytes);
-        const decoded = packet.decodeShortProtected(a, sent.bytes, s.shortHeaderDcid().len, s.app_tx_keys.?, s.pn_app_tx - 1) catch continue;
-        defer a.free(decoded.payload);
-        const first = try frame.decodeOne(decoded.payload);
-        if (first.f == .connection_close) code = first.f.connection_close.error_code;
-    }
-    try testing.expectEqual(@as(?u64, 0x0d), code);
+    try testing.expectEqual(@as(?u64, 0x0d), try support.sentAppCloseCode(&f.pair.server, s));
 }
