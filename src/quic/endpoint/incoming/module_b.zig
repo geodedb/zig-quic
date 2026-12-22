@@ -65,6 +65,8 @@ fn sendHandshakeDatagramFull(send_fn: SendFn, peer: conn_mod.SockAddr, data: []c
 fn cryptoErrorCode(role: conn_mod.Role, err: anyerror) u64 {
     const alert: u8 = switch (err) {
         error.PeerNotAuthenticated => if (role == .Server) 116 else 10, // certificate_required, unexpected_message
+        error.UnexpectedMessage => 10, // unexpected_message
+        error.TooLarge => 50, // decode_error
         error.CertificateValidationFailed => 42, // bad_certificate
         error.FinishedVerifyFailed, error.InvalidSignature => 51, // decrypt_error
         error.OutOfMemory => 80, // internal_error
@@ -179,6 +181,10 @@ fn processHandshakeResolvedWithHeader(
     conn: *conn_mod.Connection,
     header: HandshakeHeader,
 ) void {
+    // RFC 9000 §10.2: a closed connection takes no more input. A second packet
+    // in the same datagram must not advance TLS after a refused handshake.
+    if (conn.closed) return;
+
     // GAP-0200: conn.mu is acquired in narrow scopes below around trackRecvPn*
     // and buildAck* calls only. Holding it for the entire function blocks worker
     // threads from writing to ANY stream on this connection for the duration of

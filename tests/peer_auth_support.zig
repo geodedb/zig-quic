@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 CodePros
+//
+//! Shared fixtures for the peer authentication tests: a loopback endpoint
+//! pair, certificates made for one run, and handshake flights that differ
+//! from a real one but still carry a valid Finished.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+pub const api = @import("quic_api");
+pub const cfg = @import("quic_config");
+const endpoint_mod = @import("quic_endpoint");
+const key_schedule = @import("quic_tls");
+const build_options = @import("quic_build_options");
+
+pub const alpn = [_][]const u8{"h3"};
+pub const server_name = "localhost";
+/// Upper bound for one loopback exchange; generous because CI hosts are busy.
+pub const exchange_timeout_ms: i64 = 20_000;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Connection = api.Connection;
+const SockAddr = @FieldType(Connection, "peer");
+
+pub fn nowMs() i64 {
+    const ns = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds;
+    return @intCast(@divFloor(ns, std.time.ns_per_ms));
+}
+
+pub fn skipUnsupported() !void {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // Loopback handshakes do not complete under the FIPS key-share policy.
+    if (build_options.fips) return error.SkipZigTest;
+}
+
+pub const Pair = struct {
+    server_cfg: cfg.QuicConfig,
+    client_cfg: cfg.QuicConfig,
+    server: endpoint_mod.Endpoint = undefined,
+    client: endpoint_mod.Endpoint = undefined,
+    conn: *Connection = undefined,
+    accepted: ?*Connection = null,
+
+    pub fn start(self: *Pair) !void {
+        self.server = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &self.server_cfg);
+        errdefer self.server.deinit();
+        self.client = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &self.client_cfg);
+        errdefer self.client.deinit();
+        var buf: [32]u8 = undefined;
+        const addr = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{api.getPort(&self.server)});
+        self.conn = try api.connect(&self.client, addr, server_name);
+    }
+
+    pub fn stop(self: *Pair) void {
+        self.client.deinit();
+        self.server.deinit();
+    }
+
+    pub fn pollServer(self: *Pair) !void {
+        _ = try self.server.pollWithStats(1);
+        if (self.accepted == null) self.accepted = self.server.popAccepted();
+    }
+
+    pub fn pollClient(self: *Pair) !void {
+        _ = try self.client.pollWithStats(1);
+    }
+
+    pub fn poll(self: *Pair) !void {
+        try self.pollServer();
+        try self.pollClient();
+    }
+};
+
+/// A CA and a P-256 leaf issued by it, valid for both roles, created per run.
+pub const Identity = struct {
+    ca: []u8,
+    cert: []u8,
+    key: []u8,
+
+    pub fn create() !Identity {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try openssl(tmp.dir, &.{ "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=QUIC test CA", "-days", "1", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign" });
+        try openssl(tmp.dir, &.{ "openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "key.pem" });
+        try openssl(tmp.dir, &.{ "openssl", "req", "-new", "-key", "key.pem", "-out", "leaf.csr", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-addext", "extendedKeyUsage=serverAuth,clientAuth", "-addext", "basicConstraints=critical,CA:FALSE" });
+        try openssl(tmp.dir, &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-copy_extensions", "copy", "-days", "1", "-out", "cert.pem" });
+        const ca = try load(tmp.dir, "ca.pem", api.pem.parseCertificate);
+        errdefer testing.allocator.free(ca);
+        const cert = try load(tmp.dir, "cert.pem", api.pem.parseCertificate);
+        errdefer testing.allocator.free(cert);
+        return .{ .ca = ca, .cert = cert, .key = try load(tmp.dir, "key.pem", api.pem.parsePrivateKey) };
+    }
+
+    pub fn deinit(self: Identity) void {
+        testing.allocator.free(self.ca);
+        testing.allocator.free(self.cert);
+        testing.allocator.free(self.key);
+    }
+
+    fn openssl(dir: std.Io.Dir, args: []const []const u8) !void {
+        const result = try std.process.run(testing.allocator, testing.io, .{ .argv = args, .cwd = .{ .dir = dir } });
+        defer testing.allocator.free(result.stdout);
+        defer testing.allocator.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) return error.CertificateGenerationFailed;
+    }
+
+    fn load(dir: std.Io.Dir, path: []const u8, comptime parse: anytype) ![]u8 {
+        var buf: [16 * 1024]u8 = undefined;
+        const pem = try dir.readFile(testing.io, path, &buf);
+        return parse(testing.allocator, pem);
+    }
+};
+
+/// TLS handshake message types used by the tests (RFC 8446 §4).
+pub const msg = struct {
+    pub const certificate: u8 = 11;
+    pub const certificate_verify: u8 = 15;
+    pub const finished: u8 = 20;
+};
+
+/// The first message of `kind` in `flight`, header included.
+pub fn message(flight: []const u8, kind: u8) ![]const u8 {
+    var off: usize = 0;
+    while (off + 4 <= flight.len) {
+        const len = 4 + @as(usize, std.mem.readInt(u24, flight[off + 1 ..][0..3], .big));
+        if (off + len > flight.len) return error.TruncatedFlight;
+        if (flight[off] == kind) return flight[off..][0..len];
+        off += len;
+    }
+    return error.MessageNotFound;
+}
+
+/// A Certificate message (RFC 8446 §4.4.2) that carries `der` alone.
+pub fn appendCertificate(out: *std.ArrayList(u8), der: []const u8) !void {
+    const a = testing.allocator;
+    const entry = 3 + der.len + 2;
+    var len: [3]u8 = undefined;
+    try out.append(a, msg.certificate);
+    std.mem.writeInt(u24, &len, @intCast(1 + 3 + entry), .big);
+    try out.appendSlice(a, &len);
+    try out.append(a, 0); // certificate_request_context
+    std.mem.writeInt(u24, &len, @intCast(entry), .big);
+    try out.appendSlice(a, &len);
+    std.mem.writeInt(u24, &len, @intCast(der.len), .big);
+    try out.appendSlice(a, &len);
+    try out.appendSlice(a, der);
+    try out.appendSlice(a, &.{ 0, 0 }); // extensions
+}
+
+/// Append the Finished that `signer` would send after `transcript`. The
+/// sender of a flight always knows this secret, so a hostile peer can finish
+/// any sequence of messages that it chose itself.
+pub fn appendFinished(out: *std.ArrayList(u8), signer: *Connection, transcript: []const []const u8) !void {
+    var hash = Sha256.init(.{});
+    for (transcript) |part| hash.update(part);
+    hash.update(out.items);
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    const transcript_hash = key_schedule.Secret.fromSlice(.sha256, &digest);
+    const secret = &signer.tls_context.?.secrets.slot(.Handshake, .send).value;
+    const verify_data = key_schedule.deriveFinishedVerifyDataHash(.sha256, secret, &transcript_hash);
+    try out.appendSlice(testing.allocator, &.{ msg.finished, 0, 0, 32 });
+    try out.appendSlice(testing.allocator, verify_data.slice());
+}
+
+/// The messages of one handshake, copied before the endpoints release them.
+pub const Transcript = struct {
+    client_hello: []u8 = &.{},
+    server_hello: []u8 = &.{},
+    server_flight: []u8 = &.{},
+
+    pub fn deinit(self: *Transcript) void {
+        testing.allocator.free(self.client_hello);
+        testing.allocator.free(self.server_hello);
+        testing.allocator.free(self.server_flight);
+    }
+
+    /// Run the server until it has built its flight, and do not let the client
+    /// read that flight: its connection still waits for ServerHello.
+    pub fn capture(pair: *Pair) !Transcript {
+        var self = Transcript{};
+        errdefer self.deinit();
+        const deadline = nowMs() + exchange_timeout_ms;
+        while (nowMs() < deadline) {
+            try pair.pollServer();
+            const s = pair.accepted orelse {
+                // Sends the ClientHello; nothing has been answered yet.
+                try pair.pollClient();
+                continue;
+            };
+            const hello = s.crypto_retx_initial orelse continue;
+            const flight = s.crypto_retx_handshake orelse continue;
+            self.client_hello = try testing.allocator.dupe(u8, pair.conn.crypto_retx_initial orelse return error.MissingClientHello);
+            self.server_hello = try testing.allocator.dupe(u8, hello);
+            self.server_flight = try testing.allocator.dupe(u8, flight);
+            return self;
+        }
+        return error.ServerFlightTimeout;
+    }
+};
+
+/// Holds back the client's Handshake flight so that a test can replace it.
+pub const FlightGate = struct {
+    conn: *Connection,
+    inner_ctx: *anyopaque,
+    inner_fn: *const fn (ctx: *anyopaque, c: *Connection, data: []const u8) anyerror!usize,
+    open: bool = false,
+
+    pub fn install(self: *FlightGate, conn: *Connection) !void {
+        self.* = .{
+            .conn = conn,
+            .inner_ctx = conn.sender_ctx orelse return error.NoEndpointSender,
+            .inner_fn = conn.sender_fn orelse return error.NoEndpointSender,
+        };
+        conn.setSender(@ptrCast(self), send);
+    }
+
+    pub fn remove(self: *FlightGate) void {
+        self.conn.setSender(self.inner_ctx, self.inner_fn);
+    }
+
+    fn send(raw: *anyopaque, c: *Connection, data: []const u8) anyerror!usize {
+        const self: *FlightGate = @ptrCast(@alignCast(raw));
+        // Long header, QUIC v1 Handshake type.
+        if (!self.open and data.len > 0 and data[0] & 0xf0 == 0xe0) return error.WouldBlock;
+        return self.inner_fn(self.inner_ctx, c, data);
+    }
+};
+
+/// Makes the server's next Initial or Handshake datagrams fail, as a full UDP
+/// socket buffer does. Everything else passes.
+pub const SendFault = struct {
+    ep: *endpoint_mod.Endpoint,
+    inner: Transport,
+    /// Datagrams that still have to fail.
+    remaining: usize = 0,
+    failed: usize = 0,
+
+    const Transport = @FieldType(endpoint_mod.Endpoint, "transport");
+
+    pub fn install(self: *SendFault, ep: *endpoint_mod.Endpoint, count: usize) void {
+        self.* = .{ .ep = ep, .inner = ep.transport, .remaining = count };
+        ep.transport.context = @ptrCast(self);
+        ep.transport.sendFn = send;
+        ep.transport.sendBatchFn = null;
+        ep.transport.recvFn = recv;
+        ep.transport.recvBatchFn = null;
+        ep.transport.pollFn = poll;
+        ep.transport.getLocalAddrFn = localAddr;
+    }
+
+    pub fn remove(self: *SendFault) void {
+        self.ep.transport = self.inner;
+    }
+
+    fn from(raw: *anyopaque) *SendFault {
+        return @ptrCast(@alignCast(raw));
+    }
+
+    fn send(raw: *anyopaque, peer: SockAddr, data: []const u8) anyerror!usize {
+        const self = from(raw);
+        // QUIC v1 long header type: 0 is Initial, 2 is Handshake.
+        const long = data.len > 0 and data[0] & 0x80 != 0;
+        const kind = if (long) (data[0] >> 4) & 3 else 1;
+        if (self.remaining > 0 and (kind == 0 or kind == 2)) {
+            self.remaining -= 1;
+            self.failed += 1;
+            return error.WouldBlock;
+        }
+        return self.inner.send(peer, data);
+    }
+
+    fn recv(raw: *anyopaque, buf: []u8) anyerror!RecvResult {
+        return from(raw).inner.recv(buf);
+    }
+
+    fn poll(raw: *anyopaque, timeout_ms: i32) anyerror!void {
+        return from(raw).inner.poll(timeout_ms);
+    }
+
+    fn localAddr(raw: *anyopaque) anyerror!SockAddr {
+        return from(raw).inner.getLocalAddr();
+    }
+
+    const RecvResult = @typeInfo(@typeInfo(@typeInfo(@FieldType(Transport, "recvFn")).pointer.child).@"fn".return_type.?).error_union.payload;
+};

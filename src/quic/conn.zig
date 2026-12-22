@@ -31,6 +31,7 @@ const byteorder = @import("byteorder");
 const reset_token = @import("connection/reset_token.zig");
 const anti_replay = @import("anti_replay.zig");
 const pmtud_mod = @import("connection/pmtud.zig");
+pub const handshake_order = @import("endpoint/handshake_order.zig");
 
 pub const AckRange = frame.AckRange;
 pub const AckError = @import("connection/methods_b.zig").AckError;
@@ -1033,6 +1034,7 @@ pub const Connection = struct {
     crypto_tx_off_handshake: u64 = 0,
     crypto_rx_off_initial: u64 = 0,
     crypto_rx_off_handshake: u64 = 0,
+    crypto_rx_off_app: u64 = 0,
     crypto_retx_initial: ?[]u8 = null,
     crypto_retx_initial_off: u64 = 0,
     crypto_retx_handshake: ?[]u8 = null,
@@ -1048,6 +1050,9 @@ pub const Connection = struct {
     // CRYPTO frame reassembly buffers for out-of-order frames
     crypto_buffer_initial: CryptoBuffer = .{},
     crypto_buffer_handshake: CryptoBuffer = .{},
+    crypto_buffer_app: CryptoBuffer = .{},
+    /// Message order in each CRYPTO stream. Reset with the TLS context.
+    crypto_order: handshake_order.Guards = .init(.client),
 
     // --- DPLPMTUD (RFC 9000 §14.2–§14.4) minimal state ---
     /// Current believed path MTU (UDP payload size), never below 1200. RFC 9000
@@ -1560,11 +1565,14 @@ pub const Connection = struct {
         self.crypto_tx_off_handshake = 0;
         self.crypto_rx_off_initial = 0;
         self.crypto_rx_off_handshake = 0;
+        self.crypto_rx_off_app = 0;
         self.crypto_retx_initial_off = 0;
         self.crypto_retx_handshake_off = 0;
         // Initialize crypto reassembly buffers
         self.crypto_buffer_initial = .{};
         self.crypto_buffer_handshake = .{};
+        self.crypto_buffer_app = .{};
+        self.resetCryptoOrder();
         self.packet_pool = .{};
         // Initialize PMTUD state
         // PHASE 57 PART 17: Use 1500 (Ethernet MTU) instead of 1200 (IPv6 minimum)
@@ -1773,6 +1781,13 @@ pub const Connection = struct {
         // Clear CRYPTO reassembly buffers
         self.crypto_buffer_initial.clear(self.allocator.*);
         self.crypto_buffer_handshake.clear(self.allocator.*);
+        self.crypto_buffer_app.clear(self.allocator.*);
+    }
+
+    /// Expect the first message of each CRYPTO stream again. Call it whenever
+    /// the TLS context is created anew.
+    pub fn resetCryptoOrder(self: *Connection) void {
+        self.crypto_order = .init(if (self.role == .Client) .client else .server);
     }
 
     pub fn acquireEndpointRxRef(self: *Connection) bool {
@@ -2409,16 +2424,10 @@ pub const Connection = struct {
     pub const sendHandshakeCrypto = methods_a.sendHandshakeCrypto;
     pub const flushClientHandshakeCrypto = methods_a.flushClientHandshakeCrypto;
     pub const pushCrypto = methods_a.pushCrypto;
-    pub const afterInitialCryptoChunk = methods_a.afterInitialCryptoChunk;
-    pub const processBufferedInitial = methods_a.processBufferedInitial;
-    pub const processBufferedHandshake = methods_a.processBufferedHandshake;
-    pub const handleCryptoFrameGeneric = methods_a.handleCryptoFrameGeneric;
-    pub const afterInitialWrapper = methods_a.afterInitialWrapper;
-    pub const afterHandshakeWrapper = methods_a.afterHandshakeWrapper;
-    pub const continueInitial = methods_a.continueInitial;
-    pub const continueHandshake = methods_a.continueHandshake;
     pub const handleInitialCrypto = methods_a.handleInitialCrypto;
     pub const handleHandshakeCrypto = methods_a.handleHandshakeCrypto;
+    pub const receiveAppCrypto = methods_a.receiveAppCrypto;
+    pub const checkAppCrypto = methods_a.checkAppCrypto;
     pub const maybeDeriveAppKeysAfterFlush = methods_a.maybeDeriveAppKeysAfterFlush;
     pub const getNegotiatedAlpn = methods_a.getNegotiatedAlpn;
     pub const getPeerTransportParams = methods_a.getPeerTransportParams;

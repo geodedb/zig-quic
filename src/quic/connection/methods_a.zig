@@ -6,6 +6,7 @@ const frame = @import("quic_frame");
 const recovery = @import("quic_recovery");
 const ks = @import("quic_tls");
 const logger = @import("quic_logger");
+const handshake_order = @import("../endpoint/handshake_order.zig");
 
 pub fn bind(comptime Connection: type) type {
     return struct {
@@ -472,20 +473,51 @@ pub fn bind(comptime Connection: type) type {
             self.maybeDeriveAppKeysAfterFlush();
         }
 
-        /// Feed received CRYPTO bytes to the TLS Context and derive keys when secrets become available.
-        pub fn pushCrypto(self: *Connection, hs: []const u8) !void {
-            const tls_ctx = self.tls_context orelse return; // No-op if TLS Context not initialized (test scenarios)
+        /// CRYPTO streams that feed TLS. 1-RTT CRYPTO is checked and dropped
+        /// (see receiveAppCrypto).
+        pub const CryptoSpace = enum { Initial, Handshake };
 
-            // Determine encryption level based on which keys are installed.
-            // NOTE: hs_rx_keys must be checked BEFORE app_rx_keys because the server
-            // installs Application rx keys during Initial processing (via onSecretAvailable),
-            // so when it later receives the client's Handshake Finished, both hs_rx_keys and
-            // app_rx_keys are non-null. The correct level is Handshake — that is what the
-            // caller (handleHandshakeCrypto) is processing.
-            const level: tls13.EncryptionLevel = blk: {
-                if (self.hs_rx_keys != null) break :blk .Handshake;
-                if (self.app_rx_keys != null) break :blk .Application;
-                break :blk .Initial;
+        fn cryptoRxOffset(self: *Connection, space: CryptoSpace) *u64 {
+            return switch (space) {
+                .Initial => &self.crypto_rx_off_initial,
+                .Handshake => &self.crypto_rx_off_handshake,
+            };
+        }
+
+        /// Give TLS the next bytes of a CRYPTO stream once the message order
+        /// allows them, and advance the receive offset as soon as TLS has
+        /// accepted them. Later work may fail; the bytes must never reach TLS
+        /// a second time. Caller holds tls_context_mu.
+        fn feedTls(self: *Connection, tls_ctx: *tls13.Context, space: CryptoSpace, hs: []const u8) !void {
+            const guard = switch (space) {
+                .Initial => &self.crypto_order.initial,
+                .Handshake => &self.crypto_order.handshake,
+            };
+            var checked = guard.*;
+            try checked.feed(.{
+                .client_cert_requested = tls_ctx.config.request_client_cert,
+                .hello_retry_sent = tls_ctx.hrr_sent,
+            }, hs);
+            try tls_ctx.processCrypto(switch (space) {
+                .Initial => .Initial,
+                .Handshake => .Handshake,
+            }, hs);
+            guard.* = checked;
+            cryptoRxOffset(self, space).* += hs.len;
+        }
+
+        /// Process received, contiguous CRYPTO bytes: feed them to TLS and
+        /// derive keys when secrets become available. The packet number space
+        /// that carried the bytes is their encryption level (RFC 9001 §4.1.3).
+        pub fn pushCrypto(self: *Connection, space: CryptoSpace, hs: []const u8) !void {
+            const tls_ctx = self.tls_context orelse {
+                // No TLS Context (test scenarios): consume the bytes.
+                cryptoRxOffset(self, space).* += hs.len;
+                return;
+            };
+            const level: tls13.EncryptionLevel = switch (space) {
+                .Initial => .Initial,
+                .Handshake => .Handshake,
             };
 
             logger.debugPrint("pushCrypto: role={s}, level={s}, hs_len={}\n", .{
@@ -519,8 +551,8 @@ pub fn bind(comptime Connection: type) type {
             defer self.tls_context_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
             // Process CRYPTO data through TLS Context
-            tls_ctx.processCrypto(level, hs) catch |err| {
-                logger.debugPrint("pushCrypto: processCrypto failed with error: {}\n", .{err});
+            feedTls(self, tls_ctx, space, hs) catch |err| {
+                logger.debugPrint("pushCrypto: failed with error: {}\n", .{err});
                 logger.debugPrint("  role={s}, level={s}, hs_len={}\n", .{
                     if (self.role == .Server) "Server" else "Client",
                     @tagName(level),
@@ -623,146 +655,81 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
-        pub fn afterInitialCryptoChunk(self: *Connection) void {
-            _ = self;
-        }
-
-        pub fn processBufferedInitial(
-            self: *Connection,
-            allocator: *std.mem.Allocator,
-        ) !void {
-            // NOTE: Caller must set current connection context via handshake_integration.setCurrentConnection()
-            // before calling this function for TLS Context to work properly (Phase 21.2)
-            while (self.crypto_buffer_initial.getContiguous(self.crypto_rx_off_initial)) |fragments| {
+        /// Feed buffered CRYPTO data that has become contiguous.
+        /// NOTE: Caller must set current connection context via
+        /// handshake_integration.setCurrentConnection() (Phase 21.2).
+        fn drainCrypto(self: *Connection, allocator: *std.mem.Allocator, space: CryptoSpace) !void {
+            const buffer = switch (space) {
+                .Initial => &self.crypto_buffer_initial,
+                .Handshake => &self.crypto_buffer_handshake,
+            };
+            while (buffer.getContiguous(cryptoRxOffset(self, space).*)) |fragments| {
                 for (fragments) |frag| {
-                    if (frag.data.len == 0) continue;
-                    try self.pushCrypto(frag.data);
-                    self.crypto_rx_off_initial += @intCast(frag.data.len);
-                    afterInitialCryptoChunk(self);
+                    if (frag.data.len > 0) try self.pushCrypto(space, frag.data);
                 }
-
-                self.crypto_buffer_initial.removeProcessed(fragments.len, allocator.*);
+                buffer.removeProcessed(fragments.len, allocator.*);
             }
         }
 
-        pub fn processBufferedHandshake(
+        /// Process one CRYPTO frame. Returns whether it is ack-eliciting;
+        /// duplicates are, so that the peer stops retransmitting them and a
+        /// lost flight is sent again.
+        fn receiveCrypto(
             self: *Connection,
             allocator: *std.mem.Allocator,
-        ) !void {
-            // NOTE: Caller must set current connection context via handshake_integration.setCurrentConnection()
-            // before calling this function for TLS Context to work properly (Phase 21.2)
-            while (self.crypto_buffer_handshake.getContiguous(self.crypto_rx_off_handshake)) |fragments| {
-                for (fragments) |frag| {
-                    if (frag.data.len == 0) continue;
-                    try self.pushCrypto(frag.data);
-                    self.crypto_rx_off_handshake += @intCast(frag.data.len);
-                }
-
-                self.crypto_buffer_handshake.removeProcessed(fragments.len, allocator.*);
-            }
-        }
-
-        pub fn handleCryptoFrameGeneric(
-            self: *Connection,
-            allocator: *std.mem.Allocator,
-            offset: u64,
-            data: []const u8,
-            expected_offset: *u64,
-            buffer: anytype,
-            after: anytype,
-            continuation: anytype,
-        ) !bool {
-            var ack_eliciting = false;
-            const expected = expected_offset.*;
-            const is_handshake = expected_offset == &self.crypto_rx_off_handshake;
-            if (self.role == .Client and is_handshake) {
-                logger.debugPrint("[CRYPTO-HS-CLIENT] recv offset={} len={} expected={}\n", .{ offset, data.len, expected });
-            }
-
-            if (offset == expected) {
-                if (data.len > 0) {
-                    try self.pushCrypto(data);
-                    expected_offset.* += @intCast(data.len);
-                    ack_eliciting = true;
-                    try after(self);
-                }
-                try continuation(self, allocator);
-            } else if (offset > expected) {
-                try buffer.add(offset, data, allocator.*);
-                if (data.len > 0) ack_eliciting = true;
-            } else {
-                const overlap = expected - offset;
-                if (overlap < data.len) {
-                    const new_data = data[@intCast(overlap)..];
-                    if (new_data.len > 0) {
-                        try self.pushCrypto(new_data);
-                        expected_offset.* += @intCast(new_data.len);
-                        ack_eliciting = true;
-                        try after(self);
-                        try continuation(self, allocator);
-                    }
-                } else if (data.len > 0) {
-                    // Full duplicate CRYPTO frame.
-                    // Keep this ack-eliciting so the endpoint can emit ACKs and
-                    // retransmit pending handshake flight data (e.g., lost HRR/SH).
-                    ack_eliciting = true;
-                }
-            }
-
-            return ack_eliciting;
-        }
-
-        pub fn afterInitialWrapper(self: *Connection) !void {
-            afterInitialCryptoChunk(self);
-        }
-
-        pub fn afterHandshakeWrapper(self: *Connection) !void {
-            _ = self;
-            // no-op for handshake space
-        }
-
-        pub fn continueInitial(self: *Connection, allocator: *std.mem.Allocator) !void {
-            try processBufferedInitial(self, allocator);
-        }
-
-        pub fn continueHandshake(self: *Connection, allocator: *std.mem.Allocator) !void {
-            try processBufferedHandshake(self, allocator);
-        }
-
-        pub fn handleInitialCrypto(
-            self: *Connection,
-            allocator: *std.mem.Allocator,
+            space: CryptoSpace,
             offset: u64,
             data: []const u8,
         ) !bool {
-            return handleCryptoFrameGeneric(
-                self,
-                allocator,
-                offset,
-                data,
-                &self.crypto_rx_off_initial,
-                &self.crypto_buffer_initial,
-                afterInitialWrapper,
-                continueInitial,
-            );
+            const expected = cryptoRxOffset(self, space).*;
+            if (offset > expected) {
+                switch (space) {
+                    .Initial => try self.crypto_buffer_initial.add(offset, data, allocator.*),
+                    .Handshake => try self.crypto_buffer_handshake.add(offset, data, allocator.*),
+                }
+                return data.len > 0;
+            }
+            const consumed = expected - offset;
+            if (consumed >= data.len) return data.len > 0;
+            try self.pushCrypto(space, data[@intCast(consumed)..]);
+
+            drainCrypto(self, allocator, space) catch |err| {
+                if (space == .Handshake) return err;
+                // Anyone who saw the first Initial can forge fragments. This
+                // frame itself was good: drop only what was buffered.
+                logger.debugPrint("Buffered Initial CRYPTO refused: {}\n", .{err});
+                self.crypto_buffer_initial.clear(allocator.*);
+                self.last_handshake_error = err;
+            };
+            return true;
         }
 
-        pub fn handleHandshakeCrypto(
-            self: *Connection,
-            allocator: *std.mem.Allocator,
-            offset: u64,
-            data: []const u8,
-        ) !bool {
-            return handleCryptoFrameGeneric(
-                self,
-                allocator,
-                offset,
-                data,
-                &self.crypto_rx_off_handshake,
-                &self.crypto_buffer_handshake,
-                afterHandshakeWrapper,
-                continueHandshake,
-            );
+        pub fn handleInitialCrypto(self: *Connection, allocator: *std.mem.Allocator, offset: u64, data: []const u8) !bool {
+            return receiveCrypto(self, allocator, .Initial, offset, data);
+        }
+
+        pub fn handleHandshakeCrypto(self: *Connection, allocator: *std.mem.Allocator, offset: u64, data: []const u8) !bool {
+            return receiveCrypto(self, allocator, .Handshake, offset, data);
+        }
+
+        /// Check a CRYPTO frame from a 1-RTT packet. Only NewSessionTicket is
+        /// allowed there, and only from a server; TLS KeyUpdate and
+        /// post-handshake authentication are not (RFC 9001 §4.4, §6). This
+        /// stack does not resume sessions, so accepted bytes are dropped.
+        pub fn receiveAppCrypto(self: *Connection, allocator: *std.mem.Allocator, offset: u64, data: []const u8) !void {
+            if (offset > self.crypto_rx_off_app) return self.crypto_buffer_app.add(offset, data, allocator.*);
+            const consumed = self.crypto_rx_off_app - offset;
+            if (consumed >= data.len) return;
+            try self.checkAppCrypto(data[@intCast(consumed)..]);
+            while (self.crypto_buffer_app.getContiguous(self.crypto_rx_off_app)) |fragments| {
+                for (fragments) |frag| try self.checkAppCrypto(frag.data);
+                self.crypto_buffer_app.removeProcessed(fragments.len, allocator.*);
+            }
+        }
+
+        pub fn checkAppCrypto(self: *Connection, data: []const u8) !void {
+            try self.crypto_order.application.feed(.{}, data);
+            self.crypto_rx_off_app += data.len;
         }
 
         /// Attempt to derive 1-RTT keys if both Finished messages have been exchanged.

@@ -131,6 +131,22 @@ pub fn handlePing(ctx: *FrameContext) FrameResult {
     return .{ .saw_ack_eliciting = true };
 }
 
+/// Handle a CRYPTO frame in a 1-RTT packet (RFC 9001 §4.1.3).
+fn handleCrypto(ctx: *FrameContext, offset: u64, data: []const u8) FrameResult {
+    ctx.conn.receiveAppCrypto(ctx.allocator, offset, data) catch |err| {
+        ctx.conn.last_handshake_error = err;
+        const code: u64 = switch (err) {
+            error.UnexpectedMessage => 0x010a, // CRYPTO_ERROR unexpected_message
+            error.TooLarge => 0x0132, // CRYPTO_ERROR decode_error
+            error.InvalidCryptoOffset => 0x07, // FRAME_ENCODING_ERROR
+            error.BufferFull => 0x0d, // CRYPTO_BUFFER_EXCEEDED
+            error.OutOfMemory => 0x01, // INTERNAL_ERROR
+        };
+        return closeWithError(ctx, code, "CRYPTO refused");
+    };
+    return .{ .saw_ack_eliciting = true };
+}
+
 /// Handle NEW_CONNECTION_ID frame (RFC 9000 §19.15).
 /// Records stateless reset token and updates connection ID management.
 ///
@@ -682,11 +698,10 @@ pub fn processFrame(ctx: *FrameContext, fr: frame.Frame) !FrameResult {
             return .{ .saw_ack_eliciting = true };
         },
         // PADDING (RFC 9000 §19.1): no-op by definition.
-        // CRYPTO: handled by the handshake integration layer, not the 1-RTT frame dispatcher.
         // Unknown wire types never reach here -- they are caught by frame.decodeOne()
         // returning error.Unsupported before processFrame is called.
         .padding => .{},
-        .crypto => .{},
+        .crypto => |cr| handleCrypto(ctx, cr.offset, cr.data),
     };
 }
 

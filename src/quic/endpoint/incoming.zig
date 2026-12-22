@@ -805,15 +805,6 @@ pub fn processInitialResolved(
     handshake_integration.setCurrentConnection(if (@TypeOf(conn) == **conn_mod.Connection) conn.* else conn);
     defer handshake_integration.clearCurrentConnection();
 
-    // Update packet number tracking (RFC 9000 §13.2)
-    // MUST use trackRecvPnInitial() to properly update the bitmap window
-    logger.debugPrint("[processInitial] Tracking received packet number: {}\n", .{decrypted.packet_number});
-    conn.trackRecvPnInitial(decrypted.packet_number);
-    logger.debugPrint("[processInitial] After tracking - pn_initial.max={}, have_any={}\n", .{
-        conn.pn_initial.max,
-        conn.pn_initial.have_any,
-    });
-
     // Track bytes received from unvalidated address (anti-amplification)
     if (conn.role == .Server and !conn.address_validated) {
         conn.addRxUnvalidated(bytes.len);
@@ -866,25 +857,13 @@ pub fn processInitialResolved(
                     ctx.allocator,
                     cr.offset,
                     cr.data,
-                ) catch |err| blk: {
-                    logger.debugPrint("processInitial: handleInitialCrypto error: {}\n", .{err});
-
-                    // BUGFIX: Handle DuplicateClientHello gracefully
-                    // This happens when the client retransmits an Initial packet we already processed.
-                    // The TLS context rejects it as duplicate, but this is normal QUIC behavior.
-                    // We should NOT destroy the TLS context - just ignore the duplicate and continue.
-                    if (err == error.DuplicateClientHello) {
-                        logger.debugPrint("processInitial: Ignoring duplicate ClientHello (likely retransmission)\n", .{});
-                        // Continue processing - the TLS state machine is still valid
-                        // We may have already sent ServerHello, or we're about to
-                        break :blk true; // Treat as if we saw crypto data
-                    }
-
-                    // For other errors, retain the transport-visible failure so
-                    // callers/tests can distinguish a bad handshake from a normal
-                    // retransmission.
+                ) catch |err| {
+                    // Anyone who saw the first Initial can forge this packet
+                    // (RFC 9001 §5.2), so it must not end the connection:
+                    // drop it, without acknowledging it.
+                    logger.debugPrint("processInitial: handleInitialCrypto error, dropping the packet: {}\n", .{err});
                     conn.last_handshake_error = err;
-                    break :blk false;
+                    return;
                 };
 
                 if (ack_needed) {
@@ -924,6 +903,16 @@ pub fn processInitialResolved(
             },
         }
     }
+
+    // Update packet number tracking (RFC 9000 §13.2), only now: a packet
+    // dropped above must not be acknowledged.
+    // MUST use trackRecvPnInitial() to properly update the bitmap window
+    logger.debugPrint("[processInitial] Tracking received packet number: {}\n", .{decrypted.packet_number});
+    conn.trackRecvPnInitial(decrypted.packet_number);
+    logger.debugPrint("[processInitial] After tracking - pn_initial.max={}, have_any={}\n", .{
+        conn.pn_initial.max,
+        conn.pn_initial.have_any,
+    });
 
     // Record ack-eliciting reception for ACK generation
     if (saw_ack_eliciting) {

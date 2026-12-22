@@ -2736,6 +2736,9 @@ pub const Endpoint = struct {
                 self.cfg.inline_ca_chain_der, // GAP-0838: CA trust anchors (post-Retry rebuild)
             ) catch return;
             tls_ctx.* = fresh_tls;
+            // The server starts its CRYPTO stream again as well.
+            c.crypto_buffer_initial.clear(self.allocator);
+            c.resetCryptoOrder();
             if (c.server_name) |name| {
                 tls_ctx.config.server_name = name;
             }

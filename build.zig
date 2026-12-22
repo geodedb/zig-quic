@@ -3127,6 +3127,23 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-auth", "Verify that a handshake completes only with an authenticated peer").dependOn(&run_peer_auth.step);
     if (filter == null) test_step.dependOn(&run_peer_auth.step);
 
+    const handshake_order_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order.zig", target, optimize);
+    handshake_order_tests.root_module.addImport("quic_api", quic_api_mod);
+    handshake_order_tests.root_module.addImport("quic_config", quic_config_mod);
+    handshake_order_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    handshake_order_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    handshake_order_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    handshake_order_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_handshake_order = b.addRunArtifact(handshake_order_tests);
+    b.step("test-handshake-order", "Verify that TLS messages out of order cannot change the peer's identity").dependOn(&run_handshake_order.step);
+    if (filter == null) test_step.dependOn(&run_handshake_order.step);
+
+    const order_guard_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order_guard.zig", target, optimize);
+    order_guard_tests.root_module.addImport("quic_conn", quic_conn_mod);
+    const run_order_guard = b.addRunArtifact(order_guard_tests);
+    b.step("test-handshake-order-guard", "Verify the TLS message order guard on split and random streams").dependOn(&run_order_guard.step);
+    if (filter == null) test_step.dependOn(&run_order_guard.step);
+
     const ack_validation_tests = addTst(b, testlog_mod, compat_mod, "tests/test_ack_validation.zig", target, optimize);
     ack_validation_tests.root_module.addImport("quic_api", quic_api_mod);
     ack_validation_tests.root_module.addImport("quic_config", quic_config_mod);
