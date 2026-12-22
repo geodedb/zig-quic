@@ -272,3 +272,77 @@ test "a fragment that cannot be stored is not acknowledged and can be sent again
     try sendFragment(f.pair.conn, 0, flight[0..start]);
     try f.expectCompletes();
 }
+
+test "a closed connection sends no Handshake probe" {
+    try support.skipUnsupported();
+    var f: Fixture = undefined;
+    try f.start(try Identity.create());
+    defer f.stop();
+    const s = try f.accept();
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and !s.pto_handshake_active) try f.pair.pollServer();
+    try testing.expect(s.pto_handshake_active);
+
+    const next = s.pn_handshake_tx;
+    s.markClosed();
+    f.pair.server.forceExpireAllTimers();
+    for (0..5) |_| try f.pair.pollServer();
+    try testing.expectEqual(next, s.pn_handshake_tx);
+}
+
+/// Keeps a copy of the last 1-RTT datagram a connection sends.
+const Tap = struct {
+    inner_ctx: *anyopaque,
+    inner_fn: *const fn (ctx: *anyopaque, c: *Connection, data: []const u8) anyerror!usize,
+    buf: [2048]u8 = undefined,
+    len: usize = 0,
+
+    fn send(raw: *anyopaque, c: *Connection, data: []const u8) anyerror!usize {
+        const self: *Tap = @ptrCast(@alignCast(raw));
+        if (data[0] & 0x80 == 0) {
+            @memcpy(self.buf[0..data.len], data);
+            self.len = data.len;
+        }
+        return self.inner_fn(self.inner_ctx, c, data);
+    }
+};
+
+test "a 1-RTT packet that arrives before Finished is dropped and accepted later" {
+    try support.skipUnsupported();
+    var f: Fixture = undefined;
+    try f.start(try Identity.create());
+    defer f.stop();
+    const s = try f.accept();
+    const conn = f.pair.conn;
+    var gate: support.SendGate = undefined;
+    const flight = try takeClientFlight(&f, &gate);
+    defer a.free(flight);
+    defer gate.remove();
+    var tap: Tap = .{ .inner_ctx = conn.sender_ctx.?, .inner_fn = conn.sender_fn.? };
+    conn.setSender(@ptrCast(&tap), Tap.send);
+    defer conn.setSender(tap.inner_ctx, tap.inner_fn);
+
+    // The flight is late; the client's first request overtakes it.
+    const sid = try conn.openStream(true);
+    try testing.expectEqual(@as(usize, 4), try conn.writeStream(sid, "DATA", false));
+    try testing.expect(tap.len > 0);
+    const early = try a.dupe(u8, tap.buf[0..tap.len]);
+    defer a.free(early);
+    // Loopback delivery is synchronous: these polls read all of it.
+    var processed: usize = 0;
+    for (0..20) |_| processed += (try f.pair.server.pollWithStats(1)).packets_processed;
+    try testing.expect(processed > 0);
+    try testing.expect(!s.peer_finished_verified);
+    try testing.expect(!s.pn_app.have_any and !support.api.hasIncomingStreams(s));
+
+    try sendFragment(conn, 0, flight);
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and !s.peer_finished_verified) try f.pair.pollServer();
+    try testing.expect(s.peer_finished_verified);
+    try testing.expect(!support.api.hasIncomingStreams(s));
+    try testing.expectEqual(early.len, try conn.send(early));
+    while (support.nowMs() < deadline and !support.api.hasIncomingStreams(s)) try f.pair.pollServer();
+    var data: [8]u8 = undefined;
+    const n = try support.api.readStream(s, try support.api.acceptStream(s), &data);
+    try testing.expectEqualStrings("DATA", data[0..n]);
+}

@@ -3275,7 +3275,7 @@ pub const Endpoint = struct {
                     if (!self.isConnectionLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    if (!c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
+                    if (c.closed or !c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
                     // Serialized with the receive path's Handshake packets
                     // without waiting, as the Initial probe above (SONNY-6654).
                     if (!c.endpoint_rx_serial_mu.tryLock()) {

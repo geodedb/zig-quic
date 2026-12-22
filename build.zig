@@ -580,6 +580,7 @@ pub fn build(b: *std.Build) void {
     endpoint_incoming_mod.addImport("transport_params", quic_transport_params_mod);
     endpoint_incoming_mod.addImport("x509", x509_mod);
     endpoint_incoming_mod.addImport("sig", sig_mod);
+    endpoint_incoming_mod.addImport("alert", alert_mod);
     endpoint_incoming_mod.addImport("lookup", endpoint_lookup_mod);
     endpoint_incoming_mod.addImport("quic_logger", quic_logger_mod);
     endpoint_incoming_mod.addImport("compat", compat_mod);
@@ -3153,6 +3154,19 @@ pub fn build(b: *std.Build) void {
     const run_handshake_recovery = b.addRunArtifact(handshake_recovery_tests);
     b.step("test-handshake-recovery", "Verify that local failures do not end or stall a good handshake").dependOn(&run_handshake_recovery.step);
     if (filter == null) test_step.dependOn(&run_handshake_recovery.step);
+
+    const peer_identity_tests = addTst(b, testlog_mod, compat_mod, "tests/test_transport_peer_identity.zig", target, optimize);
+    peer_identity_tests.root_module.addImport("transport", transport_public);
+    peer_identity_tests.root_module.addImport("quic_api", quic_api_mod);
+    peer_identity_tests.root_module.addImport("quic_config", quic_config_mod);
+    peer_identity_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    peer_identity_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    peer_identity_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    peer_identity_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    peer_identity_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_peer_identity = b.addRunArtifact(peer_identity_tests);
+    b.step("test-transport-peer-identity", "Verify what the transport API reports about the peer's identity").dependOn(&run_peer_identity.step);
+    if (filter == null) test_step.dependOn(&run_peer_identity.step);
 
     const order_guard_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order_guard.zig", target, optimize);
     order_guard_tests.root_module.addImport("quic_conn", quic_conn_mod);

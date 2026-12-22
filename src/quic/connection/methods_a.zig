@@ -265,21 +265,6 @@ pub fn bind(comptime Connection: type) type {
             self.handshake_done_sent = true;
         }
 
-        pub fn updatePeerFinishedStatus(self: *Connection, verified: bool) void {
-            if (self.peer_finished_verified == verified) return;
-            self.peer_finished_verified = verified;
-            if (self.peer_finished_verified) {
-                logger.debugPrint("{s}: Peer Finished verified; short-header transmission unlocked\n", .{if (self.role == .Server) "Server" else "Client"});
-                _ = self.ensureLocalConnectionIdSupply() catch |err| {
-                    logger.debugPrint("CID supply after peer Finished failed: {s}\n", .{@errorName(err)});
-                };
-                // NOTE: Do NOT drop Handshake keys here! maybeDropHandshakeKeys() will handle it safely
-                // after we finish processing the current packet.
-            } else {
-                logger.debugPrint("{s}: Peer Finished verification revoked\n", .{if (self.role == .Server) "Server" else "Client"});
-            }
-        }
-
         /// Send bytes to peer using configured sender callback; if none, act as no-op that accounts amplification.
         /// Send bytes via installed sender callback (accounting amplification); in tests with no sender, acts as no-op success.
         pub fn send(self: *Connection, data: []const u8) !usize {
@@ -528,6 +513,15 @@ pub fn bind(comptime Connection: type) type {
                 // getPeerTransportParams falls back to the copy TLS holds.
                 logger.warn("peer transport parameters not cached: {s}", .{@errorName(err)});
             };
+        }
+
+        /// Keep a copy of the peer's leaf certificate. TLS replaces and frees
+        /// its own chain on its own schedule. Call it only once the peer has
+        /// proven the certificate.
+        pub fn storePeerLeafCertificate(self: *Connection, der: []const u8) !void {
+            const copy = try self.allocator.dupe(u8, der);
+            if (self.peer_leaf_cert) |old| self.allocator.free(old);
+            self.peer_leaf_cert = copy;
         }
 
         /// CRYPTO streams that feed TLS. 1-RTT CRYPTO is checked and dropped

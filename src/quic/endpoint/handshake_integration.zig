@@ -342,6 +342,11 @@ fn onPeerFinished(ctx: *tls13.Context) !void {
     // Finished authenticates the transport parameters; invalid ones, or ones
     // that could not be applied yet, must not go unnoticed (RFC 9000 §7.4).
     if (ctx.peer_quic_transport_parameters) |encoded| try conn.acceptPeerTransportParameters(encoded);
+    // Test mode accepts any certificate, so there is nothing proven to report.
+    if (ctx.config.allow_insecure == .secure) {
+        const chain = ctx.peer_cert_chain orelse &.{};
+        if (chain.len > 0 and ctx.peer_cert_verify_sig != null) try conn.storePeerLeafCertificate(chain[0]);
+    }
 
     // Mark that peer's Finished has been verified
     conn.peer_finished_verified = true;

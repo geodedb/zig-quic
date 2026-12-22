@@ -720,14 +720,15 @@ pub const QuicConnection = struct {
     }
 
     /// The peer's leaf certificate (DER), or null until the handshake has
-    /// proven that the peer holds its private key.
+    /// proven that the peer holds its private key. Always null with
+    /// `allow_insecure`, which verifies nothing.
+    ///
+    /// The connection owns the bytes: they stay valid and unchanged until it
+    /// is destroyed, also after it is closed. Copy them to keep them longer.
     pub fn getPeerCertificateDer(self: *QuicConnection) ?[]const u8 {
         const qc = self.quic_connection orelse return null;
-        const tls_ctx = qc.tls_context orelse return null;
-        if (!qc.peer_finished_verified or tls_ctx.peer_cert_verify_sig == null) return null;
-        const chain = tls_ctx.peer_cert_chain orelse return null;
-        if (chain.len == 0) return null;
-        return chain[0];
+        if (!qc.peer_finished_verified) return null;
+        return qc.peer_leaf_cert;
     }
 
     pub fn destroyStream(self: *QuicConnection, stream: *QuicStream) void {
@@ -1042,6 +1043,8 @@ pub const QuicClient = struct {
     }
 
     /// Waits for the TLS handshake to complete with a timeout.
+    /// Returns HandshakeFailed at once when the connection is closed, and
+    /// HandshakeError when the time is up.
     pub fn waitForHandshake(self: *QuicClient, timeout_secs: u32) !void {
         if (!self.is_quic or self.quic_connection == null) {
             return QuicError.InvalidState;
@@ -1052,6 +1055,7 @@ pub const QuicClient = struct {
         while (nanoTimestampCompat() - start < timeout_ns) {
             // poll(10) blocks on epoll/kqueue for up to 10ms — no additional sleep needed (PAR-007)
             try self.endpoint.?.poll(10);
+            if (api.isDrained(self.quic_connection.?)) return QuicError.HandshakeFailed;
             if (api.isHandshakeConfirmed(self.quic_connection.?)) return;
         }
         return QuicError.HandshakeError;

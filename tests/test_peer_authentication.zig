@@ -144,3 +144,107 @@ test "server requiring a client certificate accepts a client that proves one" {
     try testing.expect(result.client_confirmed);
     try testing.expect(!result.server_closed);
 }
+
+/// Run a handshake that `refuser` ends, and check the code it sends.
+fn expectCloseCode(pair: *Pair, refuser: enum { client, server }, code: u64) !void {
+    const ep = if (refuser == .client) &pair.client else &pair.server;
+    ep.test_capture_enabled = true;
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    const conn = while (nowMs() < deadline) {
+        try pair.poll();
+        const conn = if (refuser == .client) pair.conn else pair.accepted orelse continue;
+        if (conn.closed) break conn;
+    } else return error.NotClosed;
+    try support.expectHandshakeClose(ep, conn, code);
+}
+
+test "the server names the TLS alert when it refuses a client certificate" {
+    try skipUnsupported();
+    const id = try Identity.create();
+    defer id.deinit();
+    const other = try Identity.create();
+    defer other.deinit();
+    const Case = struct { ca: []const u8, client: ?Identity, code: u64 };
+    const cases = [_]Case{
+        .{ .ca = id.ca, .client = null, .code = 0x0100 + 116 }, // certificate_required
+        .{ .ca = other.ca, .client = id, .code = 0x0100 + 42 }, // bad_certificate
+    };
+    for (cases) |case| {
+        const client_anchors = [_][]const u8{case.ca};
+        const server_anchors = [_][]const u8{id.ca};
+        var pair = Pair{
+            .server_cfg = .{
+                .alpn = &alpn,
+                .inline_server_cert_der = id.cert,
+                .inline_server_priv_p256 = id.key,
+                .require_client_cert = true,
+                .inline_client_ca_der = &client_anchors,
+            },
+            .client_cfg = .{
+                .alpn = &alpn,
+                .inline_ca_chain_der = &server_anchors,
+                .inline_client_cert_der = if (case.client) |c| c.cert else null,
+                .inline_client_priv_key = if (case.client) |c| c.key else null,
+            },
+        };
+        try pair.start();
+        defer pair.stop();
+        try expectCloseCode(&pair, .server, case.code);
+    }
+}
+
+/// Hold back the server's Handshake packets until the client has read
+/// ServerHello, then send what `change` makes of them.
+fn replaceServerFlight(pair: *Pair, fault: *support.SendFault, comptime change: fn ([]u8) anyerror![]u8) !void {
+    fault.hold_handshake = true;
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (nowMs() < deadline and pair.conn.hs_rx_keys == null) try pair.poll();
+    const s = pair.accepted orelse return error.ServerDidNotAccept;
+    const flight = try testing.allocator.dupe(u8, s.crypto_retx_handshake orelse return error.MissingServerFlight);
+    defer testing.allocator.free(flight);
+    const changed = try change(flight);
+    fault.hold_handshake = false;
+    testing.allocator.free(s.crypto_retx_handshake.?);
+    s.crypto_retx_handshake = null;
+    s.crypto_tx_off_handshake = 0;
+    try s.sendHandshakeCrypto(changed);
+}
+
+/// EncryptedExtensions with max_udp_payload_size 100; at least 1200 is
+/// required (RFC 9000 §18.2).
+fn badTransportParameter(flight: []u8) anyerror![]u8 {
+    const extensions = @constCast(try support.message(flight, 8));
+    const at = std.mem.indexOf(u8, extensions, &.{ 0x03, 0x02, 0x44, 0xb0 }) orelse return error.ParameterNotFound;
+    extensions[at + 2 ..][0..2].* = .{ 0x40, 100 };
+    return extensions;
+}
+
+/// Finished as the first Handshake message.
+fn unexpectedFinished(flight: []u8) anyerror![]u8 {
+    return @constCast(try support.message(flight, support.msg.finished));
+}
+
+test "the client names the reason when it refuses the server's messages" {
+    try skipUnsupported();
+    inline for (.{
+        .{ badTransportParameter, 0x08 }, // TRANSPORT_PARAMETER_ERROR
+        .{ unexpectedFinished, 0x0100 + 10 }, // unexpected_message
+    }) |case| {
+        errdefer std.debug.print("expected code 0x{x}\n", .{case[1]});
+        var pair = Pair{
+            .server_cfg = .{
+                .alpn = &alpn,
+                .inline_server_cert_der = test_certs.server_cert_der,
+                .inline_server_priv_p256 = test_certs.server_key_der,
+            },
+            .client_cfg = .{ .alpn = &alpn, .inline_ca_chain_der = &.{test_certs.server_cert_der} },
+        };
+        try pair.start();
+        defer pair.stop();
+        var fault: support.SendFault = undefined;
+        fault.install(&pair.server, 0);
+        defer fault.remove();
+        try replaceServerFlight(&pair, &fault, case[0]);
+        try expectCloseCode(&pair, .client, case[1]);
+    }
+}

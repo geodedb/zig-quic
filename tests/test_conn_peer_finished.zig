@@ -13,11 +13,6 @@ fn makeConn(allocator: *std.mem.Allocator, role: conn_mod.Role) conn_mod.Connect
     return conn;
 }
 
-fn drivePeerFinished(conn: *conn_mod.Connection, verified: bool) !void {
-    // Directly update peer finished status (Context handles this internally now)
-    conn.updatePeerFinishedStatus(verified);
-}
-
 fn expectHasConfirmed(conn: *conn_mod.Connection, expected: bool) !void {
     try std.testing.expectEqual(expected, conn.peer_finished_verified);
     try std.testing.expectEqual(expected, conn.hasConfirmedAppTxKeys());
@@ -32,7 +27,7 @@ test "connection updates peer Finished gating via TLS callback (client role)" {
     defer conn.deinit();
 
     try expectHasConfirmed(&conn, false);
-    try drivePeerFinished(&conn, true);
+    conn.peer_finished_verified = true;
     try expectHasConfirmed(&conn, true);
 
     // Clearing keys should drop confirmation even if TLS still marks verified.
@@ -45,7 +40,7 @@ test "connection updates peer Finished gating via TLS callback (client role)" {
         .iv = [_]u8{0xbb} ** 12,
         .hp = [_]u8{0xcc} ** 16,
     };
-    try drivePeerFinished(&conn, false);
+    conn.peer_finished_verified = false;
     try expectHasConfirmed(&conn, false);
 }
 
@@ -58,9 +53,9 @@ test "connection updates peer Finished gating via TLS callback (server role)" {
     defer conn.deinit();
 
     try expectHasConfirmed(&conn, false);
-    try drivePeerFinished(&conn, true);
+    conn.peer_finished_verified = true;
     try expectHasConfirmed(&conn, true);
 
-    try drivePeerFinished(&conn, false);
+    conn.peer_finished_verified = false;
     try expectHasConfirmed(&conn, false);
 }

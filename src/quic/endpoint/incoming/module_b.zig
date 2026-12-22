@@ -1,4 +1,5 @@
 const std = @import("std");
+const alert = @import("alert");
 const compat = @import("compat");
 const logger = @import("quic_logger");
 const conn_mod = @import("quic_conn");
@@ -60,21 +61,22 @@ fn sendHandshakeDatagramFull(send_fn: SendFn, peer: conn_mod.SockAddr, data: []c
     return true;
 }
 
-/// CRYPTO_ERROR code (RFC 9001 §4.8) for a failed handshake: 0x0100 plus the
-/// TLS alert that describes it.
+/// Close code for a failed handshake: a transport error where RFC 9000 names
+/// one, otherwise CRYPTO_ERROR with the TLS alert (RFC 9001 §4.8).
 fn cryptoErrorCode(role: conn_mod.Role, err: anyerror) u64 {
-    const alert: u8 = switch (err) {
+    const description: alert.AlertDescription = switch (err) {
         error.BufferFull => return 0x0d, // CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5)
         error.InvalidCryptoOffset => return 0x07, // FRAME_ENCODING_ERROR
-        error.PeerNotAuthenticated => if (role == .Server) 116 else 10, // certificate_required, unexpected_message
-        error.UnexpectedMessage => 10, // unexpected_message
-        error.TooLarge => 50, // decode_error
-        error.CertificateValidationFailed => 42, // bad_certificate
-        error.FinishedVerifyFailed, error.InvalidSignature => 51, // decrypt_error
-        error.OutOfMemory => 80, // internal_error
-        else => 40, // handshake_failure
+        error.MalformedTransportParams,
+        error.InvalidTransportParams,
+        error.TransportParameterCidMismatch,
+        => return 0x08, // TRANSPORT_PARAMETER_ERROR (RFC 9000 §7.4)
+        // These two come from QUIC, so the TLS library does not know them.
+        error.PeerNotAuthenticated => if (role == .Server) .certificate_required else .unexpected_message,
+        error.TooLarge => .decode_error,
+        else => alert.fromHandshakeError(err),
     };
-    return 0x0100 + @as(u64, alert);
+    return alert.toQuicCryptoError(description);
 }
 
 fn failHandshake(ctx: *RxContext, conn: *conn_mod.Connection, peer: conn_mod.SockAddr, send_fn: SendFn, err: anyerror, code: u64) void {

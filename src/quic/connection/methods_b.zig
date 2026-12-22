@@ -1621,7 +1621,7 @@ pub fn bind(comptime Connection: type) type {
         /// Recompute PTO for Handshake space only and arm timer.
         pub fn computeAndMaybeArmPtoHandshake(self: *Connection, ep: anytype) void {
             // Fast path: skip syscall + computation if already armed or handshake keys gone
-            if (self.pto_handshake_active) return;
+            if (self.closed or self.pto_handshake_active) return;
             // Skip if handshake TX keys are already dropped (connection is established)
             if (self.hs_tx_keys == null and self.app_tx_keys != null) return;
             const delay_ms = ptoDelayMs(self, .Handshake) orelse return;

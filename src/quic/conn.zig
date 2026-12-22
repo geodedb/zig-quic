@@ -504,6 +504,9 @@ pub const Connection = struct {
     local_transport_params_raw: ?[]u8 = null,
     /// Peer-provided QUIC transport parameters (encoded) cached after validation.
     peer_transport_params_raw: ?[]u8 = null,
+    /// The peer's leaf certificate (DER), set when the peer's Finished has
+    /// proven it. Null in test mode, which verifies nothing.
+    peer_leaf_cert: ?[]u8 = null,
     // Optional pacing flag (from endpoint cfg)
     enable_pacing: bool = false,
     // Exempt localhost from anti-amplification / address validation (from endpoint cfg, #124)
@@ -1183,6 +1186,7 @@ pub const Connection = struct {
         self.server_name = null;
         self.local_transport_params_raw = null;
         self.peer_transport_params_raw = null;
+        self.peer_leaf_cert = null;
         self.enable_pacing = false;
         self.exempt_localhost = true;
         self.sender_ctx = null;
@@ -1578,6 +1582,8 @@ pub const Connection = struct {
         if (self.server_name) |name| self.allocator.free(name);
         if (self.local_transport_params_raw) |tp| self.allocator.free(tp);
         if (self.peer_transport_params_raw) |tp| self.allocator.free(tp);
+        if (self.peer_leaf_cert) |cert| self.allocator.free(cert);
+        self.peer_leaf_cert = null;
         self.negotiated_alpn = null;
         self.local_transport_params_raw = null;
         self.peer_transport_params_raw = null;
@@ -2269,7 +2275,7 @@ pub const Connection = struct {
     pub const setLocalTransportParameters = methods_a.setLocalTransportParameters;
     pub const hasConfirmedAppTxKeys = methods_a.hasConfirmedAppTxKeys;
     pub const sendHandshakeDoneControl = methods_a.sendHandshakeDoneControl;
-    pub const updatePeerFinishedStatus = methods_a.updatePeerFinishedStatus;
+    pub const storePeerLeafCertificate = methods_a.storePeerLeafCertificate;
     pub const send = methods_a.send;
     pub const sendInitialCrypto = methods_a.sendInitialCrypto;
     pub const sendHandshakeCrypto = methods_a.sendHandshakeCrypto;
