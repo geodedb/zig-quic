@@ -1861,16 +1861,9 @@ pub fn bind(comptime Connection: type) type {
             _ = try self.send(pkt);
             self.onShortHeaderPacketSent(pkt.len, true);
             logger.debugPrint("DEBUG: Connection marked as closed after CONNECTION_CLOSE sent\n", .{});
+            // The receive path may be resending the kept CRYPTO flights now,
+            // under a lock that must not be awaited here: deinit frees them.
             self.markClosed();
-            // Drop any retransmit buffers no longer needed
-            if (self.crypto_retx_initial) |b| {
-                self.allocator.free(b);
-                self.crypto_retx_initial = null;
-            }
-            if (self.crypto_retx_handshake) |b| {
-                self.allocator.free(b);
-                self.crypto_retx_handshake = null;
-            }
         }
 
         /// Derive handshake keys for QUIC from current TLS secrets.

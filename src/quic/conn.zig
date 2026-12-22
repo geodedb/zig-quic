@@ -2409,6 +2409,7 @@ pub const Connection = struct {
     pub const pollTlsCrypto = methods_crypto.pollTlsCrypto;
     pub const resendLostCrypto = methods_crypto.resendLostCrypto;
     pub const resetCryptoRecovery = methods_crypto.resetCryptoRecovery;
+    pub const retainFlight = methods_crypto.retainFlight;
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;
     pub const sendConnectionClose = methods_b.sendConnectionClose;
     pub const deriveHandshakeKeys = methods_b.deriveHandshakeKeys;

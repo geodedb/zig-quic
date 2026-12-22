@@ -1102,8 +1102,8 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// PTO expiry hook for Initial space: clears active flag, increments per-space
-        /// and global recovery PTO backoff counters, and schedules a PING probe packet
-        /// (Initial keys) to elicit acknowledgment and re-establish RTT/loss timers.
+        /// and global recovery PTO backoff counters, and sends a probe (see
+        /// crypto_retx.zig).
         pub fn setPtoExpiredInitial(self: *Connection) void {
             if (!self.pto_initial_active) return;
             self.pto_initial_active = false;
@@ -1113,7 +1113,7 @@ pub fn bind(comptime Connection: type) type {
             self.sendPtoProbeInitial();
         }
         /// PTO expiry hook for Handshake space: clears active flag, increments counters
-        /// and sends a Handshake PING probe to drive handshake completion under loss.
+        /// and sends a probe (see crypto_retx.zig).
         pub fn setPtoExpiredHandshake(self: *Connection) void {
             if (!self.pto_handshake_active) return;
             self.pto_handshake_active = false;

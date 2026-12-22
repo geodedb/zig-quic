@@ -9,8 +9,13 @@
 //! probe timeout expires (RFC 9002 §6.2.4). This is the only place that builds
 //! Initial and Handshake probes.
 //!
-//! Callers hold the connection's `endpoint_rx_serial_mu`, which also covers
-//! the packet numbers of both spaces.
+//! `endpoint_rx_serial_mu` owns this state, the kept flights and the packet
+//! numbers of both spaces. Every path that reads, replaces or frees them holds
+//! it; only `Connection.deinit`, which runs once no other thread can reach the
+//! connection, does not. `Connection.mu` is not enough. A path that holds
+//! `Connection.mu` or `Endpoint.mu` may only try the lock, because the receive
+//! path takes both of them after it. So closing a connection leaves the
+//! flights to `deinit`.
 
 const std = @import("std");
 const frame = @import("quic_frame");
@@ -173,6 +178,20 @@ pub fn bind(comptime Connection: type) type {
             self.crypto_recovery = .{};
         }
 
+        /// Keep a copy of `data`, which begins at `offset`, as the flight of
+        /// `space`. Without memory the previous flight stays valid.
+        pub fn retainFlight(self: *Connection, space: Space, offset: u64, data: []const u8) error{OutOfMemory}!void {
+            const copy = try self.allocator.dupe(u8, data);
+            const kept, const start = switch (space) {
+                .Initial => .{ &self.crypto_retx_initial, &self.crypto_retx_initial_off },
+                .Handshake => .{ &self.crypto_retx_handshake, &self.crypto_retx_handshake_off },
+                .Application => unreachable,
+            };
+            if (kept.*) |old| self.allocator.free(old);
+            kept.* = copy;
+            start.* = offset;
+        }
+
         /// Handle an ACK in the Initial or Handshake space. `lost`: recovery
         /// declared packets of this space lost while it processed the ACK.
         pub fn onAckCrypto(self: *Connection, space: Space, intervals: anytype, lost: bool) void {
@@ -301,7 +320,8 @@ pub fn bind(comptime Connection: type) type {
         /// anti-amplification check in `send`. A failure uses no packet
         /// number and counts nothing as in flight.
         fn sendFrames(self: *Connection, space: Space, frames: []const u8) bool {
-            if (!self.canSendCrypto(space)) return false;
+            // Another thread may close the connection between two packets.
+            if (self.closed or !self.canSendCrypto(space)) return false;
             self.crypto_recovery.idle_since_ns = .{ 0, 0 };
             const pn = if (space == .Initial) &self.pn_initial_tx else &self.pn_handshake_tx;
             const pkt = encode(self, space, @truncate(pn.*), frames) catch |err| {

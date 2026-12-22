@@ -1879,7 +1879,16 @@ pub const Endpoint = struct {
     }
 
     /// Transmit minimal Initial packet (PING) to elicit Version Negotiation or SH.
+    /// Waits for the connection's endpoint_rx_serial_mu: the caller holds
+    /// neither that, Endpoint.mu, nor Connection.mu.
     pub fn clientSendInitialProbe(self: *Endpoint, c: *conn_mod.Connection) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        c.endpoint_rx_serial_mu.lockUncancelable(io);
+        defer c.endpoint_rx_serial_mu.unlock(io);
+        try self.clientSendInitialProbeSerialized(c);
+    }
+
+    fn clientSendInitialProbeSerialized(self: *Endpoint, c: *conn_mod.Connection) !void {
         // Set up client transport parameters for TLS handshake
         // Transport parameter setup is critical -- without it the handshake
         // will produce an invalid ClientHello.  Propagate the error.
@@ -2605,6 +2614,7 @@ pub const Endpoint = struct {
 
     // Helper: Process Retry packet (RFC 9000 §17.2.5, RFC 9001 §5.8)
     fn processRetryPacket(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         // Parse Retry header
         var i: usize = 5;
         if (i >= bytes.len) return;
@@ -2622,68 +2632,62 @@ pub const Endpoint = struct {
         if (bytes.len < 16 or i >= bytes.len - 16) return; // Need room for integrity tag
         const token_bytes = bytes[i .. bytes.len - 16];
 
-        const Candidate = struct {
-            fn retryIntegrity(candidate: *conn_mod.Connection, retry_packet: []const u8) struct { current: bool, original: bool } {
-                const cand_current = candidate.peer_initial_dcid.bytes[0..candidate.peer_initial_dcid.len];
-                const cand_original = candidate.original_dcid.bytes[0..candidate.original_dcid.len];
-                return .{
-                    .current = cand_current.len > 0 and packet.verifyRetry(cand_current, retry_packet),
-                    .original = cand_original.len > 0 and packet.verifyRetry(cand_original, retry_packet),
-                };
-            }
+        // endpoint_rx_serial_mu comes before Endpoint.mu in the lock order. Pin
+        // the connection under the map lock, and wait only after releasing it.
+        const c = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const found = self.findRetryConnection(peer, retry_dcid) orelse return;
+            if (!found.acquireEndpointRxRef()) return;
+            break :blk found;
         };
+        defer c.releaseEndpointRxRef();
+        c.endpoint_rx_serial_mu.lockUncancelable(io);
+        defer c.endpoint_rx_serial_mu.unlock(io);
+        if (c.closed) return;
+        self.applyRetry(c, bytes, version, scid, token_bytes);
+    }
 
-        // Lookup matching client connection. Retry DCID must equal the client's
-        // Initial SCID that triggered Retry. Client connections are keyed by
-        // peer+our_scid when created, so normal Retry routing is one hash lookup
-        // even during very large fan-out.
+    /// The client connection whose Initial packets carried `retry_dcid` as
+    /// source connection ID. Caller holds `mu`.
+    fn findRetryConnection(self: *Endpoint, peer: conn_mod.SockAddr, retry_dcid: []const u8) ?*conn_mod.Connection {
+        const matches = struct {
+            fn matches(candidate: *const conn_mod.Connection, dcid: []const u8) bool {
+                return candidate.role == .Client and
+                    std.mem.eql(u8, candidate.our_scid.bytes[0..candidate.our_scid.len], dcid);
+            }
+        }.matches;
+        // Client connections are keyed by peer+our_scid when created, so
+        // normal Retry routing is one hash lookup even during very large
+        // fan-out.
         const ph = hashSockaddr(&peer.storage, peer.len);
-        var c_found: ?*conn_mod.Connection = null;
-        var verify_current: bool = false;
-        var verify_original: bool = false;
-
         if (retry_dcid.len > 0) {
-            const key = Key{ .peer_hash = ph, .dcid_hash = hashBytes(retry_dcid) };
-            if (self.conns.getPtr(key)) |entry| {
-                const candidate = entry.*;
-                const dcid_matches = candidate.our_scid.len == retry_dcid.len and
-                    std.mem.eql(u8, candidate.our_scid.bytes[0..candidate.our_scid.len], retry_dcid);
-                if (candidate.role == .Client and dcid_matches) {
-                    const integrity = Candidate.retryIntegrity(candidate, bytes);
-                    c_found = candidate;
-                    verify_current = integrity.current;
-                    verify_original = integrity.original;
-                }
+            if (self.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(retry_dcid) })) |candidate| {
+                if (matches(candidate, retry_dcid)) return candidate;
             }
         }
-
         // Fallback to same-peer candidates if an older or test-only path failed
-        // to register the client's SCID key. This preserves compatibility while
-        // avoiding a whole-map scan for normal Retry handling.
-        if (c_found == null) {
-            var itc = self.conns.iterator();
-            while (itc.next()) |e| {
-                if (e.key_ptr.*.peer_hash != ph) continue;
-                const candidate = e.value_ptr.*;
-                if (candidate.role != .Client) continue;
-                if (candidate.our_scid.len != retry_dcid.len) continue;
-                if (!std.mem.eql(u8, candidate.our_scid.bytes[0..candidate.our_scid.len], retry_dcid)) continue;
-
-                const integrity = Candidate.retryIntegrity(candidate, bytes);
-                c_found = candidate;
-                verify_current = integrity.current;
-                verify_original = integrity.original;
-                break;
-            }
+        // to register the client's SCID key.
+        var it = self.conns.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.peer_hash == ph and matches(e.value_ptr.*, retry_dcid)) return e.value_ptr.*;
         }
+        return null;
+    }
 
-        const c = c_found orelse return;
+    /// Restart the handshake with the server's token. Caller holds
+    /// endpoint_rx_serial_mu, which owns the state that is replaced here.
+    fn applyRetry(self: *Endpoint, c: *conn_mod.Connection, bytes: []const u8, version: u32, scid: []const u8, token_bytes: []const u8) void {
         c.retry_packets_observed +%= 1;
 
         // Verify Retry integrity using ODCID from current or original client Initial epoch.
         // Security: always enforce integrity verification regardless of allow_insecure;
         // that flag only governs certificate validation, not Retry integrity or CID matching.
-        if (!(verify_current or verify_original)) {
+        const current = c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len];
+        const original = c.original_dcid.bytes[0..c.original_dcid.len];
+        if (!(current.len > 0 and packet.verifyRetry(current, bytes)) and
+            !(original.len > 0 and packet.verifyRetry(original, bytes)))
+        {
             c.retry_reject_integrity +%= 1;
             return;
         }
@@ -2774,7 +2778,7 @@ pub const Endpoint = struct {
 
         // Resend Initial with token -- failure here means the client cannot
         // complete the handshake after Retry; log for diagnosis.
-        self.clientSendInitialProbe(c) catch |err| {
+        self.clientSendInitialProbeSerialized(c) catch |err| {
             logger.debugPrint("[ENDPOINT] Initial probe resend after Retry failed: {s}\n", .{@errorName(err)});
         };
     }
@@ -3364,7 +3368,8 @@ pub const Endpoint = struct {
         self.processExpiredTimers(now_ms);
     }
 
-    /// Send one probe now, without waiting for its timer.
+    /// Send one probe now, without waiting for its timer. Caller holds
+    /// endpoint_rx_serial_mu.
     pub fn sendPtoProbe(_: *Endpoint, conn: *conn_mod.Connection, kind: TimerKind) !void {
         switch (kind) {
             .PtoInitial => conn.sendPtoProbeInitial(),

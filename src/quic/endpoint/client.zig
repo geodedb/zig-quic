@@ -233,6 +233,9 @@ pub fn createClientConnection(
 ///
 /// RFC 9000 §14.1: "A client MUST expand the payload of all UDP datagrams carrying
 /// Initial packets to at least 1200 bytes."
+///
+/// The caller holds the connection's endpoint_rx_serial_mu, so an ACK that
+/// another poll thread reads waits until the packet is counted.
 pub fn sendInitialProbe(ctx: *ClientContext) !void {
     const c = ctx.conn;
 
@@ -306,6 +309,7 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
         };
     };
 
+    var crypto_range: struct { offset: u64 = 0, len: usize = 0 } = .{};
     if (crypto_data) |data| {
         defer ctx.allocator.free(data);
         const base_off = c.crypto_tx_off_initial;
@@ -317,7 +321,7 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
         c.crypto_retx_initial = ctx.allocator.dupe(u8, data) catch null;
         c.crypto_retx_initial_off = base_off;
         c.crypto_tx_off_initial += @intCast(data.len);
-        c.noteCryptoSent(.Initial, c.pn_initial_tx, base_off, data.len);
+        crypto_range = .{ .offset = base_off, .len = data.len };
     } else {
         fw.writeByte(@intFromEnum(frame.FrameType.PING)) catch |err| {
             logger.err("Initial PING frame append failed: {s}", .{@errorName(err)});
@@ -389,13 +393,11 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
     logger.debugPrint(" payload_len={}\n", .{fbs.pos});
 
     defer ctx.allocator.free(pkt);
-    // Count the packet before sending it: this runs without the receive
-    // path's lock, and an ACK that another poll thread reads before the
-    // packet is counted would be refused as an ACK of an unsent packet.
     // After a failed send the number is skipped (RFC 9000 §12.3 permits it).
     const pn = c.pn_initial_tx;
     c.pn_initial_tx +%= 1;
     const sent = try ctx.send_fn(ctx.sender_ctx, ctx.peer, pkt);
+    c.noteCryptoSent(.Initial, pn, crypto_range.offset, crypto_range.len);
     c.onPacketSent(.Initial, pn, sent, true);
 }
 
