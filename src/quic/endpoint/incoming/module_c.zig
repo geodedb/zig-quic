@@ -243,6 +243,14 @@ pub fn processShortHeaderResolved(
         return;
     }
 
+    // RFC 9001 §5.7: 1-RTT keys exist before the handshake completes, but
+    // packets protected with them must not be processed until the peer's
+    // Finished (and with it the peer's identity) is verified.
+    if (conn.tls_context != null and !conn.peer_finished_verified) {
+        logger.debugPrint("[APP-SHORT-EARLY] dropping 1-RTT packet received before the peer's Finished\n", .{});
+        return;
+    }
+
     // =============================================================================
     // STEP 4: Packet Decryption with Key Rotation (RFC 9001 §6)
     // =============================================================================

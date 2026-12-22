@@ -771,8 +771,9 @@ pub fn bind(comptime Connection: type) type {
             if (self.app_tx_keys != null) return;
 
             const tls_ctx = self.tls_context orelse return;
-            const flags = tls_ctx.flags;
-            if (!(flags.peer_finished_verified and flags.local_finished_sent)) return;
+            // Use the connection's flag: TLS sets its own before the callback
+            // that checks the peer's identity, so it is also set on refusal.
+            if (!(self.peer_finished_verified and tls_ctx.flags.local_finished_sent)) return;
 
             // Check if Application secrets are available
             const send_slot = tls_ctx.secrets.slot(.Application, .send);

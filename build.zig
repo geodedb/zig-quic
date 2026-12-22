@@ -3115,6 +3115,18 @@ pub fn build(b: *std.Build) void {
     b.step("test-crypto-auth", "Verify authenticated TLS and UDP streams after overlapping CRYPTO delivery").dependOn(&run_crypto_auth.step);
     if (filter == null) test_step.dependOn(&run_crypto_auth.step);
 
+    const peer_auth_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_authentication.zig", target, optimize);
+    peer_auth_tests.root_module.addImport("quic_api", quic_api_mod);
+    peer_auth_tests.root_module.addImport("quic_config", quic_config_mod);
+    peer_auth_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    peer_auth_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    peer_auth_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    peer_auth_tests.root_module.addImport("test_certs", test_certs_mod);
+    peer_auth_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_peer_auth = b.addRunArtifact(peer_auth_tests);
+    b.step("test-peer-auth", "Verify that a handshake completes only with an authenticated peer").dependOn(&run_peer_auth.step);
+    if (filter == null) test_step.dependOn(&run_peer_auth.step);
+
     const pto_backoff_tests = addTst(b, testlog_mod, compat_mod, "tests/test_pto_backoff_scheduling.zig", target, optimize);
     pto_backoff_tests.root_module.addImport("quic_api", quic_api_mod);
     pto_backoff_tests.root_module.addImport("quic_conn", quic_conn_mod);

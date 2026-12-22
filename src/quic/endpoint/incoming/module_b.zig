@@ -60,6 +60,49 @@ fn sendHandshakeDatagramFull(send_fn: SendFn, peer: conn_mod.SockAddr, data: []c
     return true;
 }
 
+/// CRYPTO_ERROR code (RFC 9001 §4.8) for a failed handshake: 0x0100 plus the
+/// TLS alert that describes it.
+fn cryptoErrorCode(role: conn_mod.Role, err: anyerror) u64 {
+    const alert: u8 = switch (err) {
+        error.PeerNotAuthenticated => if (role == .Server) 116 else 10, // certificate_required, unexpected_message
+        error.CertificateValidationFailed => 42, // bad_certificate
+        error.FinishedVerifyFailed, error.InvalidSignature => 51, // decrypt_error
+        error.OutOfMemory => 80, // internal_error
+        else => 40, // handshake_failure
+    };
+    return 0x0100 + @as(u64, alert);
+}
+
+/// End a connection whose TLS handshake failed: tell the peer in a Handshake
+/// CONNECTION_CLOSE (RFC 9000 §10.2.3), then close.
+fn failHandshake(
+    ctx: *RxContext,
+    conn: *conn_mod.Connection,
+    peer: conn_mod.SockAddr,
+    send_fn: SendFn,
+    err: anyerror,
+) void {
+    conn.last_handshake_error = err;
+    defer conn.markClosed();
+    const tx_keys = conn.hs_tx_keys orelse return;
+
+    var frame_buf: [32]u8 = undefined;
+    var fbs = @import("compat").fixedBufWriter(&frame_buf);
+    _ = (frame.Frame{ .connection_close = .{ .error_code = cryptoErrorCode(conn.role, err) } }).write(fbs.writer()) catch return;
+    const pkt = packet.encodeHandshakeProtected(
+        ctx.allocator.*,
+        conn.version,
+        conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len],
+        conn.our_scid.bytes[0..conn.our_scid.len],
+        @as(u32, @truncate(conn.pn_handshake_tx)),
+        2,
+        fbs.getWritten(),
+        tx_keys,
+    ) catch return;
+    defer ctx.allocator.free(pkt);
+    if (sendHandshakeDatagramFull(send_fn, peer, pkt, "Handshake CONNECTION_CLOSE")) conn.pn_handshake_tx +%= 1;
+}
+
 pub fn processHandshake(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -240,9 +283,17 @@ fn processHandshakeResolvedWithHeader(
                     cr.offset,
                     cr.data,
                 ) catch |err| blk: {
-                    conn.last_handshake_error = err;
-                    logger.debugPrint("processHandshake: Failed to process CRYPTO: {}\n", .{err});
-                    break :blk false;
+                    // Handshake packets are authenticated, so this is the
+                    // peer's own message and TLS cannot continue after it
+                    // (RFC 9001 §4.8).
+                    if (conn.peer_finished_verified and conn.pending_hs_messages != null) {
+                        // TLS accepted the message; only submitting our own
+                        // Finished failed, and it is still queued.
+                        conn.last_handshake_error = err;
+                        break :blk false;
+                    }
+                    failHandshake(ctx, conn, peer, send_fn, err);
+                    return;
                 };
 
                 if (conn.role == .Client and conn.pending_hs_send) {
@@ -264,6 +315,10 @@ fn processHandshakeResolvedWithHeader(
                 // Cancel Handshake PTO timer
                 conn.*.pto_handshake_count = 0;
                 // Note: Actual timer cancellation requires endpoint access - handled by caller
+            },
+            .connection_close => {
+                conn.*.markClosed();
+                return;
             },
             .padding => {},
             .ping => {

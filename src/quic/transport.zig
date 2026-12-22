@@ -719,9 +719,12 @@ pub const QuicConnection = struct {
         return api.isHandshakeConfirmed(qc);
     }
 
+    /// The peer's leaf certificate (DER), or null until the handshake has
+    /// proven that the peer holds its private key.
     pub fn getPeerCertificateDer(self: *QuicConnection) ?[]const u8 {
         const qc = self.quic_connection orelse return null;
         const tls_ctx = qc.tls_context orelse return null;
+        if (!qc.peer_finished_verified or tls_ctx.peer_cert_verify_sig == null) return null;
         const chain = tls_ctx.peer_cert_chain orelse return null;
         if (chain.len == 0) return null;
         return chain[0];

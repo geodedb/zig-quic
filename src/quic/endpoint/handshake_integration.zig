@@ -266,6 +266,20 @@ fn onHandshakeMetadata(
     }
 }
 
+/// Require the peer's identity proof before its Finished counts.
+///
+/// Finished proves only that the peer took part in this key exchange. A server
+/// (always, because this stack never offers a PSK) and a client asked for a
+/// certificate must also have sent Certificate and a CertificateVerify that
+/// TLS verified (RFC 8446 §4.4.2, §4.4.3). TLS keeps the signature only when
+/// that verification succeeded.
+fn requireAuthenticatedPeer(ctx: *const tls13.Context) error{PeerNotAuthenticated}!void {
+    const required = ctx.config.role == .Client or ctx.config.request_client_cert;
+    if (!required) return;
+    const chain = ctx.peer_cert_chain orelse return error.PeerNotAuthenticated;
+    if (chain.len == 0 or ctx.peer_cert_verify_sig == null) return error.PeerNotAuthenticated;
+}
+
 /// Callback invoked when peer's Finished message is verified.
 /// RFC 8446 §4.4.4: Finished contains HMAC over transcript hash.
 ///
@@ -277,14 +291,14 @@ fn onHandshakeMetadata(
 /// Parameters from vendor/ztls:
 /// - ctx: TLS Context
 fn onPeerFinished(ctx: *tls13.Context) !void {
-    _ = ctx; // Context available if needed
-
     const conn = current_tls_connection orelse {
         logger.debugPrint("Callback ERROR - No current connection set!\n", .{});
         return error.NoConnectionContext;
     };
 
     logger.debugPrint("[onPeerFinished] CALLBACK INVOKED for {s}, conn={*}\n", .{ if (conn.role == .Server) "Server" else "Client", conn });
+
+    try requireAuthenticatedPeer(ctx);
 
     // Mark that peer's Finished has been verified
     conn.peer_finished_verified = true;
