@@ -799,7 +799,12 @@ pub const Connection = struct {
     // sender.  16 MiB / 256 MiB matches quic-go / quinn defaults and is
     // wire-compatible with all RFC 9000 clients.
     local_max_stream_data: u64 = 16 * 1024 * 1024,
+    /// The peer's limit for stream 0. Until the peer's transport parameters
+    /// are applied, also the provisional limit of every other stream.
     peer_max_stream_data: u64 = 16 * 1024 * 1024,
+    /// The peer's initial limits by stream type; null until its transport
+    /// parameters are applied (see initialPeerStreamLimit).
+    peer_stream_limits: ?tparams.StreamDataLimits = null,
     local_max_data: u64 = 256 * 1024 * 1024,
     peer_max_data: u64 = 256 * 1024 * 1024,
     peer_max_streams_bidi: u64 = 4096,
@@ -948,6 +953,10 @@ pub const Connection = struct {
     local_ack_delay_exponent: u8 = 3,
     local_max_ack_delay_ms: u16 = 25,
     peer_max_udp_payload_size: u16 = 1200, // enforce <= path_mtu
+    /// Largest DATAGRAM frame each side accepts; 0 without the extension
+    /// (RFC 9221 §3). The local value is what we advertised.
+    local_max_datagram_frame_size: u64 = 0,
+    peer_max_datagram_frame_size: u64 = 0,
     active_connection_id_limit: u64 = 2, // minimum permitted (RFC 9000 §18.2)
     // Count of locally issued connection IDs (includes initial our_scid as 1)
     issued_cids: u64 = 1,
@@ -1394,6 +1403,7 @@ pub const Connection = struct {
         // peers.  Keep in sync with the field-level defaults above.
         self.local_max_stream_data = 16 * 1024 * 1024; // 16 MiB per stream
         self.peer_max_stream_data = 16 * 1024 * 1024;
+        self.peer_stream_limits = null;
         self.local_max_data = 256 * 1024 * 1024; // 256 MiB connection-level
         self.peer_max_data = 256 * 1024 * 1024;
         self.peer_max_streams_bidi = 4096;
@@ -1450,6 +1460,8 @@ pub const Connection = struct {
         self.local_ack_delay_exponent = 3;
         self.local_max_ack_delay_ms = 25;
         self.peer_max_udp_payload_size = 1200;
+        self.local_max_datagram_frame_size = 0;
+        self.peer_max_datagram_frame_size = 0;
         self.active_connection_id_limit = 2;
         // Initialize ACK timing
         self.last_ack_eliciting_rx_initial_ns = 0;
@@ -2317,6 +2329,7 @@ pub const Connection = struct {
     pub const maybeEmitTxKeyUpdateLog = methods_a.maybeEmitTxKeyUpdateLog;
     pub const maybeEmitRxKeyUpdateLog = methods_a.maybeEmitRxKeyUpdateLog;
 
+    pub const checkDatagramSize = methods_b.checkDatagramSize;
     pub const sendDatagram = methods_b.sendDatagram;
     pub const openStream = methods_b.openStream;
     pub const openStreamUnlocked = methods_b.openStreamUnlocked;
@@ -2377,6 +2390,8 @@ pub const Connection = struct {
     pub const acceptStream = methods_c.acceptStream;
     pub const hasIncomingStreams = methods_c.hasIncomingStreams;
     pub const getFirstStream = methods_c.getFirstStream;
+    pub const initialPeerStreamLimit = methods_c.initialPeerStreamLimit;
+    pub const exceedsPeerStreamCount = methods_c.exceedsPeerStreamCount;
     pub const applyPeerTransportParameters = methods_c.applyPeerTransportParameters;
     pub const canIssueNewConnectionId = methods_c.canIssueNewConnectionId;
     pub const onIssuedNewConnectionId = methods_c.onIssuedNewConnectionId;

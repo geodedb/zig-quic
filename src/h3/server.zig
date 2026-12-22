@@ -78,7 +78,12 @@ pub const H3Server = struct {
                 while (true) {
                     const dgram_len = api.recvDatagram(conn, dgram_buf[0..]) catch break;
                     if (dgram_len == 0) break;
-                    _ = try api.sendDatagram(conn, dgram_buf[0..dgram_len]);
+                    _ = api.sendDatagram(conn, dgram_buf[0..dgram_len]) catch |err| switch (err) {
+                        // DATAGRAM is unreliable: what the client does not
+                        // take is dropped and its requests go on.
+                        error.DatagramNotSupported, error.DatagramTooLarge => std.log.debug("datagram echo dropped: {s}", .{@errorName(err)}),
+                        else => return err,
+                    };
                 }
             }
             const got = readAny(conn, tmp[0..]) catch |err| switch (err) {

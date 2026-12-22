@@ -391,8 +391,8 @@ pub fn bind(comptime Connection: type) type {
             if (is_bidi) {
                 ensureStreamTxInit(self);
                 if (self.stream_txs.getPtr(stream_id) == null) {
-                    // PHASE 42 PART 10: Initialize per-stream peer window from connection default
-                    _ = self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.peer_max_stream_data }) catch |err| {
+                    // PHASE 42 PART 10: Initialize per-stream peer window
+                    _ = self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(stream_id) }) catch |err| {
                         logger.err("stream_txs.put failed for stream {d} (OOM): {s}", .{ stream_id, @errorName(err) });
                     };
                 }
@@ -419,8 +419,8 @@ pub fn bind(comptime Connection: type) type {
                     const is_bidi = (dir_bit == 0);
                     if (is_bidi and self.stream_txs_init) {
                         if (self.stream_txs.getPtr(stream_id) == null) {
-                            // PHASE 42 PART 10: Initialize per-stream peer window from connection default
-                            _ = self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.peer_max_stream_data }) catch |err| {
+                            // PHASE 42 PART 10: Initialize per-stream peer window
+                            _ = self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(stream_id) }) catch |err| {
                                 logger.err("stream_txs.put failed for stream {d} (OOM): {s}", .{ stream_id, @errorName(err) });
                             };
                         }
@@ -429,6 +429,45 @@ pub fn bind(comptime Connection: type) type {
                 }
             }
             return null;
+        }
+
+        /// The peer's initial limit for what we send on stream `id`. The
+        /// peer's "local" streams are those it opened (RFC 9000 §18.2).
+        /// Before its transport parameters are applied nothing can be sent,
+        /// and streams get a provisional limit that applying them replaces.
+        pub fn initialPeerStreamLimit(self: *const Connection, id: u64) u64 {
+            const limits = self.peer_stream_limits orelse return self.peer_max_stream_data;
+            const peer_opened = isPeerInitiatedStream(self, id);
+            const is_uni = id & 0x2 != 0;
+            // We cannot send on a unidirectional stream that the peer opened.
+            if (is_uni) return if (peer_opened) 0 else limits.uni;
+            return if (peer_opened) limits.bidi_local else limits.bidi_remote;
+        }
+
+        /// Whether we opened stream `id` beyond the peer's stream limit (RFC
+        /// 9000 §4.6). This happens only to streams opened before that limit
+        /// was known; they wait for MAX_STREAMS.
+        pub fn exceedsPeerStreamCount(self: *const Connection, id: u64) bool {
+            if (isPeerInitiatedStream(self, id)) return false;
+            const limit = if (id & 0x2 != 0) self.peer_max_streams_uni else self.peer_max_streams_bidi;
+            return (id >> 2) >= limit;
+        }
+
+        /// Replace the provisional limits. An omitted one is 0 (RFC 9000
+        /// §18.2). Caller holds Connection.mu.
+        fn applyPeerLimits(self: *Connection, params: *const tparams.TransportParams) void {
+            self.peer_max_data = params.initial_max_data orelse 0;
+            self.peer_max_streams_bidi = params.initial_max_streams_bidi orelse 0;
+            self.peer_max_streams_uni = params.initial_max_streams_uni orelse 0;
+            self.peer_max_datagram_frame_size = params.max_datagram_frame_size orelse 0;
+            self.peer_stream_limits = params.streamDataLimits();
+            self.peer_max_stream_data = self.initialPeerStreamLimit(0);
+            if (!self.stream_txs_init) return;
+            // Streams that the application opened during the handshake.
+            var it = self.stream_txs.iterator();
+            while (it.next()) |entry| {
+                entry.value_ptr.peer_max_stream_data = self.initialPeerStreamLimit(entry.key_ptr.*);
+            }
         }
 
         /// Decode and apply peer transport parameters (limits, ack_delay_exponent, max_ack_delay, active_connection_id_limit).
@@ -452,6 +491,8 @@ pub fn bind(comptime Connection: type) type {
 
             // RFC 9000 §18.2: Check that parameter values are within allowed ranges
             tp_dec.checkLimits() catch return error.InvalidTransportParams;
+
+            if (!peer_is_server and tp_dec.hasServerOnly()) return error.InvalidTransportParams;
 
             // RFC 9000 §7.3 (NEWGAP-01): authenticate the connection IDs carried
             // in the peer's transport parameters against the connection IDs
@@ -477,35 +518,16 @@ pub fn bind(comptime Connection: type) type {
                 }
             }
 
-            // Flow control: peer's advertised maxima govern what we may send.
-            if (tp_dec.initial_max_data) |v| self.peer_max_data = v;
-            // PHASE 57 PART 11 FIX: Use correct transport parameter for stream direction
-            // For client-initiated bidirectional streams, the server must use initial_max_stream_data_bidi_local
-            // because from the client's perspective, these are locally-initiated streams.
-            // RFC 9000 §18.2: initial_max_stream_data_bidi_local applies to locally-initiated bidirectional streams
-            logger.debugPrint("[FC-TRANSPORT-PARAMS] Processing transport params: current peer_max_stream_data={}\n", .{self.peer_max_stream_data});
-
-            // Store separate limits for different stream types
-            var client_initiated_bidi_limit: u64 = self.peer_max_stream_data;
-            var server_initiated_bidi_limit: u64 = self.peer_max_stream_data;
-
-            if (tp_dec.initial_max_stream_data_bidi_local) |v| {
-                logger.debugPrint("[FC-TRANSPORT-PARAMS] Client advertises initial_max_stream_data_bidi_local={} (for client-initiated streams)\n", .{v});
-                client_initiated_bidi_limit = v; // This is the limit for client-initiated streams
+            // Application threads open streams and write under Connection.mu.
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.lockForEndpoint();
+            defer self.mu.unlock(io);
+            // The token belongs to the connection ID of the handshake,
+            // sequence number 0 (RFC 9000 §10.3). First, because it can fail.
+            if (tp_dec.stateless_reset_token) |token| {
+                try self.reset_tokens.append(self.allocator.*, .{ .sequence = 0, .token = token });
             }
-            if (tp_dec.initial_max_stream_data_bidi_remote) |v| {
-                logger.debugPrint("[FC-TRANSPORT-PARAMS] Client advertises initial_max_stream_data_bidi_remote={} (for server-initiated streams)\n", .{v});
-                server_initiated_bidi_limit = v; // This would be for server-initiated streams
-            }
-
-            // For now, use the client-initiated limit as the default since most streams are client-initiated
-            // TODO: Track limits per stream based on who initiated it
-            if (client_initiated_bidi_limit != self.peer_max_stream_data) {
-                logger.debugPrint("[FC-TRANSPORT-PARAMS] Updating peer_max_stream_data from {} to {} for client-initiated streams\n", .{ self.peer_max_stream_data, client_initiated_bidi_limit });
-                self.peer_max_stream_data = client_initiated_bidi_limit;
-            }
-            if (tp_dec.initial_max_streams_bidi) |v| self.peer_max_streams_bidi = v;
-            if (tp_dec.initial_max_streams_uni) |v| self.peer_max_streams_uni = v;
+            applyPeerLimits(self, &tp_dec);
             if (tp_dec.ack_delay_exponent) |v| {
                 if (v <= 20) self.ack_delay_exponent = @intCast(v); // cap defensively
             }

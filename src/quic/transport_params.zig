@@ -107,6 +107,23 @@ pub const Id = enum(u64) {
     active_connection_id_limit = 0x0e,
     initial_source_connection_id = 0x0f,
     retry_source_connection_id = 0x10,
+    max_datagram_frame_size = 0x20, // RFC 9221 §3
+};
+
+/// The value that RFC 9221 §3 recommends to accept every DATAGRAM frame that
+/// fits in a QUIC packet; max_udp_payload_size then bounds the frame.
+pub const any_datagram_frame_size: u64 = 65535;
+
+/// How much an endpoint's peer may send on a new stream of each type (RFC
+/// 9000 §18.2). "Local" and "remote" are the view of the endpoint that sent
+/// the parameters. An omitted limit is 0.
+pub const StreamDataLimits = struct {
+    /// Bidirectional streams that the sender of the parameters opens.
+    bidi_local: u64 = 0,
+    /// Bidirectional streams that the receiver of the parameters opens.
+    bidi_remote: u64 = 0,
+    /// Unidirectional streams that the receiver of the parameters opens.
+    uni: u64 = 0,
 };
 
 /// Parsed QUIC Transport Parameters (subset) with encode/decode helpers.
@@ -131,6 +148,9 @@ pub const TransportParams = struct {
     initial_source_connection_id: ?[]u8 = null, // owned
     retry_source_connection_id: ?[]u8 = null, // owned
     preferred_address_raw: ?[]u8 = null, // owned raw bytes (structure parse deferred)
+    /// Largest DATAGRAM frame accepted, type and length included. Omitted
+    /// or 0: DATAGRAM is not supported (RFC 9221 §3).
+    max_datagram_frame_size: ?u64 = null,
 
     /// Free any owned fields and poison the struct.
     pub fn deinit(self: *TransportParams, alloc: std.mem.Allocator) void {
@@ -208,6 +228,10 @@ pub const TransportParams = struct {
             const n = try varint.encode(v, &tmp);
             break :blk tmp[0..n];
         }, w);
+        if (self.max_datagram_frame_size) |v| try writeTlv.raw(.max_datagram_frame_size, blk: {
+            const n = try varint.encode(v, &tmp);
+            break :blk tmp[0..n];
+        }, w);
 
         if (self.disable_active_migration) {
             // Length 0
@@ -272,6 +296,7 @@ pub const TransportParams = struct {
                     tp.disable_active_migration = true;
                 },
                 @intFromEnum(Id.active_connection_id_limit) => tp.active_connection_id_limit = try readVarint(val),
+                @intFromEnum(Id.max_datagram_frame_size) => tp.max_datagram_frame_size = try readVarint(val),
                 @intFromEnum(Id.initial_source_connection_id) => {
                     if (tp.initial_source_connection_id != null) return error.Duplicate;
                     tp.initial_source_connection_id = try alloc.dupe(u8, val);
@@ -316,6 +341,23 @@ pub const TransportParams = struct {
 
         // RFC 9000 section 18.2 permits a server to omit its reset token.
         // Presence is optional; decode still validates any supplied token.
+    }
+
+    /// Whether a parameter is present that a client must not send. A server
+    /// treats it as a TRANSPORT_PARAMETER_ERROR (RFC 9000 §18.2).
+    pub fn hasServerOnly(self: *const TransportParams) bool {
+        return self.original_destination_connection_id != null or
+            self.preferred_address_raw != null or
+            self.retry_source_connection_id != null or
+            self.stateless_reset_token != null;
+    }
+
+    pub fn streamDataLimits(self: *const TransportParams) StreamDataLimits {
+        return .{
+            .bidi_local = self.initial_max_stream_data_bidi_local orelse 0,
+            .bidi_remote = self.initial_max_stream_data_bidi_remote orelse 0,
+            .uni = self.initial_max_stream_data_uni orelse 0,
+        };
     }
 
     /// Check that parameter values are within RFC-specified limits.

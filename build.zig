@@ -3130,6 +3130,20 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-auth", "Verify that a handshake completes only with an authenticated peer").dependOn(&run_peer_auth.step);
     if (filter == null) test_step.dependOn(&run_peer_auth.step);
 
+    const peer_tp_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_transport_parameters.zig", target, optimize);
+    peer_tp_tests.root_module.addImport("quic_api", quic_api_mod);
+    peer_tp_tests.root_module.addImport("quic_config", quic_config_mod);
+    peer_tp_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    peer_tp_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    peer_tp_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    peer_tp_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    peer_tp_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    peer_tp_tests.root_module.addImport("test_certs", test_certs_mod);
+    peer_tp_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_peer_tp = b.addRunArtifact(peer_tp_tests);
+    b.step("test-peer-transport-params", "Verify that the peer's transport parameters limit what is sent").dependOn(&run_peer_tp.step);
+    if (filter == null) test_step.dependOn(&run_peer_tp.step);
+
     const handshake_order_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order.zig", target, optimize);
     handshake_order_tests.root_module.addImport("quic_api", quic_api_mod);
     handshake_order_tests.root_module.addImport("quic_config", quic_config_mod);

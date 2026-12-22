@@ -37,6 +37,13 @@ fn advertisedMaxUdpPayload(quic_cfg: *const cfg.QuicConfig) u16 {
     return @max(cfg.MIN_INITIAL_DATAGRAM_SIZE, @min(quic_cfg.max_udp_payload, quic_cfg.max_datagram_size));
 }
 
+/// Offer DATAGRAM frames only when configured (RFC 9221 §3), and remember
+/// what was offered for the check of received frames.
+fn advertiseDatagram(conn: *conn_mod.Connection, quic_cfg: *const cfg.QuicConfig, tpp: *transport_params.TransportParams) void {
+    conn.local_max_datagram_frame_size = if (quic_cfg.enable_datagram) transport_params.any_datagram_frame_size else 0;
+    if (quic_cfg.enable_datagram) tpp.max_datagram_frame_size = conn.local_max_datagram_frame_size;
+}
+
 // Helper function to hash bytes
 inline fn hashBytes(b: []const u8) u64 {
     var h = std.hash.Wyhash.init(0); // fips-exempt: non-security — Wyhash connection-ID map key, not a FIPS algorithm.
@@ -1432,6 +1439,7 @@ pub fn setupClientTransportParams(
     tpp.initial_max_stream_data_uni = conn.local_max_stream_data;
     tpp.initial_max_streams_bidi = conn.local_max_streams_bidi;
     tpp.initial_max_streams_uni = conn.local_max_streams_uni;
+    advertiseDatagram(conn, quic_cfg, &tpp);
     // TP3-01: advertise the same active_connection_id_limit we actually enforce
     // (onNewConnectionId rejects beyond peer_cids.len = 8). The client previously
     // left this unset, advertising the default of 2 while tolerating 8 — an
@@ -1505,6 +1513,7 @@ pub fn setupServerTransportParams(
     tpp.initial_max_stream_data_uni = conn.local_max_stream_data;
     tpp.initial_max_streams_bidi = conn.local_max_streams_bidi;
     tpp.initial_max_streams_uni = conn.local_max_streams_uni;
+    advertiseDatagram(conn, quic_cfg, &tpp);
     // Allow peers to issue additional connection IDs so migration-capable
     // clients can rotate away from zero-length initial CIDs.
     tpp.active_connection_id_limit = 8;

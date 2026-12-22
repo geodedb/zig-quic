@@ -300,9 +300,9 @@ pub fn getPeerTransportParams(conn: *Connection) ?[]const u8 {
 
 /// Transmit a QUIC DATAGRAM frame carrying `data`.
 ///
-/// RFC 9221 §4 defines the DATAGRAM frame semantics. We propagate zig errors on
-/// size violations so applications honour the `max_datagram_frame_size` transport
-/// parameter negotiated in §4.1 of that document.
+/// The data is sent whole or not at all. `error.DatagramNotSupported`: the peer
+/// did not advertise `max_datagram_frame_size` (RFC 9221 §3).
+/// `error.DatagramTooLarge`: the frame exceeds that limit or one packet.
 pub fn sendDatagram(conn: *Connection, data: []const u8) !usize {
     try conn.sendDatagram(data);
     return data.len;

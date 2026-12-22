@@ -54,6 +54,10 @@ fn createTestConnection() !*conn_mod.Connection {
     conn.last_sent_max_data = 0;
     conn.peer_max_data = 0;
     conn.peer_max_stream_data = 0;
+    conn.peer_stream_limits = null;
+    // DATAGRAM is negotiated, as with enable_datagram on this side.
+    conn.local_max_datagram_frame_size = 65535;
+    conn.peer_max_datagram_frame_size = 0;
     conn.peer_max_streams_bidi = 0;
     conn.peer_max_streams_uni = 0;
     // Stream-count and retirement bookkeeping (SONNY-6478): handlers check

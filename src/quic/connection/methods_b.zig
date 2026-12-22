@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const crypto_utils = @import("crypto_utils.zig");
 const stream_mod = @import("stream.zig");
 const key_update = @import("quic_key_update");
+const varint = @import("quic_varint");
 
 /// Compile-time toggle for verbose method-level tracing in connection helpers.
 /// Set to `true` and rebuild (`zig build`) to emit detailed debug prints via
@@ -535,18 +536,34 @@ pub fn bind(comptime Connection: type) type {
             // (ACK range membership), so the map stays bounded by unacked data.
         }
 
+        /// Whether a DATAGRAM frame with `len` bytes of data may be sent: the
+        /// peer must have advertised the extension, and the whole frame must
+        /// fit its limit (RFC 9221 §3) and one packet on this path. DATAGRAM
+        /// frames cannot be fragmented (§5).
+        pub fn checkDatagramSize(self: *const Connection, len: usize) error{ DatagramNotSupported, DatagramTooLarge }!void {
+            if (self.peer_max_datagram_frame_size == 0) return error.DatagramNotSupported;
+            const max_frame = @min(self.peer_max_datagram_frame_size, maxStreamPayload(self));
+            if (len >= max_frame) return error.DatagramTooLarge;
+            var length_buf: [8]u8 = undefined;
+            // Cannot fail: `len` is below the size of a packet.
+            const length_len = varint.encode(len, &length_buf) catch return error.DatagramTooLarge;
+            if (1 + length_len + len > max_frame) return error.DatagramTooLarge;
+        }
+
+        /// Send `data` in a DATAGRAM frame, whole or not at all.
         pub fn sendDatagram(self: *Connection, data: []const u8) !void {
             // Every 1-RTT packet is sent under Connection.mu (SONNY-4379).
             const io = std.Io.Threaded.global_single_threaded.io();
             self.lockForSend();
             defer self.mu.unlock(io);
             if (!self.hasConfirmedAppTxKeys()) return error.KeysNotReady;
+            try self.checkDatagramSize(data.len);
             const tx = self.app_tx_keys.?;
             // #163: stack buffer replaces per-call ArrayList assembly.
             var frame_buf: [2048]u8 = undefined;
             var fbs = @import("compat").fixedBufWriter(&frame_buf);
             const w = fbs.writer();
-            _ = (frame.Frame{ .datagram = .{ .data = data } }).write(w) catch 0;
+            _ = try (frame.Frame{ .datagram = .{ .data = data } }).write(w);
             const packet_storage = try self.packet_pool.checkout();
             defer self.packet_pool.release(packet_storage);
             const pkt_len = try packet.encodeShortProtectedInto(
@@ -621,9 +638,9 @@ pub fn bind(comptime Connection: type) type {
                 _ = self.ensureStreamRx(stream_id);
                 self.ensureStreamTxInit();
                 if (self.stream_txs.getPtr(stream_id) == null) {
-                    // PHASE 42 PART 10: Initialize per-stream peer window from connection default
+                    // PHASE 42 PART 10: Initialize per-stream peer window
                     // Propagate OOM -- callers already handle errors from openStream.
-                    _ = try self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.peer_max_stream_data });
+                    _ = try self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(stream_id) });
                 }
                 return stream_id;
             } else {
@@ -639,9 +656,9 @@ pub fn bind(comptime Connection: type) type {
                 // TX-only from our perspective, but install TX state for writeStream()
                 self.ensureStreamTxInit();
                 if (self.stream_txs.getPtr(stream_id) == null) {
-                    // PHASE 42 PART 10: Initialize per-stream peer window from connection default
+                    // PHASE 42 PART 10: Initialize per-stream peer window
                     // Propagate OOM -- callers already handle errors from openStream.
-                    _ = try self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.peer_max_stream_data });
+                    _ = try self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(stream_id) });
                 }
                 return stream_id;
             }
@@ -727,7 +744,7 @@ pub fn bind(comptime Connection: type) type {
                         self.ensureStreamTxInit();
                         if (self.stream_txs.getPtr(id) == null) {
                             // Propagate OOM -- writeStream already returns errors.
-                            _ = try self.stream_txs.put(id, .{ .peer_max_stream_data = self.peer_max_stream_data });
+                            _ = try self.stream_txs.put(id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(id) });
                         }
                     } else {
                         // Client or server-initiated stream - normal openStream path
@@ -745,11 +762,12 @@ pub fn bind(comptime Connection: type) type {
                     if (self.isStreamRetired(id)) return error.StreamStopped;
                     // Check if this is a client-initiated stream and we're the server
                     const is_client_initiated = (id & 1) == 0;
-                    if (self.role == .Server and is_client_initiated) {
+                    const is_uni = (id & 0x2) != 0; // receive-only when the client opened it
+                    if (self.role == .Server and is_client_initiated and !is_uni) {
                         // Server responding on client-initiated stream - initialize TX state
                         _ = self.ensureStreamRx(id);
                         // Propagate OOM -- writeStream already returns errors.
-                        _ = try self.stream_txs.put(id, .{ .peer_max_stream_data = self.peer_max_stream_data });
+                        _ = try self.stream_txs.put(id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(id) });
                     } else {
                         trace("DEBUG writeStream: InvalidStream - no TX state for stream {}\n", .{id});
                         return error.InvalidStream;
@@ -770,6 +788,7 @@ pub fn bind(comptime Connection: type) type {
                 trace("DEBUG writeStream: No confirmed app TX keys yet\n", .{});
                 return 0;
             }
+            if (self.exceedsPeerStreamCount(id)) return error.FlowControlBlocked;
             const tx = self.app_tx_keys.?;
             // Allow zero-length writes ONLY if fin=true (FIN-only frame)
             if (data.len == 0 and !fin) return 0;
@@ -1034,6 +1053,7 @@ pub fn bind(comptime Connection: type) type {
                 try st.canWrite();
             }
             if (!self.hasConfirmedAppTxKeys()) return error.KeysNotReady;
+            if (self.exceedsPeerStreamCount(id)) return error.FlowControlBlocked;
             const tx = self.app_tx_keys.?;
             var frame_buf: [64]u8 = undefined;
             var frame_w: std.Io.Writer = .fixed(&frame_buf);

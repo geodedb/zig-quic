@@ -245,6 +245,12 @@ pub fn handleDatagram(
     ctx: *FrameContext,
     d: frame.Datagram,
 ) !FrameResult {
+    // RFC 9221 §3: a frame that we did not offer to accept, or one larger
+    // than offered, is a PROTOCOL_VIOLATION. The type takes one byte.
+    if (d.data.len + 1 > ctx.conn.local_max_datagram_frame_size) {
+        return closeWithError(ctx, 0x0a, "DATAGRAM not negotiated");
+    }
+
     // Push datagram to receive queue
     ctx.conn.pushDatagram(d.data) catch |err| {
         logger.warn("pushDatagram failed: {s}", .{@errorName(err)});
@@ -255,6 +261,9 @@ pub fn handleDatagram(
         // Every 1-RTT packet is sent under Connection.mu (SONNY-4379).
         ctx.conn.lockForEndpoint();
         defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        // The peer may send DATAGRAM frames and still not accept any.
+        const echo_fits = if (ctx.conn.checkDatagramSize(d.data.len)) |_| true else |_| false;
+        if (!echo_fits) return .{ .saw_ack_eliciting = true };
         if (ctx.conn.app_tx_keys) |txk| {
             var fb: std.ArrayList(u8) = .empty;
             defer fb.deinit(ctx.allocator.*);
@@ -432,7 +441,9 @@ pub fn handleMaxStreamData(
         // Stream not yet created on our side - store for when it is created
         // Create TX state entry with the advertised limit
         logger.debugPrint("[FC-TX] Received MAX_STREAM_DATA(stream={}, max={}) creating TX state\n", .{ m.stream_id, m.max });
-        ctx.conn.stream_txs.put(m.stream_id, .{ .peer_max_stream_data = m.max }) catch {
+        // A frame below the initial limit does not lower it (RFC 9000 §4.1).
+        const limit = @max(m.max, ctx.conn.initialPeerStreamLimit(m.stream_id));
+        ctx.conn.stream_txs.put(m.stream_id, .{ .peer_max_stream_data = limit }) catch {
             logger.debugPrint("[FC-TX] Failed to create TX state for stream {}\n", .{m.stream_id});
         };
     }
