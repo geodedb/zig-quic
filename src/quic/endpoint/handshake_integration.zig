@@ -694,7 +694,7 @@ pub fn installApplicationKeys(
 /// when processing client's ClientHello via conn.handleInitialCrypto().
 pub fn sendServerHello(ctx: *HandshakeContext) !void {
     const conn = ctx.conn;
-    const tls_ctx = conn.tls_context orelse return error.NoTlsContext;
+    if (conn.tls_context == null) return error.NoTlsContext;
     const min_initial_datagram_size: usize = 1200;
 
     // Check if we have Initial TX keys
@@ -712,14 +712,14 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
         defer clearCurrentConnection();
 
         // Poll TLS Context for ServerHello at Initial level.
-        const initial_data = tls_ctx.pollCrypto(ctx.allocator.*, .Initial) catch {
+        const initial_data = conn.pollTlsCrypto(ctx.allocator.*, .Initial) catch {
             // No ServerHello available yet.
             logger.debugPrint("sendServerHello: Context has no Initial CRYPTO data\n", .{});
             return;
         };
 
         // Also poll Handshake level for Certificate+Finished messages.
-        const handshake_data = tls_ctx.pollCrypto(ctx.allocator.*, .Handshake) catch |err| hs_blk: {
+        const handshake_data = conn.pollTlsCrypto(ctx.allocator.*, .Handshake) catch |err| hs_blk: {
             // It's okay if no Handshake data is available yet.
             logger.debugPrint("sendServerHello: No Handshake CRYPTO data (error: {})\n", .{err});
             break :hs_blk null;
@@ -842,10 +842,12 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
             const initial_copy = ctx.allocator.alloc(u8, pkt.len) catch return error.AllocFailed;
             @memcpy(initial_copy, pkt);
             conn.pending_initial_packet = initial_copy;
+            conn.crypto_recovery.pending_initial = .{ .start = crypto_frame_offset, .end = crypto_frame_offset + chunk.len };
             logger.debugPrint("sendServerHello: Buffered Initial packet ({} bytes) for coalescing\n", .{pkt.len});
         } else {
             // Send Initial packet immediately (not the last one or no Handshake to coalesce)
             try sendDatagramFull(ctx, pkt);
+            conn.noteCryptoSent(.Initial, conn.pn_initial_tx, crypto_frame_offset, chunk.len);
             conn.onPacketSent(.Initial, conn.pn_initial_tx, pkt.len, true);
             conn.pn_initial_tx +%= 1;
         }
@@ -951,6 +953,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
 
         // Send the coalesced packet
         try sendDatagramFull(ctx, coalesced_buf[0..coalesced_len]);
+        conn.notePendingInitialSent(conn.pn_initial_tx);
         conn.onPacketSent(.Initial, conn.pn_initial_tx, initial_pkt.len, true);
         conn.pn_initial_tx +%= 1;
         ctx.allocator.free(initial_pkt);
@@ -983,7 +986,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
 /// - error.SendFailed if UDP send fails
 pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
     const conn = ctx.conn;
-    const tls_ctx = conn.tls_context orelse return error.NoTlsContext;
+    if (conn.tls_context == null) return error.NoTlsContext;
 
     logger.debugPrint("sendHandshakePackets: ENTER\n", .{});
 
@@ -1028,7 +1031,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
             setCurrentConnection(conn);
             defer clearCurrentConnection();
 
-            break :blk tls_ctx.pollCrypto(ctx.allocator.*, .Handshake) catch |err| err_blk: {
+            break :blk conn.pollTlsCrypto(ctx.allocator.*, .Handshake) catch |err| err_blk: {
                 logger.debugPrint("sendHandshakePackets: Context pollCrypto(.Handshake) returned error: {s}\n", .{@errorName(err)});
                 break :err_blk null;
             };
@@ -1232,6 +1235,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
 
             // Send the coalesced packet
             try sendDatagramFull(ctx, coalesced_buf[0..coalesced_len]);
+            conn.notePendingInitialSent(conn.pn_initial_tx);
             conn.onPacketSent(.Initial, conn.pn_initial_tx, initial_pkt.len, true);
             conn.pn_initial_tx +%= 1;
             ctx.allocator.free(initial_pkt);
@@ -1242,6 +1246,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
             try sendDatagramFull(ctx, pkt);
         }
 
+        conn.noteCryptoSent(.Handshake, conn.pn_handshake_tx, crypto_frame_offset, chunk.len);
         conn.onPacketSent(.Handshake, conn.pn_handshake_tx, pkt.len, true);
         conn.pn_handshake_tx +%= 1;
         conn.handshake_packet_sent = true; // Mark that we've sent at least one Handshake packet

@@ -342,7 +342,7 @@ fn processHandshakeResolvedWithHeader(
         var crypto_data: ?[]const u8 = null;
         var owns_data = false;
 
-        const tls_ctx = conn.tls_context orelse return; // No TLS Context, skip processing
+        if (conn.tls_context == null) return; // No TLS Context, skip processing
         const hs_data = blk: {
             conn.tls_context_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
             defer conn.tls_context_mu.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -352,7 +352,7 @@ fn processHandshakeResolvedWithHeader(
             defer handshake_integration.clearCurrentConnection();
 
             // Poll for Handshake-level CRYPTO data.
-            break :blk tls_ctx.pollCrypto(ctx.allocator.*, .Handshake) catch |err| err_blk: {
+            break :blk conn.pollTlsCrypto(ctx.allocator.*, .Handshake) catch |err| err_blk: {
                 // Unimplemented means no data available (expected).
                 if (err != error.Unimplemented) {
                     logger.debugPrint("processHandshake: Context pollCrypto error: {}\n", .{err});
@@ -409,6 +409,7 @@ fn processHandshakeResolvedWithHeader(
                 if (pkt) |bytes_out| {
                     defer ctx.allocator.free(bytes_out);
                     if (!sendHandshakeDatagramFull(send_fn, peer, bytes_out, "Handshake CRYPTO")) return;
+                    conn.*.noteCryptoSent(.Handshake, conn.*.pn_handshake_tx, crypto_frame_offset, chunk.len);
                     conn.*.onPacketSent(.Handshake, conn.*.pn_handshake_tx, bytes_out.len, true);
                     conn.*.pn_handshake_tx +%= 1;
                 } else {

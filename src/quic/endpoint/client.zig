@@ -299,7 +299,7 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
         };
 
         // Poll for the generated ClientHello.
-        break :blk tls_ctx.pollCrypto(ctx.allocator.*, .Initial) catch |err| err_blk: {
+        break :blk c.pollTlsCrypto(ctx.allocator.*, .Initial) catch |err| err_blk: {
             logger.debugPrint("sendInitialProbe: Context pollCrypto error: {}\n", .{err});
             break :err_blk null;
         };
@@ -316,6 +316,7 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
         c.crypto_retx_initial = ctx.allocator.dupe(u8, data) catch null;
         c.crypto_retx_initial_off = base_off;
         c.crypto_tx_off_initial += @intCast(data.len);
+        c.noteCryptoSent(.Initial, c.pn_initial_tx, base_off, data.len);
     } else {
         fw.writeByte(@intFromEnum(frame.FrameType.PING)) catch |err| {
             logger.err("Initial PING frame append failed: {s}", .{@errorName(err)});

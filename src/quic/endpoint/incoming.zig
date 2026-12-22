@@ -976,7 +976,9 @@ pub fn processInitialResolved(
     }
 
     // The server acknowledges before sending its own flight, see above.
-    if (saw_crypto and conn.role != .Server) sendInitialAck(ctx, peer, conn, version);
+    // A probe without CRYPTO is acknowledged too (RFC 9000 §13.2.1).
+    const acknowledged = conn.role == .Server and saw_crypto;
+    if (saw_ack_eliciting and !acknowledged and conn.pending_initial_packet == null and conn.canSendUnderAmplification()) sendInitialAck(ctx, peer, conn, version);
 }
 
 /// Acknowledge the peer's Initial packets in a standalone Initial packet.

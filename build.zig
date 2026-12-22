@@ -3170,6 +3170,24 @@ pub fn build(b: *std.Build) void {
     b.step("test-handshake-recovery", "Verify that local failures do not end or stall a good handshake").dependOn(&run_handshake_recovery.step);
     if (filter == null) test_step.dependOn(&run_handshake_recovery.step);
 
+    const handshake_loss_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_loss.zig", target, optimize);
+    handshake_loss_tests.root_module.addImport("quic_api", quic_api_mod);
+    handshake_loss_tests.root_module.addImport("quic_config", quic_config_mod);
+    handshake_loss_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    handshake_loss_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    handshake_loss_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    handshake_loss_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    handshake_loss_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_handshake_loss = b.addRunArtifact(handshake_loss_tests);
+    b.step("test-handshake-loss", "Verify that the handshake recovers from lost datagrams").dependOn(&run_handshake_loss.step);
+    if (filter == null) test_step.dependOn(&run_handshake_loss.step);
+
+    const crypto_retx_tests = addTst(b, testlog_mod, compat_mod, "tests/unit/connection/test_crypto_retx.zig", target, optimize);
+    crypto_retx_tests.root_module.addImport("quic_conn", quic_conn_mod);
+    const run_crypto_retx = b.addRunArtifact(crypto_retx_tests);
+    b.step("test-crypto-retx", "Verify which CRYPTO bytes are sent again").dependOn(&run_crypto_retx.step);
+    if (filter == null) test_step.dependOn(&run_crypto_retx.step);
+
     const peer_identity_tests = addTst(b, testlog_mod, compat_mod, "tests/test_transport_peer_identity.zig", target, optimize);
     peer_identity_tests.root_module.addImport("transport", transport_public);
     peer_identity_tests.root_module.addImport("quic_api", quic_api_mod);

@@ -370,6 +370,7 @@ pub fn bind(comptime Connection: type) type {
             }
 
             // Update state
+            self.noteCryptoSent(.Initial, self.pn_initial_tx, self.crypto_tx_off_initial, crypto_data.len);
             self.crypto_tx_off_initial += crypto_data.len;
             self.onPacketSent(.Initial, self.pn_initial_tx, out.len, true);
             self.pn_initial_tx +%= 1;
@@ -430,6 +431,7 @@ pub fn bind(comptime Connection: type) type {
             if (self.crypto_retx_handshake) |old| self.allocator.free(old);
             self.crypto_retx_handshake = retained;
             self.crypto_retx_handshake_off = offset;
+            self.noteCryptoSent(.Handshake, self.pn_handshake_tx, self.crypto_tx_off_handshake, crypto_data.len);
             self.crypto_tx_off_handshake = next_offset;
             self.handshake_packet_sent = true;
             self.onPacketSent(.Handshake, self.pn_handshake_tx, out.len, true);
@@ -629,7 +631,7 @@ pub fn bind(comptime Connection: type) type {
             // Only poll at Handshake level when we're a CLIENT and just processed Handshake CRYPTO.
             if (self.role == .Client and level == .Handshake) {
                 if (self.pending_hs_messages == null) {
-                    if (tls_ctx.pollCrypto(self.allocator.*, .Handshake)) |outgoing_crypto| {
+                    if (self.pollTlsCrypto(self.allocator.*, .Handshake)) |outgoing_crypto| {
                         if (outgoing_crypto.len == 0) {
                             self.allocator.free(outgoing_crypto);
                         } else {

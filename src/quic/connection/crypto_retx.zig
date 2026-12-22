@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 CodePros
+
+//! Recovery of lost CRYPTO data in the Initial and Handshake spaces.
+//!
+//! The sender keeps each flight (`crypto_retx_*`) and records here which
+//! packet carried which bytes. An ACK marks its bytes as delivered. Bytes are
+//! sent again when their packet is declared lost (RFC 9000 §13.3) and when a
+//! probe timeout expires (RFC 9002 §6.2.4). This is the only place that builds
+//! Initial and Handshake probes.
+//!
+//! Callers hold the connection's `endpoint_rx_serial_mu`, which also covers
+//! the packet numbers of both spaces.
+
+const std = @import("std");
+const frame = @import("quic_frame");
+const ks = @import("quic_tls");
+const logger = @import("quic_logger");
+const packet = @import("quic_packet");
+const recovery = @import("quic_recovery");
+
+/// RFC 9000 §14: no larger datagram before the path is known to carry it, and
+/// at least this size for an ack-eliciting Initial packet (§14.1).
+const datagram_size: usize = 1200;
+/// RFC 9002 §6.2.4: a sender may send up to two full-sized datagrams when a
+/// PTO expires. What is still missing after them follows as soon as their ACK
+/// shows the loss.
+const max_probe_datagrams: usize = 2;
+const packet_number_len: usize = 2;
+const aead_tag_len: usize = 16;
+/// Type byte, 8-byte offset and 2-byte length: the largest CRYPTO frame header
+/// that fits a datagram of `datagram_size`.
+const max_crypto_header: usize = 11;
+/// Room for CRYPTO data even behind an unusually long Retry token.
+const min_crypto_chunk: usize = 256;
+
+/// Bytes [start, end) of a CRYPTO stream.
+pub const Range = struct { start: u64, end: u64 };
+
+/// What happened to the bytes of one CRYPTO stream.
+pub const Tracker = struct {
+    const Sent = struct { pn: u64, range: Range };
+
+    /// Packets that are neither acknowledged nor known to be lost.
+    sent: std.ArrayList(Sent) = .empty,
+    /// Acknowledged bytes: sorted, disjoint and not adjacent.
+    acked: std.ArrayList(Range) = .empty,
+
+    pub fn deinit(self: *Tracker, alloc: std.mem.Allocator) void {
+        self.sent.deinit(alloc);
+        self.acked.deinit(alloc);
+        self.* = .{};
+    }
+
+    /// Without memory the packet is not recorded. Its bytes then count as
+    /// missing and are sent once more, which is harmless.
+    pub fn noteSent(self: *Tracker, alloc: std.mem.Allocator, pn: u64, range: Range) void {
+        if (range.start >= range.end) return;
+        self.sent.append(alloc, .{ .pn = pn, .range = range }) catch |err| {
+            logger.warn("CRYPTO packet {d} not tracked: {s}", .{ pn, @errorName(err) });
+        };
+    }
+
+    /// `intervals`: inclusive `.lo`/`.hi` packet number ranges.
+    pub fn onAck(self: *Tracker, alloc: std.mem.Allocator, intervals: anytype) void {
+        var i: usize = 0;
+        while (i < self.sent.items.len) {
+            const pn = self.sent.items[i].pn;
+            const covered = for (intervals) |iv| {
+                if (pn >= iv.lo and pn <= iv.hi) break true;
+            } else false;
+            if (covered) self.markAcked(alloc, self.sent.swapRemove(i).range) else i += 1;
+        }
+    }
+
+    fn markAcked(self: *Tracker, alloc: std.mem.Allocator, range: Range) void {
+        var merged = range;
+        var first: usize = 0;
+        while (first < self.acked.items.len and self.acked.items[first].end < range.start) first += 1;
+        var last = first;
+        while (last < self.acked.items.len and self.acked.items[last].start <= range.end) : (last += 1) {
+            merged.start = @min(merged.start, self.acked.items[last].start);
+            merged.end = @max(merged.end, self.acked.items[last].end);
+        }
+        self.acked.replaceRange(alloc, first, last - first, &.{merged}) catch |err| {
+            logger.warn("CRYPTO acknowledgement not recorded: {s}", .{@errorName(err)});
+        };
+    }
+
+    /// The first bytes of `within` that are not acknowledged and, with
+    /// `skip_in_flight`, that no packet in `sent` carries either.
+    pub fn nextMissing(self: *const Tracker, within: Range, skip_in_flight: bool) ?Range {
+        var out = within;
+        var moved = true;
+        while (moved) {
+            moved = false;
+            for (self.acked.items) |r| moved = skip(&out, r) or moved;
+            if (skip_in_flight) for (self.sent.items) |s| {
+                moved = skip(&out, s.range) or moved;
+            };
+        }
+        if (out.start >= out.end) return null;
+        for (self.acked.items) |r| {
+            if (r.start > out.start) out.end = @min(out.end, r.start);
+        }
+        if (skip_in_flight) for (self.sent.items) |s| {
+            if (s.range.start > out.start) out.end = @min(out.end, s.range.start);
+        };
+        return out;
+    }
+
+    fn skip(out: *Range, known: Range) bool {
+        if (out.start < known.start or out.start >= known.end) return false;
+        out.start = known.end;
+        return true;
+    }
+};
+
+/// Recovery state of both CRYPTO streams.
+pub const State = struct {
+    initial: Tracker = .{},
+    handshake: Tracker = .{},
+    /// The bytes in `pending_initial_packet`, which waits to be coalesced.
+    pending_initial: Range = .{ .start = 0, .end = 0 },
+    /// Client: an ACK in the Handshake space proved that the server has
+    /// validated our address (RFC 9002 §6.2.2.1).
+    peer_validated_us: bool = false,
+    /// When a space began to need a probe with nothing in flight, or 0.
+    idle_since_ns: [2]u64 = .{ 0, 0 },
+
+    pub fn deinit(self: *State, alloc: std.mem.Allocator) void {
+        self.initial.deinit(alloc);
+        self.handshake.deinit(alloc);
+    }
+};
+
+pub fn bind(comptime Connection: type) type {
+    return struct {
+        const Space = recovery.PacketNumberSpace;
+
+        fn tracker(self: *Connection, space: Space) *Tracker {
+            return switch (space) {
+                .Initial => &self.crypto_recovery.initial,
+                .Handshake => &self.crypto_recovery.handshake,
+                .Application => unreachable,
+            };
+        }
+
+        /// The flight kept for `space` and its place in the CRYPTO stream.
+        fn flight(self: *const Connection, space: Space) struct { data: []const u8, range: Range } {
+            const data: []const u8, const start = switch (space) {
+                .Initial => .{ self.crypto_retx_initial orelse &.{}, self.crypto_retx_initial_off },
+                .Handshake => .{ self.crypto_retx_handshake orelse &.{}, self.crypto_retx_handshake_off },
+                .Application => unreachable,
+            };
+            return .{ .data = data, .range = .{ .start = start, .end = start + data.len } };
+        }
+
+        /// Record that packet `pn` carried `len` CRYPTO bytes at `offset`.
+        pub fn noteCryptoSent(self: *Connection, space: Space, pn: u64, offset: u64, len: usize) void {
+            tracker(self, space).noteSent(self.allocator.*, pn, .{ .start = offset, .end = offset + len });
+        }
+
+        /// The coalesced Initial packet went out as packet `pn`.
+        pub fn notePendingInitialSent(self: *Connection, pn: u64) void {
+            const range = self.crypto_recovery.pending_initial;
+            tracker(self, .Initial).noteSent(self.allocator.*, pn, range);
+        }
+
+        /// The CRYPTO streams start again after a Retry.
+        pub fn resetCryptoRecovery(self: *Connection) void {
+            self.crypto_recovery.deinit(self.allocator.*);
+            self.crypto_recovery = .{};
+        }
+
+        /// Handle an ACK in the Initial or Handshake space. `lost`: recovery
+        /// declared packets of this space lost while it processed the ACK.
+        pub fn onAckCrypto(self: *Connection, space: Space, intervals: anytype, lost: bool) void {
+            if (self.role == .Client and space == .Handshake) self.crypto_recovery.peer_validated_us = true;
+            tracker(self, space).onAck(self.allocator.*, intervals);
+            if (lost) self.resendLostCrypto(space);
+        }
+
+        /// Send the CRYPTO data of lost packets again. After a failed send the
+        /// data stays missing and the next PTO tries again.
+        pub fn resendLostCrypto(self: *Connection, space: Space) void {
+            const t = tracker(self, space);
+            var i: usize = 0;
+            while (i < t.sent.items.len) {
+                if (self.rec.getPacketDeliveryState(space, t.sent.items[i].pn) == .in_flight) {
+                    i += 1;
+                } else _ = t.sent.swapRemove(i);
+            }
+            _ = sendMissing(self, space, true, std.math.maxInt(usize));
+        }
+
+        /// RFC 9002 §6.2.4: send unacknowledged CRYPTO data, or a PING when
+        /// there is none. The data of the other space goes along: otherwise a
+        /// lost flight takes one timeout, twice as long each time, per space.
+        fn sendProbe(self: *Connection, space: Space) void {
+            if (self.closed) return;
+            const sent = sendMissing(self, .Initial, false, max_probe_datagrams);
+            if (sent + sendMissing(self, .Handshake, false, max_probe_datagrams - sent) > 0) return;
+            if (tracker(self, space).nextMissing(flight(self, space).range, false) == null) {
+                var buf: [8]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                _ = (frame.Frame{ .ping = {} }).write(&w) catch unreachable; // one byte
+                if (sendFrames(self, space, buf[0..w.end])) return;
+            }
+            // Nothing went out, so nothing else arms the timer again.
+            self.markPtoDirty();
+        }
+
+        pub fn sendPtoProbeInitial(self: *Connection) void {
+            sendProbe(self, .Initial);
+        }
+
+        pub fn sendPtoProbeHandshake(self: *Connection) void {
+            sendProbe(self, .Handshake);
+        }
+
+        /// Send missing CRYPTO data in at most `max` datagrams. Returns how
+        /// many were sent.
+        fn sendMissing(self: *Connection, space: Space, skip_in_flight: bool, max: usize) usize {
+            const all = flight(self, space);
+            const chunk = maxCryptoChunk(self, space);
+            var rest = all.range;
+            var count: usize = 0;
+            while (count < max) : (count += 1) {
+                var range = tracker(self, space).nextMissing(rest, skip_in_flight) orelse break;
+                range.end = @min(range.end, range.start + chunk);
+                var buf: [datagram_size + max_crypto_header]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                const data = all.data[@intCast(range.start - all.range.start)..@intCast(range.end - all.range.start)];
+                _ = (frame.Frame{ .crypto = .{ .offset = range.start, .data = data } }).write(&w) catch |err| {
+                    logger.err("CRYPTO frame write failed: {s}", .{@errorName(err)});
+                    break;
+                };
+                const pn = if (space == .Initial) self.pn_initial_tx else self.pn_handshake_tx;
+                if (!sendFrames(self, space, buf[0..w.end])) break;
+                self.noteCryptoSent(space, pn, range.start, data.len);
+                rest.start = range.end;
+            }
+            return count;
+        }
+
+        fn destination(self: *const Connection, space: Space) []const u8 {
+            const cid = if (space == .Initial and self.role == .Client) &self.peer_initial_dcid else &self.peer_initial_scid;
+            return cid.bytes[0..cid.len];
+        }
+
+        fn initialToken(self: *const Connection, space: Space) []const u8 {
+            return if (space == .Initial and self.role == .Client) self.initial_token.items else &.{};
+        }
+
+        /// Bytes that a long header, packet number and tag add to the frames.
+        fn packetOverhead(self: *const Connection, space: Space) usize {
+            const fixed = 1 + 4 + 1 + destination(self, space).len + 1 + self.our_scid.len +
+                2 + packet_number_len + aead_tag_len; // 2: the Length field
+            if (space != .Initial) return fixed;
+            const token_len = initialToken(self, space).len;
+            return fixed + token_len + @as(usize, if (token_len < 64) 1 else 2);
+        }
+
+        fn maxCryptoChunk(self: *const Connection, space: Space) usize {
+            const limit = @min(datagram_size, self.path_mtu);
+            return @max(min_crypto_chunk, limit -| (packetOverhead(self, space) + max_crypto_header));
+        }
+
+        fn initialKeys(self: *const Connection) packet.InitialKeys {
+            // RFC 9001 §5.2: the destination connection ID of the client's
+            // first Initial packet; after a Retry the one the server chose.
+            const cid = if (self.role == .Server and self.retry_sent and self.address_validated and self.our_scid.len > 0)
+                &self.our_scid
+            else
+                &self.peer_initial_dcid;
+            const pair = ks.deriveClientServerInitial(ks.deriveInitialSecret(self.version_v2, cid.bytes[0..cid.len]));
+            const secret = if (self.role == .Client) pair.client else pair.server;
+            if (self.version_v2) {
+                const k = ks.deriveKeyIvHpV2(secret);
+                return .{ .key = k.key, .iv = k.iv, .hp = k.hp };
+            }
+            const k = ks.deriveKeyIvHp(secret);
+            return .{ .key = k.key, .iv = k.iv, .hp = k.hp };
+        }
+
+        /// Whether packets of `space` can still be sent.
+        pub fn canSendCrypto(self: *const Connection, space: Space) bool {
+            return switch (space) {
+                // A packet that waits to be coalesced owns the next number.
+                .Initial => !self.initial_keys_dropped and self.pending_initial_packet == null and
+                    // A server that uses Retry keeps no state for an address
+                    // that has not returned the token.
+                    !(self.role == .Server and self.retry_sent and !self.address_validated),
+                .Handshake => self.hs_tx_keys != null,
+                .Application => false,
+            };
+        }
+
+        /// Send one ack-eliciting packet in its own datagram, subject to the
+        /// anti-amplification check in `send`. A failure uses no packet
+        /// number and counts nothing as in flight.
+        fn sendFrames(self: *Connection, space: Space, frames: []const u8) bool {
+            if (!self.canSendCrypto(space)) return false;
+            self.crypto_recovery.idle_since_ns = .{ 0, 0 };
+            const pn = if (space == .Initial) &self.pn_initial_tx else &self.pn_handshake_tx;
+            const pkt = encode(self, space, @truncate(pn.*), frames) catch |err| {
+                logger.warn("{s} probe not encoded: {s}", .{ @tagName(space), @errorName(err) });
+                return false;
+            };
+            defer self.allocator.free(pkt);
+            const sent = self.send(pkt) catch |err| {
+                logger.warn("{s} probe not sent: {s}", .{ @tagName(space), @errorName(err) });
+                return false;
+            };
+            if (sent != pkt.len) {
+                logger.warn("{s} probe cut short: {d} of {d} bytes", .{ @tagName(space), sent, pkt.len });
+                return false;
+            }
+            self.onPacketSent(space, pn.*, pkt.len, true);
+            pn.* +%= 1;
+            return true;
+        }
+
+        fn encode(self: *Connection, space: Space, pn: u32, frames: []const u8) ![]u8 {
+            const dcid = destination(self, space);
+            const scid = self.our_scid.bytes[0..self.our_scid.len];
+            // PADDING frames are zero bytes. A Handshake packet gets a few, so
+            // that header protection has enough bytes to sample (RFC 9001 §5.4.2).
+            var payload: [2 * datagram_size]u8 = @splat(0);
+            @memcpy(payload[0..frames.len], frames);
+            if (space == .Handshake) return packet.encodeHandshakeProtected(
+                self.allocator.*,
+                self.version,
+                dcid,
+                scid,
+                pn,
+                packet_number_len,
+                payload[0..@max(frames.len, 4)],
+                self.hs_tx_keys orelse return error.NoHandshakeKeys,
+            );
+            const padded = @max(frames.len, datagram_size -| packetOverhead(self, space));
+            return packet.encodeInitialProtected(
+                self.allocator.*,
+                self.version,
+                dcid,
+                scid,
+                initialToken(self, space),
+                pn,
+                packet_number_len,
+                payload[0..padded],
+                initialKeys(self),
+            );
+        }
+
+        /// Whether `space` needs a probe although nothing ack-eliciting is in
+        /// flight there: lost data could not be sent again, or the server may
+        /// wait for more bytes from us before it can send (RFC 9002 §6.2.2.1).
+        fn needsIdleProbe(self: *Connection, space: Space) bool {
+            if (self.closed or !self.canSendCrypto(space)) return false;
+            const sent_any = (if (space == .Initial) self.pn_initial_tx else self.pn_handshake_tx) != 0;
+            if (sent_any and tracker(self, space).nextMissing(flight(self, space).range, false) != null) return true;
+            if (self.role != .Client or self.pn_initial_tx == 0) return false;
+            if (self.crypto_recovery.peer_validated_us or self.handshake_done_seen) return false;
+            const probe_space: Space = if (self.hs_tx_keys != null) .Handshake else .Initial;
+            const other: Space = if (probe_space == .Initial) .Handshake else .Initial;
+            return space == probe_space and self.rec.ptoDeadlineNs(other) == null;
+        }
+
+        /// When the PTO of the Initial or Handshake space expires. Connection.mu
+        /// is held as well.
+        pub fn handshakePtoDeadlineNs(self: *Connection, space: Space, now_ns: u64) ?u64 {
+            // RFC 9002 §6.2.2.1: no timer while the server may not send. The
+            // next datagram from the client arms it again.
+            if (self.overAmplification()) return null;
+            const since = &self.crypto_recovery.idle_since_ns[if (space == .Initial) 0 else 1];
+            if (self.rec.ptoDeadlineNs(space)) |deadline| {
+                since.* = 0;
+                return deadline;
+            }
+            if (!needsIdleProbe(self, space)) {
+                since.* = 0;
+                return null;
+            }
+            if (since.* == 0) since.* = now_ns;
+            return since.* +| self.rec.rtt.computePtoNsWithBackoff(self.rec.pto_count, self.rec.timer_granularity_ns);
+        }
+
+        /// Take TLS output for a CRYPTO stream. After an error TLS queues a
+        /// raw alert there. QUIC carries alerts in CONNECTION_CLOSE only and
+        /// never in CRYPTO frames (RFC 9001 §4.8). Caller holds
+        /// tls_context_mu.
+        pub fn pollTlsCrypto(self: *Connection, alloc: std.mem.Allocator, level: anytype) ![]u8 {
+            const tls_ctx = self.tls_context orelse return error.NoTlsContext;
+            if (tls_ctx.phase == .terminated) return error.NothingToRead;
+            return tls_ctx.pollCrypto(alloc, level);
+        }
+    };
+}

@@ -48,7 +48,6 @@ const tp = @import("quic_transport_params");
 const logger = @import("quic_logger");
 const byteorder = @import("byteorder");
 const utils = @import("endpoint/utils.zig");
-const pto_mod = @import("endpoint/pto.zig");
 const lookup = @import("endpoint/lookup.zig");
 const incoming = @import("endpoint/incoming.zig");
 const frame_handler = @import("endpoint/frame_handler.zig");
@@ -2729,6 +2728,7 @@ pub const Endpoint = struct {
         c.crypto_tx_off_initial = 0;
         c.crypto_rx_off_initial = 0;
         c.crypto_retx_initial_off = 0;
+        c.resetCryptoRecovery();
         if (c.crypto_retx_initial) |retx| {
             self.allocator.free(retx);
             c.crypto_retx_initial = null;
@@ -3266,10 +3266,6 @@ pub const Endpoint = struct {
                         continue;
                     }
                     c.setPtoExpiredInitial();
-                    // PTO probe failure is non-fatal; timer will fire again on next PTO expiry.
-                    self.sendPtoProbe(c, .PtoInitial) catch |err| {
-                        logger.debugPrint("[ENDPOINT] PTO Initial probe failed: {s}\n", .{@errorName(err)});
-                    };
                 },
                 .PtoHandshake => if (t.conn) |c| {
                     if (!self.isConnectionLive(c)) continue;
@@ -3295,10 +3291,6 @@ pub const Endpoint = struct {
                         continue;
                     }
                     c.setPtoExpiredHandshake();
-                    // PTO probe failure is non-fatal; timer will fire again on next PTO expiry.
-                    self.sendPtoProbe(c, .PtoHandshake) catch |err| {
-                        logger.debugPrint("[ENDPOINT] PTO Handshake probe failed: {s}\n", .{@errorName(err)});
-                    };
                 },
                 .PtoApp => if (t.conn) |c| {
                     if (!self.isConnectionLive(c)) continue;
@@ -3372,25 +3364,13 @@ pub const Endpoint = struct {
         self.processExpiredTimers(now_ms);
     }
 
-    pub fn sendPtoProbe(self: *Endpoint, conn: *conn_mod.Connection, kind: TimerKind) !void {
-        // Use pto module helpers (Phase 4b.5 Session 9)
-        const sendFnWrapper = struct {
-            fn send(ctx: *anyopaque, peer: conn_mod.SockAddr, data: []const u8) !usize {
-                const ep: *Endpoint = @ptrCast(@alignCast(ctx));
-                return ep.sendTo(peer, data);
-            }
-        }.send;
-
-        var ctx = pto_mod.PtoContext{
-            .conn = conn,
-            .allocator = &self.allocator,
-            .send_ctx = self,
-            .send_fn = sendFnWrapper,
-            .peer = conn.peer,
-        };
-        // Cast TimerKind to the types module version (they're identical)
-        const pto_kind = @as(pto_mod.types.TimerKind, @enumFromInt(@intFromEnum(kind)));
-        try pto_mod.sendPtoProbe(&ctx, pto_kind);
+    /// Send one probe now, without waiting for its timer.
+    pub fn sendPtoProbe(_: *Endpoint, conn: *conn_mod.Connection, kind: TimerKind) !void {
+        switch (kind) {
+            .PtoInitial => conn.sendPtoProbeInitial(),
+            .PtoHandshake => conn.sendPtoProbeHandshake(),
+            else => return error.NotAHandshakeProbe,
+        }
     }
 
     /// Close old connections from the same peer when a new connection completes its handshake.

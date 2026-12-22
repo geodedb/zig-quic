@@ -270,6 +270,7 @@ const AckDesc = struct { largest: u64, first_range: u64, ranges: []const frame.A
 // Reassembly support – canonical definitions live in connection/stream.zig
 const stream_mod = @import("connection/stream.zig");
 const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
+pub const crypto_retx = @import("connection/crypto_retx.zig");
 pub const retx_diag = @import("connection/retx_diag.zig");
 const Segment = stream_mod.Segment;
 pub const StreamRx = stream_mod.StreamRx;
@@ -897,6 +898,8 @@ pub const Connection = struct {
     crypto_retx_initial_off: u64 = 0,
     crypto_retx_handshake: ?[]u8 = null,
     crypto_retx_handshake_off: u64 = 0,
+    /// Which bytes of these flights are in flight or acknowledged.
+    crypto_recovery: crypto_retx.State = .{},
 
     // Pending Handshake-level TLS messages (EncryptedExtensions, Certificate, Finished)
     // popped from TLS but not sent yet (waiting for keys or client send capacity).
@@ -1326,6 +1329,7 @@ pub const Connection = struct {
         // Explicitly initialize crypto retransmit buffers (field defaults not applied on reuse)
         self.crypto_retx_initial = null;
         self.crypto_retx_handshake = null;
+        self.crypto_recovery = .{};
         self.pending_hs_messages = null;
         self.pending_initial_packet = null;
         // Initialize ack_ranges_buf array
@@ -1611,6 +1615,7 @@ pub const Connection = struct {
         // Free inbox payloads
         if (self.crypto_retx_initial) |b| self.allocator.free(b);
         if (self.crypto_retx_handshake) |b| self.allocator.free(b);
+        self.crypto_recovery.deinit(self.allocator.*);
         if (self.pending_hs_messages) |b| self.allocator.free(b);
         if (self.pending_initial_packet) |b| self.allocator.free(b);
         while (self.dgram_inbox.items.len > 0) {
@@ -2250,6 +2255,9 @@ pub const Connection = struct {
         if (self.address_validated or n == 0) return;
         const max = std.math.maxInt(u64);
         const add: u64 = @intCast(n);
+        // Handshake recovery waits while the budget is spent.
+        const was_over = self.overAmplification();
+        defer if (was_over) self.markPtoDirty();
         if (self.bytes_rx_unvalidated > max - add) {
             self.bytes_rx_unvalidated = max;
         } else {
@@ -2278,6 +2286,7 @@ pub const Connection = struct {
     const methods_c = @import("connection/methods_c.zig").bind(@This());
     const methods_retire = @import("connection/stream_retire.zig").bind(@This());
     const methods_ctrl = ctrl_retx_mod.bind(@This());
+    const methods_crypto = crypto_retx.bind(@This());
 
     pub const storeNegotiatedAlpn = methods_a.storeNegotiatedAlpn;
     pub const storePeerTransportParams = methods_a.storePeerTransportParams;
@@ -2363,8 +2372,16 @@ pub const Connection = struct {
     pub const pmtudOnAckProgress = methods_b.pmtudOnAckProgress;
     pub const computeAndMaybeArmPtoInitial = methods_b.computeAndMaybeArmPtoInitial;
     pub const computeAndMaybeArmPtoHandshake = methods_b.computeAndMaybeArmPtoHandshake;
-    pub const sendPtoProbeInitial = methods_b.sendPtoProbeInitial;
-    pub const sendPtoProbeHandshake = methods_b.sendPtoProbeHandshake;
+    pub const sendPtoProbeInitial = methods_crypto.sendPtoProbeInitial;
+    pub const sendPtoProbeHandshake = methods_crypto.sendPtoProbeHandshake;
+    pub const canSendCrypto = methods_crypto.canSendCrypto;
+    pub const handshakePtoDeadlineNs = methods_crypto.handshakePtoDeadlineNs;
+    pub const noteCryptoSent = methods_crypto.noteCryptoSent;
+    pub const notePendingInitialSent = methods_crypto.notePendingInitialSent;
+    pub const onAckCrypto = methods_crypto.onAckCrypto;
+    pub const pollTlsCrypto = methods_crypto.pollTlsCrypto;
+    pub const resendLostCrypto = methods_crypto.resendLostCrypto;
+    pub const resetCryptoRecovery = methods_crypto.resetCryptoRecovery;
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;
     pub const sendConnectionClose = methods_b.sendConnectionClose;
     pub const deriveHandshakeKeys = methods_b.deriveHandshakeKeys;

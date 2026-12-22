@@ -114,8 +114,9 @@ pub const Identity = struct {
     }
 
     fn load(dir: std.Io.Dir, path: []const u8, comptime parse: anytype) ![]u8 {
-        var buf: [16 * 1024]u8 = undefined;
-        const pem = try dir.readFile(testing.io, path, &buf);
+        // readFile returned a truncated file here once it exceeded 8 KiB.
+        const pem = try dir.readFileAlloc(testing.io, path, testing.allocator, .limited(64 * 1024));
+        defer testing.allocator.free(pem);
         return parse(testing.allocator, pem);
     }
 };
@@ -405,7 +406,7 @@ pub const SendFault = struct {
     }
 
     /// The Initial packet at the start of `datagram` (RFC 9000 §17.2.2).
-    fn firstPacket(datagram: []const u8) ![]const u8 {
+    pub fn firstPacket(datagram: []const u8) ![]const u8 {
         var r: std.Io.Reader = .fixed(datagram);
         r.toss(5); // first byte and version
         r.toss(try r.takeByte()); // destination connection ID

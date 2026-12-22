@@ -1353,14 +1353,18 @@ pub fn bind(comptime Connection: type) type {
             // Update recovery for given space
             const now_i = compat.nanoTimestamp();
             const now_ns: u64 = @intCast(if (now_i > 0) now_i else 0);
+            const backoff = self.rec.pto_count;
             const res = self.rec.onAckRangesReceivedWithEcn(space, intervals, 0, now_ns, ecn);
+            // RFC 9002 §6.2.1: an Initial ACK does not tell a client that the
+            // server has validated its address, so its backoff stays.
+            if (space == .Initial and self.role == .Client) self.rec.pto_count = backoff;
             if (res.bytes_acked > 0) wakeCreditWaiters(self);
-            // The dirty pass above schedules losses in other spaces for
-            // processing under the receive lock.
+            // Losses that this ACK reveals are repaired here. The loss timer
+            // only covers those that a later deadline declares.
             if (space == .Application) {
                 retransmitLostStreamPackets(self, largest, res.bytes_lost > 0);
                 self.onAckControlFrames(intervals, largest, res.bytes_lost > 0);
-            }
+            } else self.onAckCrypto(space, intervals, res.bytes_lost > 0);
             // Reset per-space PTO backoff if any ack-eliciting was acked
             if (res.bytes_acked > 0) switch (space) {
                 .Initial => self.pto_initial_count = 0,
@@ -1469,6 +1473,29 @@ pub fn bind(comptime Connection: type) type {
             return deadlineDelayMs(deadline);
         }
 
+        /// As ptoDelayMs, but the Initial and Handshake spaces may also need a
+        /// probe with nothing in flight. That is decided from state which the
+        /// receive path changes under endpoint_rx_serial_mu. Never wait for it
+        /// here, where Connection.mu is held: try again on the next poll.
+        fn handshakeDelayMs(self: *Connection, space: recovery.PacketNumberSpace) ?u32 {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            if (self.overAmplification()) return null; // see handshakePtoDeadlineNs
+            if (self.rec.ptoDeadlineNs(space) == null) {
+                if (!self.canSendCrypto(space)) return null;
+                if (!self.endpoint_rx_serial_mu.tryLock()) {
+                    self.markPtoDirty();
+                    return null;
+                }
+                defer self.endpoint_rx_serial_mu.unlock(io);
+                return deadlineDelayMs(self.handshakePtoDeadlineNs(space, nowNs()) orelse return null);
+            }
+            return ptoDelayMs(self, space);
+        }
+
+        fn nowNs() u64 {
+            return @intCast(@max(0, compat.nanoTimestamp()));
+        }
+
         /// Loss deadlines take priority over PTO (RFC 9002 A.8). Called with
         /// Connection.mu held from the endpoint's dirty-connection pass.
         /// Return true while a loss deadline exists, including allocation
@@ -1513,8 +1540,8 @@ pub fn bind(comptime Connection: type) type {
             self.loss_timer_id = 0;
             self.loss_timer_deadline_ns = null;
             const result = self.rec.onLossTimeExpiredWithDetails(now_ns);
-            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Initial)] != 0) self.sendPtoProbeInitial();
-            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Handshake)] != 0) self.sendPtoProbeHandshake();
+            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Initial)] != 0) self.resendLostCrypto(.Initial);
+            if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Handshake)] != 0) self.resendLostCrypto(.Handshake);
             if (result.space_bytes_lost[@intFromEnum(recovery.PacketNumberSpace.Application)] != 0) {
                 const largest = result.app_largest_acked;
                 retransmitLostStreamPackets(self, largest, true);
@@ -1565,7 +1592,7 @@ pub fn bind(comptime Connection: type) type {
         /// must not raise shared backoff after a newer send or an ACK.
         pub fn handshakePtoDue(self: *Connection, space: recovery.PacketNumberSpace, now_ns: u64) bool {
             std.debug.assert(space != .Application);
-            const deadline = self.rec.ptoDeadlineNs(space) orelse return false;
+            const deadline = self.handshakePtoDeadlineNs(space, now_ns) orelse return false;
             return now_ns +| self.rec.timer_granularity_ns >= deadline;
         }
 
@@ -1633,7 +1660,7 @@ pub fn bind(comptime Connection: type) type {
         pub fn computeAndMaybeArmPtoInitial(self: *Connection, ep: anytype) void {
             // Fast path: skip syscall + computation if already armed or keys dropped
             if (self.pto_initial_active or self.initial_keys_dropped) return;
-            const delay_ms = ptoDelayMs(self, .Initial) orelse return;
+            const delay_ms = handshakeDelayMs(self, .Initial) orelse return;
             self.pto_initial_active = true;
             self.pto_initial_id = ep.scheduleConnPto(self, .PtoInitial, delay_ms) catch 0;
         }
@@ -1644,261 +1671,11 @@ pub fn bind(comptime Connection: type) type {
             if (self.closed or self.pto_handshake_active) return;
             // Skip if handshake TX keys are already dropped (connection is established)
             if (self.hs_tx_keys == null and self.app_tx_keys != null) return;
-            const delay_ms = ptoDelayMs(self, .Handshake) orelse return;
+            const delay_ms = handshakeDelayMs(self, .Handshake) orelse return;
             self.pto_handshake_active = true;
             self.pto_handshake_id = ep.scheduleConnPto(self, .PtoHandshake, delay_ms) catch 0;
         }
 
-        /// Send a minimal PTO probe for the Initial space (PING frame).
-        /// Emit an Initial-space PTO probe (PING + optional padding) when timer fires.
-        pub fn sendPtoProbeInitial(self: *Connection) void {
-            if (self.initial_keys_dropped) return;
-            if (self.role == .Server and self.retry_sent and !self.address_validated) return;
-
-            // Derive server initial TX keys on demand
-            const derive_dcid = if (self.role == .Client)
-                self.peer_initial_dcid.bytes[0..self.peer_initial_dcid.len]
-            else if (self.retry_sent and self.address_validated and self.our_scid.len > 0)
-                self.our_scid.bytes[0..self.our_scid.len]
-            else
-                self.peer_initial_dcid.bytes[0..self.peer_initial_dcid.len];
-            const initial = ks.deriveInitialSecret(self.version_v2, derive_dcid);
-            const pair = ks.deriveClientServerInitial(initial);
-            const keys = if (self.role == .Client) pair.client else pair.server;
-            const txk: packet.InitialKeys = if (self.version_v2) blk: {
-                const t = ks.deriveKeyIvHpV2(keys);
-                break :blk .{ .key = t.key, .iv = t.iv, .hp = t.hp };
-            } else blk: {
-                const t = ks.deriveKeyIvHp(keys);
-                break :blk .{ .key = t.key, .iv = t.iv, .hp = t.hp };
-            };
-            // #163: stack buffer for PING+PADDING (fallback path, up to 1200 B).
-            var frame_buf: [2048]u8 = undefined;
-            var fbs = @import("compat").fixedBufWriter(&frame_buf);
-            const w = fbs.writer();
-            _ = (frame.Frame{ .ping = {} }).write(w) catch 0;
-
-            const dest_cid = if (self.role == .Client)
-                self.peer_initial_dcid.bytes[0..self.peer_initial_dcid.len]
-            else
-                self.peer_initial_scid.bytes[0..self.peer_initial_scid.len];
-            const token = if (self.role == .Client)
-                self.initial_token.items
-            else
-                &[_]u8{};
-
-            // CANARY: REQ=REQ-QUIC-HC-081; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeSendAccounting; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
-            //
-            // Initial/Handshake PTO probes are recovery state. Under high
-            // parallelism, a transient sender failure must not consume packet
-            // numbers or mark bytes in flight.
-            if (self.crypto_retx_initial) |retx| {
-                const max_crypto_chunk: usize = @max(@as(usize, 256), @as(usize, self.path_mtu) - 80);
-                const chunk_len = @min(retx.len, max_crypto_chunk);
-
-                // #163: stack buffer for CRYPTO + PADDING up to 1200 B.
-                var crypto_frame_buf: [2048]u8 = undefined;
-                var cfbs = @import("compat").fixedBufWriter(&crypto_frame_buf);
-                const cw = cfbs.writer();
-                _ = (frame.Frame{
-                    .crypto = .{
-                        .offset = self.crypto_retx_initial_off,
-                        .data = retx[0..chunk_len],
-                    },
-                }).write(cw) catch |err| {
-                    logger.err("PTO Initial CRYPTO frame write failed: {s}", .{@errorName(err)});
-                };
-
-                var crypto_pkt = packet.encodeInitialProtected(
-                    self.allocator.*,
-                    self.version,
-                    dest_cid,
-                    self.our_scid.bytes[0..self.our_scid.len],
-                    token,
-                    @as(u32, @truncate(self.pn_initial_tx)),
-                    2,
-                    cfbs.getWritten(),
-                    txk,
-                ) catch null;
-                if (crypto_pkt) |bytes_out_initial| {
-                    var bytes_out = bytes_out_initial;
-                    if (bytes_out.len < 1200) {
-                        const pad_needed = 1200 - bytes_out.len;
-                        self.allocator.free(bytes_out);
-                        cw.writeByteNTimes(@intFromEnum(frame.FrameType.PADDING), pad_needed) catch |err| {
-                            logger.err("PTO Initial padding append failed: {s}", .{@errorName(err)});
-                            return;
-                        };
-                        crypto_pkt = packet.encodeInitialProtected(
-                            self.allocator.*,
-                            self.version,
-                            dest_cid,
-                            self.our_scid.bytes[0..self.our_scid.len],
-                            token,
-                            @as(u32, @truncate(self.pn_initial_tx)),
-                            2,
-                            cfbs.getWritten(),
-                            txk,
-                        ) catch null;
-                        if (crypto_pkt) |retry_out| {
-                            bytes_out = retry_out;
-                        } else {
-                            return;
-                        }
-                    }
-                    defer self.allocator.free(bytes_out);
-                    const sent = self.send(bytes_out) catch |err| {
-                        logger.warn("PTO Initial CRYPTO retx send failed: {s}", .{@errorName(err)});
-                        return;
-                    };
-                    if (sent != bytes_out.len) {
-                        logger.warn("PTO Initial CRYPTO retx short send: sent={} expected={}", .{ sent, bytes_out.len });
-                        return;
-                    }
-                    self.onPacketSent(.Initial, self.pn_initial_tx, bytes_out.len, true);
-                    self.pn_initial_tx +%= 1;
-                    return;
-                }
-            }
-
-            var out = packet.encodeInitialProtected(
-                self.allocator.*,
-                self.version,
-                // DCID destination
-                dest_cid,
-                self.our_scid.bytes[0..self.our_scid.len],
-                token,
-                @as(u32, @truncate(self.pn_initial_tx)),
-                2,
-                fbs.getWritten(),
-                txk,
-            ) catch null;
-            if (out) |bytes_out_initial| {
-                var bytes_out = bytes_out_initial;
-                if (self.role == .Client and bytes_out.len < 1200) {
-                    const pad_needed = 1200 - bytes_out.len;
-                    self.allocator.free(bytes_out);
-                    w.writeByteNTimes(@intFromEnum(frame.FrameType.PADDING), pad_needed) catch |err| {
-                        logger.err("PTO Initial padding append failed: {s}", .{@errorName(err)});
-                        return;
-                    };
-                    out = packet.encodeInitialProtected(
-                        self.allocator.*,
-                        self.version,
-                        dest_cid,
-                        self.our_scid.bytes[0..self.our_scid.len],
-                        token,
-                        @as(u32, @truncate(self.pn_initial_tx)),
-                        2,
-                        fbs.getWritten(),
-                        txk,
-                    ) catch null;
-                    if (out) |retry_out| {
-                        bytes_out = retry_out;
-                    } else {
-                        return;
-                    }
-                }
-                defer self.allocator.free(bytes_out);
-                const sent = self.send(bytes_out) catch |err| {
-                    logger.warn("PTO Initial send failed: {s}", .{@errorName(err)});
-                    return;
-                };
-                if (sent != bytes_out.len) {
-                    logger.warn("PTO Initial short send: sent={} expected={}", .{ sent, bytes_out.len });
-                    return;
-                }
-                // Record via Recovery and bump PN
-                self.onPacketSent(.Initial, self.pn_initial_tx, bytes_out.len, true);
-                self.pn_initial_tx +%= 1;
-            }
-        }
-        /// Send a minimal PTO probe for the Handshake space (PING frame).
-        /// Emit a Handshake-space PTO probe.
-        pub fn sendPtoProbeHandshake(self: *Connection) void {
-            const tx = self.hs_tx_keys orelse return;
-            logger.debugPrint("sendPtoProbeHandshake: Sending PTO probe\n", .{});
-
-            if (self.crypto_retx_handshake) |retx| {
-                const max_crypto_chunk: usize = @max(@as(usize, 256), @as(usize, self.path_mtu) - 80);
-                var sent_off: usize = 0;
-                var probes_sent: usize = 0;
-                while (sent_off < retx.len and probes_sent < 8) {
-                    const chunk_len = @min(retx.len - sent_off, max_crypto_chunk);
-                    // #163: stack buffer for CRYPTO chunk.
-                    var crypto_frame_buf: [2048]u8 = undefined;
-                    var cfbs = @import("compat").fixedBufWriter(&crypto_frame_buf);
-                    const cw = cfbs.writer();
-                    _ = (frame.Frame{
-                        .crypto = .{
-                            .offset = self.crypto_retx_handshake_off + sent_off,
-                            .data = retx[sent_off .. sent_off + chunk_len],
-                        },
-                    }).write(cw) catch |err| {
-                        logger.err("PTO Handshake CRYPTO frame write failed: {s}", .{@errorName(err)});
-                    };
-
-                    const out_crypto = packet.encodeHandshakeProtected(
-                        self.allocator.*,
-                        self.version,
-                        self.peer_initial_scid.bytes[0..self.peer_initial_scid.len],
-                        self.our_scid.bytes[0..self.our_scid.len],
-                        @as(u32, @truncate(self.pn_handshake_tx)),
-                        2,
-                        cfbs.getWritten(),
-                        tx,
-                    ) catch null;
-                    if (out_crypto) |bytes_out| {
-                        defer self.allocator.free(bytes_out);
-                        const sent = self.send(bytes_out) catch |err| {
-                            logger.warn("PTO Handshake CRYPTO retx send failed: {s}", .{@errorName(err)});
-                            return;
-                        };
-                        if (sent != bytes_out.len) {
-                            logger.warn("PTO Handshake CRYPTO retx short send: sent={} expected={}", .{ sent, bytes_out.len });
-                            return;
-                        }
-                        self.onPacketSent(.Handshake, self.pn_handshake_tx, bytes_out.len, true);
-                        self.pn_handshake_tx +%= 1;
-                        probes_sent += 1;
-                    } else {
-                        return;
-                    }
-                    sent_off += chunk_len;
-                }
-                if (probes_sent > 0) return;
-            }
-
-            // #163: stack buffer for single PING frame.
-            var frame_buf: [64]u8 = undefined;
-            var fbs = @import("compat").fixedBufWriter(&frame_buf);
-            const w = fbs.writer();
-            _ = (frame.Frame{ .ping = {} }).write(w) catch 0;
-            const out = packet.encodeHandshakeProtected(
-                self.allocator.*,
-                self.version,
-                // DCID = client's Initial SCID; SCID = our chosen SCID
-                self.peer_initial_scid.bytes[0..self.peer_initial_scid.len],
-                self.our_scid.bytes[0..self.our_scid.len],
-                @as(u32, @truncate(self.pn_handshake_tx)),
-                2,
-                fbs.getWritten(),
-                tx,
-            ) catch null;
-            if (out) |bytes_out| {
-                defer self.allocator.free(bytes_out);
-                const sent = self.send(bytes_out) catch |err| {
-                    logger.warn("PTO Handshake send failed: {s}", .{@errorName(err)});
-                    return;
-                };
-                if (sent != bytes_out.len) {
-                    logger.warn("PTO Handshake short send: sent={} expected={}", .{ sent, bytes_out.len });
-                    return;
-                }
-                self.onPacketSent(.Handshake, self.pn_handshake_tx, bytes_out.len, true);
-                self.pn_handshake_tx +%= 1;
-            }
-        }
         /// Send a minimal PTO probe for the Application space (PING frame).
         /// Emit an Application-space PTO probe.
         pub fn sendPtoProbeApp(self: *Connection) void {
