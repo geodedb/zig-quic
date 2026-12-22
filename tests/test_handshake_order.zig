@@ -288,3 +288,99 @@ test "a forged Initial with CRYPTO after ServerHello does not break the genuine 
     try fault.releaseHandshake();
     try expectHandshakeCompletes(&pair);
 }
+
+test "a closed connection ignores the rest of a datagram" {
+    try support.skipUnsupported();
+    const id = try Identity.create();
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    var pair = plainPair(&id, &anchors);
+    try pair.start();
+    defer pair.stop();
+    var gate: support.SendGate = undefined;
+    try gate.install(pair.conn, .handshake, error.WouldBlock);
+    defer gate.remove();
+    const conn = pair.conn;
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and conn.pending_hs_messages == null) try pair.poll();
+    const s = pair.accepted.?;
+
+    // Certificate is refused, since the server asked for none. The genuine
+    // Finished follows in a second packet.
+    var refused: std.ArrayList(u8) = .empty;
+    defer refused.deinit(a);
+    try support.appendCrypto(&refused, 0, &.{ msg.certificate, 0, 0, 0 });
+    var genuine: std.ArrayList(u8) = .empty;
+    defer genuine.deinit(a);
+    try support.appendCrypto(&genuine, 0, conn.pending_hs_messages.?);
+    var datagram: std.ArrayList(u8) = .empty;
+    defer datagram.deinit(a);
+    const first = conn.pn_handshake_tx;
+    try support.appendHandshakePacket(&datagram, conn, refused.items);
+    try support.appendHandshakePacket(&datagram, conn, genuine.items);
+    gate.open = true;
+    try testing.expectEqual(datagram.items.len, try conn.send(datagram.items));
+
+    const sent = s.pn_handshake_tx;
+    while (support.nowMs() < deadline and !s.closed) try pair.pollServer();
+    try testing.expect(s.closed);
+    try testing.expectEqual(first, s.pn_handshake.max);
+    try testing.expect(!s.peer_finished_verified);
+    // CONNECTION_CLOSE is the last packet it sends.
+    try testing.expectEqual(sent + 1, s.pn_handshake_tx);
+}
+
+/// A handshake message with a body of `len` zero bytes.
+fn appendMessage(out: *std.ArrayList(u8), kind: u8, len: u8) !void {
+    try out.appendSlice(a, &.{ kind, 0, 0, len });
+    try out.appendNTimes(a, 0, len);
+}
+
+fn sendAppCrypto(conn: *support.api.Connection, offset: usize, data: []const u8) !void {
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(a);
+    try support.appendCrypto(&payload, offset, data);
+    support.sendAppFrames(conn, payload.items);
+}
+
+test "a client accepts session tickets in 1-RTT, split and reordered, and refuses KeyUpdate" {
+    try support.skipUnsupported();
+    const id = try Identity.create();
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    var pair = plainPair(&id, &anchors);
+    try pair.start();
+    defer pair.stop();
+    try expectHandshakeCompletes(&pair);
+    const conn = pair.conn;
+    const s = pair.accepted.?;
+    pair.client.test_capture_enabled = true;
+
+    const new_session_ticket = 4;
+    const key_update = 24;
+    var tickets: std.ArrayList(u8) = .empty;
+    defer tickets.deinit(a);
+    try appendMessage(&tickets, new_session_ticket, 50);
+    try appendMessage(&tickets, new_session_ticket, 70);
+    const all = tickets.items;
+    // The cuts fall inside a header and inside a body.
+    try sendAppCrypto(s, 56, all[56..]);
+    try sendAppCrypto(s, 2, all[2..56]);
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and !conn.closed and conn.crypto_buffer_app.count < 2) try pair.pollClient();
+    try testing.expectEqual(@as(usize, 2), conn.crypto_buffer_app.count);
+    try sendAppCrypto(s, 0, all[0..2]);
+    while (support.nowMs() < deadline and !conn.closed and conn.crypto_rx_off_app < all.len) try pair.pollClient();
+    try testing.expectEqual(@as(u64, all.len), conn.crypto_rx_off_app);
+    try testing.expectEqual(@as(usize, 0), conn.crypto_buffer_app.count);
+    try testing.expect(!conn.closed);
+
+    // TLS KeyUpdate is forbidden in QUIC (RFC 9001 §6).
+    var update: std.ArrayList(u8) = .empty;
+    defer update.deinit(a);
+    try appendMessage(&update, key_update, 1);
+    try sendAppCrypto(s, all.len, update.items);
+    while (support.nowMs() < deadline and !conn.closed) try pair.pollClient();
+    try testing.expect(conn.closed);
+    try testing.expectEqual(@as(?u64, 0x010a), try support.sentAppCloseCode(&pair.client, conn));
+}

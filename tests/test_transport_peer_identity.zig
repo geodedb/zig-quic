@@ -90,6 +90,86 @@ test "the peer certificate is available from Finished on, for the life of the co
     try testing.expectEqualSlices(u8, id.cert, cert);
 }
 
+/// The flight of `sender` in one CRYPTO frame, and Certificate(`victim`) in a
+/// second one, in one packet.
+fn sendFlightAndCertificate(sender: *Connection, flight: []const u8, victim: []const u8) !void {
+    const a = testing.allocator;
+    var certificate: std.ArrayList(u8) = .empty;
+    defer certificate.deinit(a);
+    try support.appendCertificate(&certificate, victim);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(a);
+    try support.appendCrypto(&payload, 0, flight);
+    try support.appendCrypto(&payload, flight.len, certificate.items);
+    var datagram: std.ArrayList(u8) = .empty;
+    defer datagram.deinit(a);
+    try support.appendHandshakePacket(&datagram, sender, payload.items);
+    try testing.expectEqual(datagram.items.len, try sender.send(datagram.items));
+}
+
+/// `target` keeps the identity it has proven and tells `peer` why it closes.
+fn expectKeepsIdentity(pair: *Pair, target: *Connection, peer: *Connection, proven: []const u8) !void {
+    const ep = if (target.role == .Server) &pair.server else &pair.client;
+    ep.test_capture_enabled = true;
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and !target.closed) try if (target.role == .Server) pair.pollServer() else pair.pollClient();
+    try testing.expect(target.closed);
+    try testing.expectEqual(@as(?anyerror, error.UnexpectedMessage), target.last_handshake_error);
+    var target_view = view(target);
+    try testing.expectEqualSlices(u8, proven, target_view.getPeerCertificateDer() orelse return error.NoPeerCertificate);
+    try testing.expectEqual(@as(?u64, 0x010a), try support.sentAppCloseCode(ep, target));
+    for (0..20) |_| try pair.poll();
+    try testing.expect(peer.closed);
+}
+
+test "a client Certificate in its own frame after Finished does not change the proven identity" {
+    try support.skipUnsupported();
+    const id = try Identity.create();
+    defer id.deinit();
+    const victim = try Identity.create();
+    defer victim.deinit();
+    const anchors = [_][]const u8{id.ca};
+    var pair = mutualPair(&id, &anchors, false);
+    try pair.start();
+    defer pair.stop();
+    const conn = pair.conn;
+    var gate: support.SendGate = undefined;
+    try gate.install(conn, .handshake, error.WouldBlock);
+    defer gate.remove();
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and conn.pending_hs_messages == null) try pair.poll();
+    const flight = conn.pending_hs_messages orelse return error.NoClientFlight;
+    defer testing.allocator.free(flight);
+    conn.pending_hs_messages = null;
+    gate.open = true;
+
+    try sendFlightAndCertificate(conn, flight, victim.cert);
+    try expectKeepsIdentity(&pair, pair.accepted.?, conn, id.cert);
+}
+
+test "a server Certificate in its own frame after Finished does not change the proven identity" {
+    try support.skipUnsupported();
+    const id = try Identity.create();
+    defer id.deinit();
+    const victim = try Identity.create();
+    defer victim.deinit();
+    const anchors = [_][]const u8{id.ca};
+    var pair = mutualPair(&id, &anchors, false);
+    try pair.start();
+    defer pair.stop();
+    var fault: support.SendFault = undefined;
+    fault.install(&pair.server, 0);
+    defer fault.remove();
+    fault.hold_handshake = true;
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and pair.conn.hs_rx_keys == null) try pair.poll();
+    const s = pair.accepted orelse return error.ServerDidNotAccept;
+    fault.hold_handshake = false;
+
+    try sendFlightAndCertificate(s, s.crypto_retx_handshake.?, victim.cert);
+    try expectKeepsIdentity(&pair, pair.conn, s, id.cert);
+}
+
 test "test mode never reports a peer certificate" {
     try support.skipUnsupported();
     const id = try Identity.create();

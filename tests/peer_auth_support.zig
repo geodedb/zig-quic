@@ -280,6 +280,60 @@ pub fn expectHandshakeClose(ep: *endpoint_mod.Endpoint, conn: *Connection, code:
     try testing.expect(found);
 }
 
+/// Append a CRYPTO frame.
+pub fn appendCrypto(out: *std.ArrayList(u8), offset: u64, data: []const u8) !void {
+    var header: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&header);
+    _ = try (frame.Frame{ .crypto = .{ .offset = offset, .data = &.{} } }).write(&w);
+    // Replace the zero length, which is the last byte, by a 2-byte one.
+    try out.appendSlice(testing.allocator, header[0 .. w.end - 1]);
+    var len: [2]u8 = undefined;
+    std.mem.writeInt(u16, &len, @intCast(0x4000 | data.len), .big);
+    try out.appendSlice(testing.allocator, &len);
+    try out.appendSlice(testing.allocator, data);
+}
+
+/// Append a Handshake packet from `conn` with the frames in `payload`.
+pub fn appendHandshakePacket(out: *std.ArrayList(u8), conn: *Connection, payload: []const u8) !void {
+    const pkt = try packet.encodeHandshakeProtected(
+        testing.allocator,
+        conn.version,
+        conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len],
+        conn.our_scid.bytes[0..conn.our_scid.len],
+        @intCast(conn.pn_handshake_tx),
+        2,
+        payload,
+        conn.hs_tx_keys orelse return error.MissingHandshakeKeys,
+    );
+    defer testing.allocator.free(pkt);
+    conn.pn_handshake_tx += 1;
+    try out.appendSlice(testing.allocator, pkt);
+}
+
+/// Send `payload` from `conn` in a 1-RTT packet.
+pub fn sendAppFrames(conn: *Connection, payload: []const u8) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
+    conn.sendControlFrames(payload);
+}
+
+/// The code of the 1-RTT CONNECTION_CLOSE that the endpoint sent for `conn`.
+/// Set `ep.test_capture_enabled` before the failure.
+pub fn sentAppCloseCode(ep: *endpoint_mod.Endpoint, conn: *Connection) !?u64 {
+    const a = testing.allocator;
+    var code: ?u64 = null;
+    while (ep.capturePop()) |sent| {
+        defer a.free(sent.bytes);
+        if (sent.bytes[0] & 0x80 != 0) continue;
+        const decoded = packet.decodeShortProtected(a, sent.bytes, conn.shortHeaderDcid().len, conn.app_tx_keys.?, conn.pn_app_tx - 1) catch continue;
+        defer a.free(decoded.payload);
+        const first = try frame.decodeOne(decoded.payload);
+        if (first.f == .connection_close) code = first.f.connection_close.error_code;
+    }
+    return code;
+}
+
 /// Makes the server's next Initial or Handshake datagrams fail, as a full UDP
 /// socket buffer does. Everything else passes.
 pub const SendFault = struct {
