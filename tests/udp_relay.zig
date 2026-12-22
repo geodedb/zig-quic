@@ -232,6 +232,7 @@ pub const Link = struct {
     hold_from_pn: ?u64 = null,
     held: [max_held][capture_capacity]u8 = undefined,
     held_len: [max_held]usize = undefined,
+    held_pn: [max_held]u64 = undefined,
     held_count: usize = 0,
     release_requested: std.atomic.Value(bool) = .init(false),
     /// Held datagrams sent, once released.
@@ -294,6 +295,7 @@ pub const Link = struct {
             if (g == 0 and info.pn >= from and !self.release_requested.load(.acquire) and self.held_count < max_held and pkt.len <= capture_capacity) {
                 @memcpy(self.held[self.held_count][0..pkt.len], pkt);
                 self.held_len[self.held_count] = pkt.len;
+                self.held_pn[self.held_count] = info.pn;
                 self.held_count += 1;
                 return false;
             }
