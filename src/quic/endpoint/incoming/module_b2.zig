@@ -33,6 +33,8 @@ pub const FrameProcessResult = struct {
     saw_handshake_done: bool = false,
     /// Whether CONNECTION_CLOSE was received (terminates processing)
     saw_close: bool = false,
+    /// Whether a PATH_RESPONSE validated the peer's address
+    path_validated: bool = false,
 };
 
 /// Parse and process frames from decrypted 1-RTT payload.
@@ -130,6 +132,7 @@ pub fn processFrames(
         result.saw_stream = result.saw_stream or frame_result.saw_stream;
         result.saw_handshake_done = result.saw_handshake_done or frame_result.saw_handshake_done;
         result.saw_close = result.saw_close or frame_result.saw_close;
+        result.path_validated = result.path_validated or frame_result.path_validated;
     }
 
     logger.debugPrint("[processFrames] Returning result: saw_ack_eliciting={}, saw_handshake_done={}, saw_close={}\n", .{

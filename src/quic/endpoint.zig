@@ -1713,21 +1713,7 @@ pub const Endpoint = struct {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
 
             lookup_result = lookup.findConnectionByDcid(&self.conns, norm_peer, bytes, null);
-            if (lookup_result.conn) |c| {
-                if (lookup_result.nat_rebinding or !conn_mod.SockAddr.eq(&c.peer, &norm_peer)) {
-                    if (!self.onPathAddressChanged(c, norm_peer, peer_h, lookup_result.dcid_len)) {
-                        self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                        if (shortHeaderDiagnosticsEnabled()) {
-                            std.debug.print(
-                                "short-header diag drop=endpoint_path_change peer_port={d} bytes={d} dcid_len={d}\n",
-                                .{ peerPort(norm_peer), bytes.len, lookup_result.dcid_len },
-                            );
-                        }
-                        if (detailed_timing) timing.endpoint_map_ns += elapsedNsSince(map_start_ns);
-                        return timing;
-                    }
-                }
-            } else {
+            if (lookup_result.conn == null) {
                 self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                 if (shortHeaderDiagnosticsEnabled()) {
                     std.debug.print(
@@ -1757,12 +1743,6 @@ pub const Endpoint = struct {
             break :blk c;
         };
         defer conn.releaseEndpointRxRef();
-
-        // Dead-connection reaper liveness (opt-in): stamp the last inbound-packet
-        // time so the reap sweep can tell a live peer from a vanished one. Gated
-        // on cfg.dead_conn_reap_ms so endpoints without reaping configured (the
-        // default) pay no per-packet clock read on the steady-state RX path.
-        if (self.cfg.dead_conn_reap_ms != 0) conn.last_rx_ns = nowNsMonotonic();
 
         current_io_endpoint = self;
         defer current_io_endpoint = null;
@@ -1808,6 +1788,8 @@ pub const Endpoint = struct {
             .test_capture_enabled = self.test_capture_enabled,
             .endpoint_role = role_converted,
             .endpoint_ctx = self,
+            .peer_moved_fn = onAuthenticatedPeerMoved,
+            .path_validated_fn = onPathValidated,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
             .short_header_timing = if (detailed_timing) &timing else null,
@@ -3085,48 +3067,77 @@ pub const Endpoint = struct {
         }
     }
 
-    /// resets validation state and counters, installs new map key, and triggers validation
-    /// as described in RFC 9000 §9.4/§9.5 for path migration.
-    fn onPathAddressChanged(self: *Endpoint, c: *conn_mod.Connection, new_peer: conn_mod.SockAddr, new_peer_hash: u64, dcid_len: usize) bool {
-        if (c.disable_active_migration_advertised) {
-            logger.debugPrint("path: rejected address change after advertising disable_active_migration (dcid_len={d})\n", .{dcid_len});
-            return false;
-        }
-        c.setPeer(new_peer);
-        c.address_validated = false;
-        c.bytes_rx_unvalidated = 0;
-        c.bytes_tx_unvalidated = 0;
-        c.path_validation_pending = false;
-        c.path_validation_attempts = 0;
-        c.path_validation_deadline_ns = 0;
-        c.path_validation_failed = false;
-        // Insert/refresh mapping keyed by new peer and our DCID
-        const new_key = Key{ .peer_hash = new_peer_hash, .dcid_hash = hashBytes(c.our_scid.bytes[0..dcid_len]) };
-        // OOM prevents registering the migrated path -- the connection becomes
-        // unreachable for future inbound packets on the new address.
-        _ = self.conns.put(new_key, c) catch |err| {
-            logger.debugPrint("[ENDPOINT] path migration map insert failed: {s}\n", .{@errorName(err)});
+    /// Remove the map entries for `path` of `c`. Their keys are known, so the
+    /// map is not searched: the connection IDs of the handshake and the one
+    /// that the change to this address recorded. Caller holds `mu`.
+    fn removePathEntries(self: *Endpoint, c: *conn_mod.Connection, path: conn_mod.PeerPath) void {
+        const peer_hash = hashSockaddr(&path.peer.storage, path.peer.len);
+        const dcid_hashes = [_]?u64{
+            hashBytes(c.our_scid.bytes[0..c.our_scid.len]),
+            hashBytes(c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len]),
+            hashBytes(c.original_dcid.bytes[0..c.original_dcid.len]),
+            path.dcid_hash,
         };
-        // Trigger PATH_CHALLENGE if 1-RTT keys are available (§9.3), under
-        // Connection.mu like every 1-RTT send (SONNY-4379):
-        c.lockForEndpoint();
-        c.sendPathChallenge();
-        c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        logger.debugPrint("path: change detected dcid_len={d} triggering validation (phase={d})\n", .{ dcid_len, @intFromBool(c.tx_key_phase) });
-        return true;
+        for (dcid_hashes) |maybe_hash| {
+            const key = Key{ .peer_hash = peer_hash, .dcid_hash = maybe_hash orelse continue };
+            if (self.conns.get(key) == c) _ = self.conns.remove(key);
+        }
     }
 
-    /// Mark path validated and clear unvalidated counters consistently.
-    fn onPathValidated(self: *Endpoint, c: *conn_mod.Connection) void {
-        _ = self; // unused
-        c.path_validation_pending = false;
-        c.path_validation_attempts = 0;
-        c.path_validation_deadline_ns = 0;
-        c.path_validation_failed = false;
-        c.address_validated = true;
-        c.bytes_rx_unvalidated = 0;
-        c.bytes_tx_unvalidated = 0;
-        logger.debugPrint("path: validated (peer={d} bytes_rx_unval reset)\n", .{c.peer.len});
+    /// Move `c` to `new_peer`, from where an authenticated non-probing packet
+    /// with the highest packet number so far came, and validate that address
+    /// (RFC 9000 §9.3). `dcid` is the packet's connection ID. The last
+    /// validated address stays in the map and is trusted again when the peer
+    /// returns to it; every other superseded address leaves the map.
+    ///
+    /// Caller holds endpoint_rx_serial_mu, and with its RX reference keeps `c`
+    /// allocated; it holds neither `mu` nor Connection.mu.
+    fn onAuthenticatedPeerMoved(endpoint_ctx: *anyopaque, c: *conn_mod.Connection, new_peer: conn_mod.SockAddr, dcid: []const u8, packet_len: usize) void {
+        const self: *Endpoint = @ptrCast(@alignCast(endpoint_ctx));
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        c.lockForEndpoint();
+        defer c.mu.unlock(io);
+        if (c.closed) return;
+
+        // Without a map entry the peer could not be heard: stay where we are.
+        self.conns.ensureUnusedCapacity(1) catch |err| {
+            logger.warn("path: address change refused: {s}", .{@errorName(err)});
+            return;
+        };
+        const left = conn_mod.PeerPath{ .peer = c.peer, .dcid_hash = c.peer_dcid_hash };
+        const returning = if (c.last_validated_path) |last| conn_mod.SockAddr.eq(&last.peer, &new_peer) else false;
+        if (!c.address_validated) self.removePathEntries(c, left);
+        if (returning or c.address_validated) {
+            if (c.last_validated_path) |last| self.removePathEntries(c, last);
+            c.last_validated_path = if (c.address_validated) left else null;
+        }
+
+        const key = Key{ .peer_hash = hashSockaddr(&new_peer.storage, new_peer.len), .dcid_hash = hashBytes(dcid) };
+        self.conns.putAssumeCapacity(key, c);
+        c.peer_dcid_hash = key.dcid_hash;
+        c.setPeer(new_peer);
+        c.resetPathValidation();
+        c.address_validated = returning;
+        if (returning) return;
+        c.addRxUnvalidated(packet_len);
+        c.sendPathChallenge();
+        logger.debugPrint("path: change detected dcid_len={d} triggering validation (phase={d})\n", .{ dcid.len, @intFromBool(c.tx_key_phase) });
+    }
+
+    /// The peer's address is validated: the connection no longer returns to
+    /// the previous one. Same locks as onAuthenticatedPeerMoved.
+    fn onPathValidated(endpoint_ctx: *anyopaque, c: *conn_mod.Connection) void {
+        const self: *Endpoint = @ptrCast(@alignCast(endpoint_ctx));
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        c.lockForEndpoint();
+        defer c.mu.unlock(io);
+        const last = c.last_validated_path orelse return;
+        self.removePathEntries(c, last);
+        c.last_validated_path = null;
     }
 
     fn nextTimeoutFromTimers(self: *Endpoint, now_ms: i64, requested_timeout_ms: i32) i32 {

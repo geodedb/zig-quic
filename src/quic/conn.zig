@@ -39,6 +39,10 @@ pub const AckError = @import("connection/methods_b.zig").AckError;
 pub const ackErrorCloseCode = @import("connection/methods_b.zig").ackErrorCloseCode;
 pub const PmtudState = pmtud_mod.PmtudState;
 
+/// An address of the peer, and the hash of the connection ID in the map entry
+/// that a change to it added.
+pub const PeerPath = struct { peer: SockAddr, dcid_hash: ?u64 };
+
 pub const ResetTokenEntry = struct {
     sequence: u64,
     token: [16]u8,
@@ -887,6 +891,13 @@ pub const Connection = struct {
     path_validation_deadline_ns: u64 = 0,
     /// True after retries are exhausted without a matching PATH_RESPONSE.
     path_validation_failed: bool = false,
+    /// Hash of the connection ID in the map entry that the last address
+    /// change added for `peer`; null while `peer` is the first address.
+    peer_dcid_hash: ?u64 = null,
+    /// The address to return to while `peer` is not validated (RFC 9000
+    /// §9.3.2). Written like `peer`: under endpoint_rx_serial_mu, Endpoint.mu
+    /// and `mu`.
+    last_validated_path: ?PeerPath = null,
     /// Track NEW_TOKEN issuance per RFC 9000 §19.7 (servers advertise address validation tokens).
     new_token_pending: bool = false,
     new_token_sent: bool = false,
@@ -1341,6 +1352,8 @@ pub const Connection = struct {
         self.path_validation_max_attempts = 3;
         self.path_validation_deadline_ns = 0;
         self.path_validation_failed = false;
+        self.peer_dcid_hash = null;
+        self.last_validated_path = null;
         self.new_token_pending = false;
         self.new_token_sent = false;
         self.reset_tokens = .empty;
@@ -2370,6 +2383,7 @@ pub const Connection = struct {
     pub const sendPathChallengeAt = methods_a.sendPathChallengeAt;
     pub const onPathValidationTimeout = methods_a.onPathValidationTimeout;
     pub const onPathResponse = methods_a.onPathResponse;
+    pub const resetPathValidation = methods_a.resetPathValidation;
     pub const sendControlFrames = methods_a.sendControlFrames;
     pub const enable0RTT = methods_a.enable0RTT;
     pub const accept0RTT = methods_a.accept0RTT;

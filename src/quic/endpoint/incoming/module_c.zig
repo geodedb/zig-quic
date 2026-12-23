@@ -115,6 +115,23 @@ fn shortHeaderPayloadCanProcessWithoutRxSerial(payload: []const u8) bool {
     return true;
 }
 
+/// Whether a packet has a frame that is not a probing one. PATH_CHALLENGE,
+/// PATH_RESPONSE, NEW_CONNECTION_ID and PADDING only probe a path; any other
+/// frame means that the peer now uses it (RFC 9000 §9.1, §9.2).
+fn hasNonProbingFrame(payload: []const u8) bool {
+    var idx: usize = 0;
+    while (idx < payload.len) {
+        const decoded = frame.decodeOne(payload[idx..]) catch return false;
+        switch (decoded.f) {
+            .padding, .path_challenge, .path_response, .new_connection_id => {},
+            else => return true,
+        }
+        if (decoded.n == 0) return false;
+        idx += decoded.n;
+    }
+    return false;
+}
+
 // CANARY: REQ=REQ-QUIC-HC-049; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ShortHeaderLookupReuse; STATUS=TESTED; TEST=test_quic_short_header_reuses_endpoint_lookup; OWNER=transport; UPDATED=2026-05-26
 pub fn processShortHeaderResolved(
     ctx: *RxContext,
@@ -188,17 +205,27 @@ pub fn processShortHeaderResolved(
     }
 
     // =============================================================================
-    // STEP 2: ECN and Anti-Amplification Tracking (RFC 3168, RFC 9000 §8.1)
+    // STEP 2: Address check (RFC 9000 §9)
     // =============================================================================
 
-    // Process ECN bits if provided (RFC 3168)
-    if (ecn_bits) |e| conn.onEcnMark(.Application, e);
-
-    // Anti-amplification RX crediting is deferred until AFTER the packet's AEAD
-    // tag is verified (RFC 9000 §8.1: only bytes in successfully processed
-    // packets count toward the unvalidated-address budget). Crediting here,
-    // before decryption, would let an off-path spoofer inflate the 3x send
-    // allowance with unauthenticated datagrams. See the post-decrypt site below.
+    // The address changes only under endpoint_rx_serial_mu, so this holds
+    // until the packet is processed, however the connection was found. The
+    // new address, ECN marks, the anti-amplification credit and the time of
+    // the last packet count only after the AEAD tag is verified below: until
+    // then the datagram can come from anyone.
+    const from_new_address = !conn_mod.SockAddr.eq(&conn.peer, &peer);
+    // A client MUST discard packets from an unknown server address (§9), and
+    // an endpoint that forbids active migration does not follow its peer.
+    if (from_new_address and (conn.role == .Client or conn.disable_active_migration_advertised)) {
+        logger.debugPrint("path: dropped packet from a new address (dcid_len={d})\n", .{lookup_result.dcid_len});
+        if (shortHeaderDiagnosticsEnabled()) {
+            std.debug.print(
+                "short-header diag drop=new_address peer_port={d} bytes={d} dcid_len={d}\n",
+                .{ peerPort(peer), bytes.len, lookup_result.dcid_len },
+            );
+        }
+        return;
+    }
 
     // Test-only debug: log short-header match and ECN bits/keys state
     if (ctx.test_capture_enabled) {
@@ -294,7 +321,8 @@ pub fn processShortHeaderResolved(
                 },
             );
         }
-        if (err == error.StatelessReset) {
+        // A reset token belongs to the peer's address (RFC 9000 §10.3.1).
+        if (err == error.StatelessReset and !from_new_address) {
             if (ctx.test_capture_enabled) {
                 logger.debugPrint("stateless-reset: closing connection\n", .{});
             }
@@ -309,7 +337,12 @@ pub fn processShortHeaderResolved(
     // Anti-amplification: the packet authenticated above, so credit its bytes
     // to the unvalidated-address RX budget now (RFC 9000 §8.1). This mirrors the
     // Initial-packet path, which also credits only after a successful decrypt.
-    conn.addRxUnvalidated(bytes.len);
+    // A packet from another address counts for that one, if it moves there.
+    if (!from_new_address) conn.addRxUnvalidated(bytes.len);
+    if (ecn_bits) |e| conn.onEcnMark(.Application, e);
+    // For the dead-connection reaper. Only endpoints that use it pay for
+    // reading the clock.
+    if (ctx.cfg.dead_conn_reap_ms != 0) conn.last_rx_ns = compat.nanoTimestamp();
 
     const dec_res = decrypt_result.decoded;
     const used_next = decrypt_result.used_next;
@@ -445,6 +478,15 @@ pub fn processShortHeaderResolved(
     // calls pushStreamFrame() which acquires conn.mu (non-recursive mutex).
     conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
+    // RFC 9000 §9.3: only the non-probing packet with the highest packet
+    // number moves the connection. That also excludes duplicates. The callback
+    // takes Endpoint.mu, which comes before Connection.mu.
+    if (from_new_address and (!had_any_before or pn_full > prev_largest_pn) and hasNonProbingFrame(dec_res.payload)) {
+        if (ctx.peer_moved_fn) |move| {
+            if (ctx.endpoint_ctx) |ep| move(ep, conn, peer, bytes[1..][0..observed_dcid_len], bytes.len);
+        }
+    }
+
     // STREAM and ACK handlers already take the connection mutex around their
     // shared state. Releasing the endpoint RX serializer here lets poll workers
     // deliver application stream data for the same connection without queuing
@@ -477,6 +519,13 @@ pub fn processShortHeaderResolved(
     };
     if (ctx.short_header_timing) |timing| {
         timing.frame_process_ns += elapsedTimingNsSince(frame_start_ns);
+    }
+
+    // PATH_RESPONSE keeps endpoint_rx_serial_mu held (see above).
+    if (frame_result.path_validated) {
+        if (ctx.path_validated_fn) |validated| {
+            if (ctx.endpoint_ctx) |ep| validated(ep, conn);
+        }
     }
 
     if (ctx.test_capture_enabled) {
@@ -602,7 +651,8 @@ pub fn processShortHeaderResolved(
         var ack_ctx = AckContext{
             .allocator = ctx.allocator,
             .conn = conn,
-            .peer = peer,
+            // Not the packet's address, which the connection may not use.
+            .peer = conn.peer,
             .send_fn = send_fn,
             .cfg = ctx.cfg,
             .test_capture_enabled = ctx.test_capture_enabled,

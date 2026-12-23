@@ -118,6 +118,8 @@ pub const FrameResult = struct {
     saw_handshake_done: bool = false,
     /// Whether CONNECTION_CLOSE was received (terminates processing)
     saw_close: bool = false,
+    /// Whether a PATH_RESPONSE validated the peer's address
+    path_validated: bool = false,
 };
 
 // =============================================================================
@@ -289,7 +291,7 @@ pub fn handleDatagram(
 
             if (pkt_len != 0) {
                 const pkt = packet_storage[0..pkt_len];
-                _ = ctx.send_fn(ctx.peer, pkt) catch |err| {
+                _ = ctx.send_fn(ctx.conn.peer, pkt) catch |err| {
                     logger.warn("DATAGRAM echo send failed: {s}", .{@errorName(err)});
                 };
                 ctx.conn.onShortHeaderPacketSent(pkt.len, true);
@@ -625,13 +627,15 @@ pub fn handlePathChallenge(
 /// RFC 9000 §8.2: "On receiving a PATH_RESPONSE frame, an endpoint can
 /// consider the path validated."
 ///
-/// NOTE: Requires endpoint.onPathValidated() callback - must be called by caller.
+/// The endpoint drops the previous address when `path_validated` is set.
 pub fn handlePathResponse(
     ctx: *FrameContext,
     prv: frame.PathResponse,
 ) FrameResult {
-    _ = ctx.conn.onPathResponse(prv);
-    return .{ .saw_ack_eliciting = true };
+    // Senders read the validation state under Connection.mu.
+    ctx.conn.lockForEndpoint();
+    defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    return .{ .saw_ack_eliciting = true, .path_validated = ctx.conn.onPathResponse(prv) };
 }
 
 /// Handle NEW_TOKEN frame (RFC 9000 §19.7).

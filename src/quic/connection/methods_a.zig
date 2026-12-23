@@ -1235,19 +1235,26 @@ pub fn bind(comptime Connection: type) type {
             sendPathChallengeAt(self, nowNs());
         }
 
-        /// Process a PATH_RESPONSE payload and clear path-validation state only
-        /// when it matches the outstanding challenge bytes.
-        pub fn onPathResponse(self: *Connection, response_data: [8]u8) bool {
-            if (!self.path_validation_pending) return false;
-            if (!std.mem.eql(u8, response_data[0..], self.path_challenge_data[0..])) return false;
+        /// Forget the challenge of the previous path: a response to it says
+        /// nothing about the next one.
+        pub fn resetPathValidation(self: *Connection) void {
             self.path_validation_pending = false;
             self.path_validation_failed = false;
             self.path_validation_attempts = 0;
             self.path_validation_deadline_ns = 0;
             self.path_challenge_data = .{0} ** 8;
-            self.address_validated = true;
             self.bytes_rx_unvalidated = 0;
             self.bytes_tx_unvalidated = 0;
+        }
+
+        /// Process a PATH_RESPONSE payload and clear path-validation state only
+        /// when it matches the outstanding challenge bytes.
+        pub fn onPathResponse(self: *Connection, response_data: [8]u8) bool {
+            if (!self.path_validation_pending) return false;
+            // fips-exempt: non-security — constant-time compare, not a FIPS algorithm.
+            if (!std.crypto.timing_safe.eql([8]u8, response_data, self.path_challenge_data)) return false;
+            resetPathValidation(self);
+            self.address_validated = true;
             return true;
         }
 

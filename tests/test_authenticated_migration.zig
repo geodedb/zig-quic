@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 CodePros
+//
+//! A server follows its peer to a new address only when a packet from there
+//! has authenticated, carries more than path probes, and has the highest
+//! packet number so far (RFC 9000 §9.1 to §9.3). Until the new address is
+//! validated the server sends it at most three times what it received.
+//!
+//! The tests run real endpoints over loopback. After the handshake they hand
+//! the server datagrams with chosen source addresses, without polling, so the
+//! result does not depend on the speed of the host.
+
+const std = @import("std");
+const testing = std.testing;
+const support = @import("peer_auth_support.zig");
+const frame = @import("quic_frame");
+const packet = @import("quic_packet");
+
+const a = testing.allocator;
+const Endpoint = support.api.QuicEndpoint;
+const Connection = support.api.Connection;
+const SockAddr = @FieldType(Connection, "peer");
+
+const ping = [_]u8{0x01};
+/// The amplification limit is checked before a datagram is sent, so the last
+/// one may go beyond it by its own size.
+const max_datagram = 1500;
+
+fn address(port: u16) SockAddr {
+    return SockAddr.ipv4(127, 0, 0, 2, port);
+}
+
+fn hash(bytes: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, bytes);
+}
+
+fn addressHash(addr: SockAddr) u64 {
+    return hash(std.mem.asBytes(&addr.storage)[0..addr.len]);
+}
+
+/// A client and a server with a confirmed handshake and nothing in transit.
+const Setup = struct {
+    id: support.Identity,
+    anchors: [1][]const u8,
+    pair: support.Pair,
+    server: *Endpoint,
+    /// The server's connection.
+    conn: *Connection,
+    home: SockAddr,
+
+    const Options = struct { disable_active_migration: bool = false };
+
+    fn init(self: *Setup, options: Options) !void {
+        self.id = try support.Identity.create();
+        errdefer self.id.deinit();
+        self.anchors = .{self.id.ca};
+        self.pair = .{
+            .server_cfg = .{
+                .alpn = &support.alpn,
+                .inline_server_cert_der = self.id.cert,
+                .inline_server_priv_p256 = self.id.key,
+                .exempt_localhost = false,
+                .disable_active_migration = options.disable_active_migration,
+                // Makes the server record when it last heard from the peer.
+                .dead_conn_reap_ms = std.time.ms_per_hour,
+            },
+            .client_cfg = .{ .alpn = &support.alpn, .inline_ca_chain_der = &self.anchors },
+        };
+        try self.pair.start();
+        errdefer self.pair.stop();
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (!self.pair.conn.handshake_done_seen) {
+            if (support.nowMs() > deadline) return error.HandshakeTimeout;
+            try self.pair.poll();
+        }
+        // Let the acknowledgments and new connection IDs arrive.
+        for (0..10) |_| try self.pair.poll();
+        self.server = &self.pair.server;
+        self.conn = self.pair.accepted orelse return error.NotAccepted;
+        self.home = self.conn.peer;
+        try testing.expect(self.conn.address_validated);
+        self.server.test_capture_enabled = true;
+    }
+
+    fn deinit(self: *Setup) void {
+        self.server.captureClear();
+        self.pair.stop();
+        self.id.deinit();
+    }
+
+    /// The client's next 1-RTT packet. The caller owns it.
+    fn clientPacket(self: *Setup, frames: []const u8) ![]u8 {
+        return self.clientPacketTo(self.pair.conn.shortHeaderDcid(), frames);
+    }
+
+    fn clientPacketTo(self: *Setup, dcid: []const u8, frames: []const u8) ![]u8 {
+        const c = self.pair.conn;
+        const pn = c.pn_app_tx;
+        c.pn_app_tx += 1;
+        return packet.encodeShortProtected(a, dcid, pn, 2, frames, c.app_tx_keys.?, c.tx_key_phase);
+    }
+
+    fn deliver(self: *Setup, from: SockAddr, frames: []const u8) !usize {
+        const pkt = try self.clientPacket(frames);
+        defer a.free(pkt);
+        self.server.testInject(from, pkt);
+        return pkt.len;
+    }
+
+    fn at(self: *const Setup, addr: SockAddr) bool {
+        return SockAddr.eq(&self.conn.peer, &addr);
+    }
+
+    /// Bytes that the server sent to `addr` since the last call.
+    fn takeSentTo(self: *Setup, addr: SockAddr) usize {
+        var sent: usize = 0;
+        for (self.server.captures.items) |item| {
+            if (SockAddr.eq(&item.peer, &addr)) sent += item.bytes.len;
+        }
+        self.server.captureClear();
+        return sent;
+    }
+
+    /// Number of peer addresses in the connection map.
+    fn mappedAddresses(self: *const Setup) !usize {
+        var seen: std.AutoHashMap(u64, void) = .init(a);
+        defer seen.deinit();
+        var it = self.server.conns.keyIterator();
+        while (it.next()) |key| try seen.put(key.peer_hash, {});
+        return seen.count();
+    }
+
+    fn answerChallenge(self: *Setup, from: SockAddr) !void {
+        _ = try self.deliver(from, &pathResponse(self.conn.path_challenge_data));
+    }
+};
+
+fn pathResponse(data: [8]u8) [9]u8 {
+    return .{0x1b} ++ data;
+}
+
+/// A 0-RTT packet, which the server skips, with `short` behind it.
+fn coalesced(dcid: []const u8, short: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, &.{ 0xd0, 0, 0, 0, 1, @intCast(dcid.len) });
+    try out.appendSlice(a, dcid);
+    try out.appendSlice(a, &([_]u8{ 0, 20 } ++ .{0} ** 20)); // no SCID, length 20
+    try out.appendSlice(a, short);
+    return out.toOwnedSlice(a);
+}
+
+/// What a packet that does not count must leave as it is.
+const Snapshot = struct {
+    address_validated: bool,
+    pending: bool,
+    entries: u32,
+    rx_credit: u64,
+    last_rx_ns: i128,
+    ecn: @FieldType(Connection, "ecn_app"),
+    largest_received: u64,
+    packets_sent: u64,
+
+    fn of(s: *const Setup) Snapshot {
+        return .{
+            .address_validated = s.conn.address_validated,
+            .pending = s.conn.path_validation_pending,
+            .entries = s.server.conns.count(),
+            .rx_credit = s.conn.bytes_rx_unvalidated,
+            .last_rx_ns = s.conn.last_rx_ns,
+            .ecn = s.conn.ecn_app,
+            .largest_received = s.conn.pn_app.max,
+            .packets_sent = s.conn.pn_app_tx,
+        };
+    }
+};
+
+fn expectUnchanged(s: *Setup, before: Snapshot, peer: SockAddr) !void {
+    try testing.expect(s.at(peer));
+    try testing.expectEqual(before, Snapshot.of(s));
+    try testing.expectEqual(@as(usize, 0), s.server.captureLen());
+}
+
+test "a packet from a new address that does not authenticate changes nothing" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    // The usual address is in the route cache.
+    _ = try s.deliver(s.home, &ping);
+    s.server.captureClear();
+    const before = Snapshot.of(&s);
+
+    const pkt = try s.clientPacket(&ping);
+    defer a.free(pkt);
+    pkt[pkt.len - 1] ^= 1;
+    const ce_mark = 3;
+    s.server.testInjectWithEcn(address(4001), pkt, ce_mark);
+    try expectUnchanged(&s, before, s.home);
+
+    const behind = try coalesced(s.pair.conn.shortHeaderDcid(), pkt);
+    defer a.free(behind);
+    s.server.testInjectWithEcn(address(4002), behind, ce_mark);
+    try expectUnchanged(&s, before, s.home);
+}
+
+test "a stateless reset counts only from the peer's address" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const token = [_]u8{0x5a} ** 16;
+    try s.conn.reset_tokens.append(a, .{ .sequence = 900, .token = token });
+    const dcid = s.pair.conn.shortHeaderDcid();
+    var reset: [64]u8 = .{0x33} ** 64;
+    reset[0] = 0x40;
+    @memcpy(reset[1..][0..dcid.len], dcid);
+    @memcpy(reset[reset.len - 16 ..], &token);
+
+    s.server.testInject(address(4001), &reset);
+    try testing.expect(!s.conn.closed);
+    s.server.testInject(s.home, &reset);
+    try testing.expect(s.conn.closed);
+}
+
+test "an authenticated packet moves the connection and starts validation" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+
+    const len = try s.deliver(address(4001), &ping);
+    try testing.expect(s.at(address(4001)));
+    try testing.expect(!s.conn.address_validated);
+    try testing.expect(s.conn.path_validation_pending);
+    // Exactly this packet counts for the new address.
+    try testing.expectEqual(@as(u64, len), s.conn.bytes_rx_unvalidated);
+    try testing.expect(s.takeSentTo(address(4001)) > 0);
+
+    try s.answerChallenge(address(4001));
+    try testing.expect(s.conn.address_validated);
+    try testing.expect(!s.conn.path_validation_pending);
+}
+
+test "an authenticated packet behind another in its datagram moves the connection" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const pkt = try s.clientPacket(&ping);
+    defer a.free(pkt);
+    const datagram = try coalesced(s.pair.conn.shortHeaderDcid(), pkt);
+    defer a.free(datagram);
+    s.server.testInject(address(4001), datagram);
+    try testing.expect(s.at(address(4001)));
+    try testing.expect(s.conn.path_validation_pending);
+}
+
+test "a duplicate or reordered packet does not move the connection" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const late = try s.clientPacket(&ping);
+    defer a.free(late);
+    const newest = try s.clientPacket(&ping);
+    defer a.free(newest);
+    s.server.testInject(s.home, newest);
+    const entries = s.server.conns.count();
+    s.server.captureClear();
+
+    for ([_][]const u8{ newest, late }) |pkt| {
+        s.server.testInject(address(4001), pkt);
+        try testing.expect(s.at(s.home));
+        try testing.expect(s.conn.address_validated);
+        try testing.expect(!s.conn.path_validation_pending);
+        try testing.expectEqual(entries, s.server.conns.count());
+        try testing.expectEqual(@as(usize, 0), s.takeSentTo(address(4001)));
+    }
+}
+
+test "a probing packet is answered where it came from and does not move the connection" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const entries = s.server.conns.count();
+    const data = "pathdata".*;
+    // PATH_CHALLENGE and PADDING are probing frames (RFC 9000 §9.1).
+    _ = try s.deliver(address(4001), &(.{0x1a} ++ data ++ .{ 0, 0, 0 }));
+    try testing.expect(s.at(s.home));
+    try testing.expect(s.conn.address_validated);
+    try testing.expectEqual(entries, s.server.conns.count());
+
+    var answered = false;
+    for (s.server.captures.items) |item| {
+        if (!SockAddr.eq(&item.peer, &address(4001))) continue;
+        const opened = try packet.decodeShortProtected(a, item.bytes, s.conn.shortHeaderDcid().len, s.conn.app_tx_keys.?, s.conn.pn_app_tx - 1);
+        defer a.free(opened.payload);
+        const first = try frame.decodeOne(opened.payload);
+        // Everything else goes to the address in use.
+        try testing.expect(first.f == .path_response);
+        try testing.expectEqual(data, first.f.path_response);
+        answered = true;
+    }
+    try testing.expect(answered);
+
+    // The same frame with a non-probing one behind it does move it.
+    _ = try s.deliver(address(4001), &(.{0x1a} ++ data ++ ping));
+    try testing.expect(s.at(address(4001)));
+}
+
+test "many source ports leave a bounded number of map entries" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const entries = s.server.conns.count();
+    for (0..1000) |i| {
+        const from = address(@intCast(10_000 + i));
+        _ = try s.deliver(from, &ping);
+        try testing.expect(s.at(from));
+        // The entries of the validated address and one for the current one.
+        try testing.expectEqual(entries + 1, s.server.conns.count());
+        try testing.expectEqual(@as(usize, 2), try s.mappedAddresses());
+        s.server.captureClear();
+    }
+    // Validation ends the use of the old address.
+    try s.answerChallenge(address(10_999));
+    try testing.expect(s.conn.address_validated);
+    try testing.expectEqual(@as(usize, 1), try s.mappedAddresses());
+    // The old address is now a new one like any other.
+    _ = try s.deliver(s.home, &ping);
+    try testing.expect(s.at(s.home));
+    try testing.expect(!s.conn.address_validated);
+    try testing.expectEqual(@as(usize, 2), try s.mappedAddresses());
+}
+
+test "a packet from the last validated address moves the connection back" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    _ = try s.deliver(address(4001), &ping);
+    _ = try s.deliver(address(4002), &ping);
+    try testing.expect(s.at(address(4002)));
+    _ = try s.deliver(s.home, &ping);
+    try testing.expect(s.at(s.home));
+    try testing.expect(s.conn.address_validated);
+    try testing.expect(!s.conn.path_validation_pending);
+    try testing.expectEqual(@as(usize, 1), try s.mappedAddresses());
+    _ = try s.deliver(s.home, &ping);
+    try testing.expect(s.at(s.home));
+}
+
+test "PATH_RESPONSE counts only for the challenge of the current path" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    _ = try s.deliver(address(4001), &ping);
+    const first = s.conn.path_challenge_data;
+    _ = try s.deliver(address(4002), &ping);
+    const second = s.conn.path_challenge_data;
+    try testing.expect(!std.mem.eql(u8, &first, &second));
+
+    var wrong = second;
+    wrong[7] ^= 1;
+    for ([_][8]u8{ first, wrong, .{0} ** 8 }) |data| {
+        _ = try s.deliver(address(4002), &pathResponse(data));
+        try testing.expect(!s.conn.address_validated);
+        try testing.expect(s.conn.path_validation_pending);
+    }
+    // It counts from any address (RFC 9000 §8.2.3).
+    _ = try s.deliver(address(4003), &pathResponse(second));
+    try testing.expect(s.at(address(4002)));
+    try testing.expect(s.conn.address_validated);
+}
+
+test "a moved connection is found by the connection ID that the peer uses" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const used = s.pair.conn.shortHeaderDcid();
+    const other = for (&s.conn.local_cids) |*local| {
+        const cid = local.cid.bytes[0..local.cid.len];
+        if (local.in_use and !std.mem.eql(u8, cid, used)) break cid;
+    } else return error.NoOtherConnectionId;
+
+    const pkt = try s.clientPacketTo(other, &ping);
+    defer a.free(pkt);
+    s.server.testInject(address(4001), pkt);
+    try testing.expect(s.at(address(4001)));
+    const found = s.server.conns.get(.{ .peer_hash = addressHash(address(4001)), .dcid_hash = hash(other) });
+    try testing.expect(found == s.conn);
+}
+
+test "disable_active_migration refuses a new address" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{ .disable_active_migration = true });
+    defer s.deinit();
+    s.server.captureClear();
+    const before = Snapshot.of(&s);
+    _ = try s.deliver(address(4001), &ping);
+    try expectUnchanged(&s, before, s.home);
+    _ = try s.deliver(s.home, &ping);
+    try testing.expect(s.conn.pn_app.max > before.largest_received);
+}
+
+test "a client discards packets from an unknown server address" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const client = s.pair.conn;
+    const known = client.peer;
+    const largest = client.pn_app.max;
+    const pkt = try packet.encodeShortProtected(a, s.conn.shortHeaderDcid(), s.conn.pn_app_tx, 2, &ping, s.conn.app_tx_keys.?, s.conn.tx_key_phase);
+    defer a.free(pkt);
+    s.pair.client.testInject(address(4001), pkt);
+    try testing.expect(SockAddr.eq(&known, &client.peer));
+    try testing.expectEqual(largest, client.pn_app.max);
+    s.pair.client.testInject(known, pkt);
+    try testing.expect(client.pn_app.max > largest);
+}
+
+/// Gives the client another address in the eyes of the server, as a NAT does
+/// that lost its mapping. What the server sends to the old one is lost.
+const Nat = struct {
+    ep: *Endpoint,
+    inner: Transport,
+    client: SockAddr,
+    mapped: SockAddr,
+    /// Bytes from and to the client on the new mapping.
+    received: usize = 0,
+    sent: usize = 0,
+
+    const Transport = @FieldType(Endpoint, "transport");
+    const RecvResult = @typeInfo(@typeInfo(@typeInfo(@FieldType(Transport, "recvFn")).pointer.child).@"fn".return_type.?).error_union.payload;
+
+    fn install(self: *Nat, ep: *Endpoint, client: SockAddr, mapped: SockAddr) void {
+        self.* = .{ .ep = ep, .inner = ep.transport, .client = client, .mapped = mapped };
+        ep.transport.context = @ptrCast(self);
+        ep.transport.sendFn = send;
+        ep.transport.sendBatchFn = null;
+        ep.transport.recvFn = recv;
+        ep.transport.recvBatchFn = null;
+        ep.transport.pollFn = poll;
+        ep.transport.getLocalAddrFn = localAddr;
+    }
+
+    fn remove(self: *Nat) void {
+        self.ep.transport = self.inner;
+    }
+
+    fn from(raw: *anyopaque) *Nat {
+        return @ptrCast(@alignCast(raw));
+    }
+
+    fn send(raw: *anyopaque, peer: SockAddr, data: []const u8) anyerror!usize {
+        const self = from(raw);
+        if (!SockAddr.eq(&peer, &self.mapped)) return data.len;
+        self.sent += data.len;
+        return self.inner.send(self.client, data);
+    }
+
+    fn recv(raw: *anyopaque, buf: []u8) anyerror!RecvResult {
+        const self = from(raw);
+        var result = try self.inner.recv(buf);
+        self.received += result.n;
+        result.peer = self.mapped;
+        return result;
+    }
+
+    fn poll(raw: *anyopaque, timeout_ms: i32) anyerror!void {
+        return from(raw).inner.poll(timeout_ms);
+    }
+
+    fn localAddr(raw: *anyopaque) anyerror!SockAddr {
+        return from(raw).inner.getLocalAddr();
+    }
+};
+
+test "a client whose port changes keeps its connection" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    var nat: Nat = undefined;
+    nat.install(s.server, s.home, address(4001));
+    defer nat.remove();
+
+    const api = support.api;
+    const stream = try api.openStream(s.pair.conn, true);
+    try testing.expectEqual(@as(usize, 5), try api.writeStream(s.pair.conn, stream, "hello", true));
+    var buf: [16]u8 = undefined;
+    var got: usize = 0;
+    var answered = false;
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (got == 0 or !s.conn.address_validated) {
+        if (support.nowMs() > deadline) return error.ExchangeTimeout;
+        try s.pair.poll();
+        if (!s.conn.address_validated) try testing.expect(nat.sent <= 3 * nat.received + max_datagram);
+        if (!answered) {
+            const accepted = api.acceptStream(s.conn) catch continue;
+            const n = api.readStream(s.conn, accepted, &buf) catch continue;
+            try testing.expectEqualStrings("hello", buf[0..n]);
+            try testing.expectEqual(@as(usize, 5), try api.writeStream(s.conn, accepted, "world", true));
+            answered = true;
+        }
+        got = api.readStream(s.pair.conn, stream, &buf) catch 0;
+    }
+    try testing.expectEqualStrings("world", buf[0..got]);
+    try testing.expect(s.at(address(4001)));
+    try testing.expectEqual(@as(usize, 1), try s.mappedAddresses());
+}
+
+/// Delivers every fourth packet, each from an address of its own.
+const Worker = struct {
+    server: *Endpoint,
+    packets: []const []u8,
+    first: usize,
+
+    fn run(self: Worker) void {
+        var i = self.first;
+        while (i < self.packets.len) : (i += 4) {
+            self.server.testInject(address(@intCast(20_000 + i)), self.packets[i]);
+            _ = self.server.pollWithStats(0) catch |err| std.debug.panic("poll: {}", .{err});
+        }
+    }
+};
+
+test "several workers can move one connection" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const entries = s.server.conns.count();
+    var packets: [200][]u8 = undefined;
+    var made: usize = 0;
+    defer for (packets[0..made]) |pkt| a.free(pkt);
+    for (&packets) |*pkt| {
+        pkt.* = try s.clientPacket(&ping);
+        made += 1;
+    }
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, first| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{Worker{ .server = s.server, .packets = &packets, .first = first }});
+            started += 1;
+        }
+    }
+    // The highest packet number wins, whatever the order.
+    try testing.expect(s.at(address(20_000 + packets.len - 1)));
+    try testing.expect(s.server.conns.count() <= entries + 1);
+}
