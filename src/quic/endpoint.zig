@@ -275,6 +275,10 @@ fn nowNsMonotonic() i128 {
     return compat.nanoTimestamp();
 }
 
+/// Delay before a path validation timer tries again when a receive worker is
+/// busy with the connection: the timer resolution, as that takes far less.
+const path_validation_busy_retry_ms: u32 = 1;
+
 fn elapsedNsSince(start_ns: i128) u64 {
     const end_ns = nowNsMonotonic();
     if (end_ns <= start_ns) return 0;
@@ -3120,14 +3124,76 @@ pub const Endpoint = struct {
         c.setPeer(new_peer);
         c.resetPathValidation();
         c.address_validated = returning;
-        if (returning) return;
-        c.addRxUnvalidated(packet_len);
-        c.sendPathChallenge();
+        if (!returning) {
+            c.addRxUnvalidated(packet_len);
+            c.sendPathChallenge();
+        }
+        self.armPathValidation(c);
         logger.debugPrint("path: change detected dcid_len={d} triggering validation (phase={d})\n", .{ dcid.len, @intFromBool(c.tx_key_phase) });
     }
 
+    /// Set the timer for the next step of path validation, or cancel it when
+    /// none runs. Caller holds Connection.mu.
+    fn armPathValidation(self: *Endpoint, c: *conn_mod.Connection) void {
+        if (c.path_validation_timer_id != 0) _ = self.cancelTimer(c.path_validation_timer_id);
+        c.path_validation_timer_id = 0;
+        if (!c.path_validation_pending) return;
+        const left_ns = @as(i128, c.path_validation_deadline_ns) - nowNsMonotonic();
+        // Rounded up, so that the timer is not early.
+        const delay_ms = @divFloor(@max(left_ns, 0) + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+        self.schedulePathValidationTimer(c, std.math.lossyCast(u32, delay_ms));
+    }
+
+    fn schedulePathValidationTimer(self: *Endpoint, c: *conn_mod.Connection, delay_ms: u32) void {
+        c.path_validation_timer_id = self.scheduleConnPto(c, .PathValidation, delay_ms) catch |err| {
+            logger.warn("path: no timer for validation: {s}", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// The path validation timer `id` of `c` expired. Caller holds `mu`, under
+    /// which `c` was found to be live.
+    fn onPathValidationTimer(self: *Endpoint, c: *conn_mod.Connection, id: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        c.lockForEndpoint();
+        defer c.mu.unlock(io);
+        if (c.path_validation_timer_id != id) return;
+        c.path_validation_timer_id = 0;
+        if (c.closed) return;
+        // The peer's address changes only under this mutex. A receive worker
+        // may hold it and wait for `mu`: never wait for it here.
+        if (!c.endpoint_rx_serial_mu.tryLock()) return self.schedulePathValidationTimer(c, path_validation_busy_retry_ms);
+        defer c.endpoint_rx_serial_mu.unlock(io);
+        const now_ns: u64 = if (self.forcing_timer_expiry) c.path_validation_deadline_ns else @intCast(@max(nowNsMonotonic(), 0));
+        _ = c.onPathValidationTimeout(now_ns);
+        if (c.path_validation_failed) self.leaveFailedPath(c);
+        self.armPathValidation(c);
+    }
+
+    /// The peer did not prove that it owns its new address: return to the last
+    /// validated one, or without one end the connection silently (RFC 9000
+    /// §9.3.2). The congestion state still is that of the last validated path.
+    /// Caller holds `mu`, Connection.mu and endpoint_rx_serial_mu.
+    fn leaveFailedPath(self: *Endpoint, c: *conn_mod.Connection) void {
+        const last = c.last_validated_path orelse {
+            logger.debugPrint("path: validation failed and no address is validated\n", .{});
+            return c.markClosed();
+        };
+        self.removePathEntries(c, .{ .peer = c.peer, .dcid_hash = c.peer_dcid_hash });
+        c.setPeer(last.peer);
+        c.peer_dcid_hash = last.dcid_hash;
+        c.last_validated_path = null;
+        c.resetPathValidation();
+        c.address_validated = true;
+        // What the limit held back can go out now.
+        c.markPtoDirty();
+    }
+
     /// The peer's address is validated: the connection no longer returns to
-    /// the previous one. Same locks as onAuthenticatedPeerMoved.
+    /// the previous one. A new IP address starts with new congestion and RTT
+    /// state; a new port alone keeps it, since that is most often a NAT that
+    /// lost its mapping (RFC 9000 §9.4). Same locks as
+    /// onAuthenticatedPeerMoved.
     fn onPathValidated(endpoint_ctx: *anyopaque, c: *conn_mod.Connection) void {
         const self: *Endpoint = @ptrCast(@alignCast(endpoint_ctx));
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -3135,9 +3201,13 @@ pub const Endpoint = struct {
         defer self.mu.unlock(io);
         c.lockForEndpoint();
         defer c.mu.unlock(io);
+        self.armPathValidation(c);
         const last = c.last_validated_path orelse return;
         self.removePathEntries(c, last);
         c.last_validated_path = null;
+        if (!std.mem.eql(u8, last.peer.getIpBytes(), c.peer.getIpBytes())) {
+            c.rec.startNewPath(self.cfg.initial_congestion_window_packets, @intCast(@max(nowNsMonotonic(), 0)));
+        }
     }
 
     fn nextTimeoutFromTimers(self: *Endpoint, now_ms: i64, requested_timeout_ms: i32) i32 {
@@ -3407,6 +3477,9 @@ pub const Endpoint = struct {
                     }
                     defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
                     c.onLossTimerExpired(@intCast(@max(nowNsMonotonic(), 0)));
+                },
+                .PathValidation => if (t.conn) |c| {
+                    if (self.isConnectionLive(c)) self.onPathValidationTimer(c, t.id);
                 },
                 .Pmtud => if (t.conn) |c| {
                     if (!self.isConnectionLive(c)) continue;

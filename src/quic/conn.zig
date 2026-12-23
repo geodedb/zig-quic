@@ -39,6 +39,10 @@ pub const AckError = @import("connection/methods_b.zig").AckError;
 pub const ackErrorCloseCode = @import("connection/methods_b.zig").ackErrorCloseCode;
 pub const PmtudState = pmtud_mod.PmtudState;
 
+/// PATH_CHALLENGE frames for one path: one per PTO within the time limit of
+/// three PTOs (RFC 9000 §8.2.4).
+pub const max_path_challenges = 3;
+
 /// An address of the peer, and the hash of the connection ID in the map entry
 /// that a change to it added.
 pub const PeerPath = struct { peer: SockAddr, dcid_hash: ?u64 };
@@ -883,12 +887,20 @@ pub const Connection = struct {
     peer_disable_active_migration: bool = false,
     /// Last PATH_CHALLENGE payload issued (8 bytes, §19.17).
     path_challenge_data: [8]u8 = .{0} ** 8,
+    /// All challenges sent for the current path. A response to any of them
+    /// validates it (RFC 9000 §8.2.3); the first path_validation_attempts
+    /// entries are in use.
+    path_challenges: [max_path_challenges][8]u8 = .{.{0} ** 8} ** max_path_challenges,
     /// Number of PATH_CHALLENGE probes sent for the current validation attempt.
     path_validation_attempts: u8 = 0,
-    /// Maximum PATH_CHALLENGE probes before marking validation failed.
-    path_validation_max_attempts: u8 = 3,
+    /// Maximum PATH_CHALLENGE probes, at most max_path_challenges.
+    path_validation_max_attempts: u8 = max_path_challenges,
     /// Absolute retry/failure deadline in nanoseconds for the outstanding challenge.
     path_validation_deadline_ns: u64 = 0,
+    /// When validation of the current path fails, whatever was sent.
+    path_validation_limit_ns: u64 = 0,
+    /// The endpoint's timer for path_validation_deadline_ns, or 0.
+    path_validation_timer_id: u64 = 0,
     /// True after retries are exhausted without a matching PATH_RESPONSE.
     path_validation_failed: bool = false,
     /// Hash of the connection ID in the map entry that the last address
@@ -1349,8 +1361,10 @@ pub const Connection = struct {
         self.peer_disable_active_migration = false;
         self.path_challenge_data = .{0} ** 8;
         self.path_validation_attempts = 0;
-        self.path_validation_max_attempts = 3;
+        self.path_validation_max_attempts = max_path_challenges;
         self.path_validation_deadline_ns = 0;
+        self.path_validation_limit_ns = 0;
+        self.path_validation_timer_id = 0;
         self.path_validation_failed = false;
         self.peer_dcid_hash = null;
         self.last_validated_path = null;

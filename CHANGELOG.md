@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With several poll workers, a worker could use a connection that another one had just freed. This concerned short header packets behind a long header packet in the same datagram, and Version Negotiation packets. Both now hold a reference to the connection.
 - A server connection moves to a new peer address only after a packet from there has authenticated, has the highest packet number so far, and carries more than path probes (RFC 9000 §9.3). The connection goes back to the last validated address when the peer does, the map entries of other superseded addresses are removed, and a client discards packets from an unknown server address (§9).
 - A packet gets one PATH_RESPONSE, for its last PATH_CHALLENGE, and the response counts for the anti-amplification limit (RFC 9000 §8.1, §8.2.2). Frames behind a CONNECTION_CLOSE are no longer processed.
+- After a change of the peer's address a lost PATH_CHALLENGE is sent again, and validation ends after three PTOs. Before, one lost packet left the connection at the anti-amplification limit for good. When validation fails, the connection returns to the last validated address (RFC 9000 §8.2.4, §9.3.2).
+- A validated address with another IP starts with the initial congestion window and RTT (§9.4). A new port alone keeps them.
 
 ## [0.1.60] - 2026-12-21
 

@@ -621,3 +621,179 @@ test "several workers can move one connection" {
     try testing.expect(s.at(address(20_000 + packets.len - 1)));
     try testing.expect(s.server.conns.count() <= entries + 1);
 }
+
+// Validation of the new address (RFC 9000 §8.2, §9.3.2) and the congestion
+// state (§9.4). forceExpireAllTimers stands for the passage of time.
+
+/// The data of the PATH_CHALLENGE frames sent to `addr` since the last call.
+fn takeChallenges(s: *Setup, addr: SockAddr, out: *std.ArrayList([8]u8)) !void {
+    for (s.server.captures.items) |item| {
+        if (!SockAddr.eq(&item.peer, &addr) or item.bytes[0] & 0x80 != 0) continue;
+        const opened = try packet.decodeShortProtected(a, item.bytes, s.conn.shortHeaderDcid().len, s.conn.app_tx_keys.?, s.conn.pn_app_tx - 1);
+        defer a.free(opened.payload);
+        const first = try frame.decodeOne(opened.payload);
+        if (first.f == .path_challenge) try out.append(a, first.f.path_challenge);
+    }
+    s.server.captureClear();
+}
+
+test "a lost PATH_CHALLENGE is sent again and either one can be answered" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    var challenges: std.ArrayList([8]u8) = .empty;
+    defer challenges.deinit(a);
+    _ = try s.deliver(address(4001), &ping);
+    try takeChallenges(&s, address(4001), &challenges);
+    try testing.expectEqual(@as(usize, 1), challenges.items.len);
+    s.server.forceExpireAllTimers();
+    try takeChallenges(&s, address(4001), &challenges);
+    try testing.expectEqual(@as(usize, 2), challenges.items.len);
+    // Each one has its own data (§8.2.1).
+    try testing.expect(!std.mem.eql(u8, &challenges.items[0], &challenges.items[1]));
+
+    _ = try s.deliver(address(4001), &pathResponse(challenges.items[0]));
+    try testing.expect(s.conn.address_validated);
+    // That ends it.
+    s.server.captureClear();
+    s.server.forceExpireAllTimers();
+    try takeChallenges(&s, address(4001), &challenges);
+    try testing.expectEqual(@as(usize, 2), challenges.items.len);
+    try testing.expect(s.at(address(4001)));
+}
+
+test "validation that fails returns to the last validated address" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const cwnd = s.conn.rec.cc.cwnd;
+    _ = try s.deliver(address(4001), &ping);
+    for (0..2) |_| {
+        s.server.forceExpireAllTimers();
+        try testing.expect(s.at(address(4001)));
+        try testing.expect(s.conn.path_validation_pending);
+    }
+    const last = s.conn.path_challenge_data;
+    s.server.forceExpireAllTimers();
+    try testing.expect(s.at(s.home));
+    try testing.expect(s.conn.address_validated);
+    try testing.expect(!s.conn.path_validation_pending);
+    try testing.expect(!s.conn.closed);
+    try testing.expectEqual(@as(usize, 1), try s.mappedAddresses());
+    // The state of the old path was kept for it.
+    try testing.expectEqual(cwnd, s.conn.rec.cc.cwnd);
+
+    // An answer that comes too late changes nothing.
+    _ = try s.deliver(s.home, &pathResponse(last));
+    try testing.expect(s.at(s.home));
+    // The peer can still move.
+    _ = try s.deliver(address(4001), &ping);
+    try testing.expect(s.at(address(4001)));
+    try testing.expect(s.conn.path_validation_pending);
+}
+
+test "validation that fails without a validated address ends the connection silently" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    s.conn.address_validated = false;
+    _ = try s.deliver(address(4001), &ping);
+    for (0..2) |_| s.server.forceExpireAllTimers();
+    const sent = s.conn.pn_app_tx;
+    // The application holds the connection, so it is closed but not freed.
+    s.server.forceExpireAllTimers();
+    try testing.expect(s.conn.closed);
+    try testing.expectEqual(sent, s.conn.pn_app_tx);
+}
+
+test "a PATH_CHALLENGE that the limit refuses is not an attempt, and validation still ends" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    var challenges: std.ArrayList([8]u8) = .empty;
+    defer challenges.deinit(a);
+    _ = try s.deliver(address(4001), &ping);
+    try takeChallenges(&s, address(4001), &challenges);
+    try testing.expectEqual(@as(u8, 1), s.conn.path_validation_attempts);
+
+    s.conn.bytes_tx_unvalidated = 4 * s.conn.bytes_rx_unvalidated + 3;
+    try testing.expect(s.conn.overAmplification());
+    s.server.forceExpireAllTimers();
+    try testing.expectEqual(@as(usize, 0), s.takeSentTo(address(4001)));
+    try testing.expectEqual(@as(u8, 1), s.conn.path_validation_attempts);
+    try testing.expect(s.conn.path_validation_pending);
+    // The first challenge was sent and can still be answered.
+    try testing.expectEqual(challenges.items[0], s.conn.path_challenge_data);
+
+    s.server.forceExpireAllTimers();
+    s.server.forceExpireAllTimers();
+    try testing.expect(s.at(s.home));
+    try testing.expect(s.conn.address_validated);
+}
+
+test "polling alone ends validation after its time limit" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    // The RTT that a busy host measured could make the PTO many seconds.
+    s.conn.rec.rtt = .{};
+    const start = support.nowMs();
+    _ = try s.deliver(address(4001), &ping);
+    while (s.at(address(4001))) {
+        if (support.nowMs() - start > support.exchange_timeout_ms) return error.ValidationDidNotEnd;
+        try s.pair.pollServer();
+    }
+    try testing.expect(s.at(s.home));
+    // Three times the PTO of a path without RTT samples (§8.2.4), less the
+    // resolution of the two clocks. A slow host only makes it longer.
+    try testing.expect(support.nowMs() - start >= 3 * 999 - 20);
+}
+
+test "a validated address with another IP starts with new congestion and RTT state" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const rec = &s.conn.rec;
+    const usual_cwnd = 10 * rec.cc.mds;
+    rec.cc.cwnd = 77 * rec.cc.mds;
+    try testing.expect(rec.rtt.have_sample);
+    // Sent on the old path, acknowledged on the new one.
+    const old_pn = 1 << 40;
+    try rec.onPacketSent(.Application, old_pn, 1000, true, 1);
+
+    // Only the port changes: the state stays (§9.4).
+    const port_only = SockAddr.ipv4(127, 0, 0, 1, 4001);
+    _ = try s.deliver(port_only, &ping);
+    try s.answerChallenge(port_only);
+    try testing.expect(s.conn.address_validated);
+    try testing.expectEqual(77 * rec.cc.mds, rec.cc.cwnd);
+    try testing.expect(rec.rtt.have_sample);
+
+    // address() is another IP. The state changes with the validation.
+    _ = try s.deliver(address(4001), &ping);
+    try testing.expectEqual(77 * rec.cc.mds, rec.cc.cwnd);
+    try s.answerChallenge(address(4001));
+    try testing.expect(s.conn.address_validated);
+    try testing.expectEqual(usual_cwnd, rec.cc.cwnd);
+    try testing.expectEqual(usual_cwnd, rec.cwndSnapshot());
+    try testing.expect(!rec.rtt.have_sample);
+
+    const now: u64 = @intCast(std.Io.Clock.real.now(testing.io).nanoseconds);
+    const in_flight = rec.cc.bytes_in_flight;
+    _ = rec.onAckReceived(.Application, &.{old_pn}, 0, now);
+    // It leaves the flight, with the packets that are now declared lost.
+    try testing.expect(rec.cc.bytes_in_flight <= in_flight - 1000);
+    try testing.expectEqual(usual_cwnd, rec.cc.cwnd);
+    try testing.expect(!rec.rtt.have_sample);
+    // A packet of the new path counts.
+    try rec.onPacketSent(.Application, old_pn + 1, 1000, true, now);
+    _ = rec.onAckReceived(.Application, &.{old_pn + 1}, 0, now + std.time.ns_per_ms);
+    try testing.expectEqual(usual_cwnd + 1000, rec.cc.cwnd);
+    try testing.expect(rec.rtt.have_sample);
+}
