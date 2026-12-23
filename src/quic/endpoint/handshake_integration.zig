@@ -1413,10 +1413,8 @@ pub fn setupClientTransportParams(
     conn.disable_active_migration_advertised = quic_cfg.disable_active_migration;
 
     // RFC 9000 §18.2: Client MUST include initial_source_connection_id
-    // This is the SCID the client is using (our_scid)
-    if (conn.our_scid.len > 0) {
-        tpp.initial_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
-    }
+    // This is the SCID the client is using (our_scid), also when it is empty.
+    tpp.initial_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
 
     // Encode UDP payload and flow-control limits from local defaults (RFC 9000 §14.1, §4.1, §4.6)
     tpp.max_udp_payload_size = advertisedMaxUdpPayload(quic_cfg);
@@ -1483,7 +1481,7 @@ pub fn setupServerTransportParams(
     // Server MUST send original_destination_connection_id (RFC 9000 §18.2)
     tpp.original_destination_connection_id = conn.peer_initial_dcid.bytes[0..conn.peer_initial_dcid.len];
     tpp.initial_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
-    if (conn.retry_sent and conn.our_scid.len > 0) {
+    if (conn.retry_sent) {
         tpp.retry_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
     }
 

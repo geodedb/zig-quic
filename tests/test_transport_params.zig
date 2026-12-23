@@ -120,6 +120,7 @@ test "RFC 9000 §18.2 - server may omit stateless_reset_token" {
 
     const params: tp.TransportParams = .{
         .initial_source_connection_id = iscid,
+        .original_destination_connection_id = iscid,
         // RFC 9000 section 18.2 makes this token optional for a server.
     };
 
@@ -136,6 +137,7 @@ test "RFC 9000 §7.4.1 - server with Retry requires retry_source_connection_id" 
 
     const params: tp.TransportParams = .{
         .initial_source_connection_id = iscid,
+        .original_destination_connection_id = iscid,
         .stateless_reset_token = .{0x42} ** 16,
         // Missing retry_source_connection_id when retry_sent = true
     };
@@ -154,6 +156,7 @@ test "RFC 9000 §7.4 - server validate success with all required parameters" {
 
     const params: tp.TransportParams = .{
         .initial_source_connection_id = iscid,
+        .original_destination_connection_id = iscid,
         .stateless_reset_token = .{0x42} ** 16,
     };
 
@@ -172,6 +175,7 @@ test "RFC 9000 §7.4 - server validate success with Retry parameters" {
 
     const params: tp.TransportParams = .{
         .initial_source_connection_id = iscid,
+        .original_destination_connection_id = iscid,
         .retry_source_connection_id = rscid,
         .stateless_reset_token = .{0x42} ** 16,
     };
@@ -179,11 +183,10 @@ test "RFC 9000 §7.4 - server validate success with Retry parameters" {
     try params.validate(true, true);
 }
 
-test "RFC 9000 §7.4 - client validate has no required parameters" {
-    const params: tp.TransportParams = .{};
-
-    // Clients don't have required parameters
-    try params.validate(false, false);
+test "RFC 9000 §7.3 - client validate requires initial_source_connection_id" {
+    var iscid = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
+    try std.testing.expectError(error.MissingRequiredParameter, (tp.TransportParams{}).validate(false, false));
+    try (tp.TransportParams{ .initial_source_connection_id = &iscid }).validate(false, false);
 }
 
 // =============================================================================

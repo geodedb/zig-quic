@@ -3219,6 +3219,8 @@ pub fn build(b: *std.Build) void {
     retry_initial_tests.root_module.addImport("quic_packet", quic_packet_mod);
     retry_initial_tests.root_module.addImport("quic_tls", quic_tls_mod);
     retry_initial_tests.root_module.addImport("quic_build_options", build_options_mod);
+    retry_initial_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    retry_initial_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
     const run_retry_initial = b.addRunArtifact(retry_initial_tests);
     b.step("test-retry-initial", "Verify which Retry and Initial packets a connection accepts").dependOn(&run_retry_initial.step);
     if (filter == null) test_step.dependOn(&run_retry_initial.step);

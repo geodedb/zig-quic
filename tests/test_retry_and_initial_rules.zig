@@ -8,6 +8,8 @@
 const std = @import("std");
 const testing = std.testing;
 const packet = @import("quic_packet");
+const tp = @import("quic_transport_params");
+const handshake_integration = @import("handshake_integration");
 const support = @import("peer_auth_support.zig");
 
 const Connection = support.api.Connection;
@@ -564,4 +566,104 @@ test "no packet takes the number of an Initial packet that waits to be sent" {
     try testing.expectEqual(number + 2, s.pn_initial_tx);
     try f.complete();
     try expectDistinctNumbers(&f);
+}
+
+/// Apply `params` to `conn` as its peer's transport parameters.
+fn applyParams(conn: *Connection, params: tp.TransportParams) !void {
+    const encoded = try params.encode(a);
+    defer a.free(encoded);
+    conn.transport_params_applied = false;
+    return conn.applyPeerTransportParameters(encoded);
+}
+
+test "every connection ID parameter is required and compared" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const ids = [_][]const u8{ "initial_source_connection_id", "original_destination_connection_id", "retry_source_connection_id" };
+    for ([_]bool{ false, true }) |retry| {
+        var f: Fixture = undefined;
+        try f.start(id, retry);
+        defer f.pair.stop();
+        try f.complete();
+        const c = f.pair.conn;
+        const s = f.pair.accepted.?;
+        try testing.expectEqual(retry, c.retry_received);
+        for ([_]*Connection{ c, s }) |conn| {
+            // What the peer has sent. The handshake above has accepted it.
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const peer = if (conn == c) s else c;
+            const sent = try tp.TransportParams.decode(arena.allocator(), peer.getLocalTransportParams().?);
+            try applyParams(conn, sent);
+            inline for (ids, 0..) |name, i| {
+                errdefer std.debug.print("{s}, retry: {}, {s}\n", .{ @tagName(conn.role), retry, name });
+                const allowed = i == 0 or (conn == c and (i == 1 or retry));
+                const value = @field(sent, name);
+                try testing.expectEqual(allowed, value != null);
+
+                var params = sent;
+                @field(params, name) = null;
+                if (allowed) try testing.expectError(error.InvalidTransportParams, applyParams(conn, params));
+
+                // Another value, or one where none belongs.
+                var other = [_]u8{0x5a} ** 8;
+                @field(params, name) = &other;
+                try testing.expectError(if (allowed) error.TransportParameterCidMismatch else error.InvalidTransportParams, applyParams(conn, params));
+                @field(params, name) = other[0..0];
+                try testing.expectError(if (allowed) error.TransportParameterCidMismatch else error.InvalidTransportParams, applyParams(conn, params));
+                try testing.expect(!conn.transport_params_applied);
+            }
+        }
+    }
+}
+
+test "a client with an empty connection ID sends it as a parameter" {
+    var allocator = a;
+    var conn: Connection = undefined;
+    conn.init(&allocator, .Client, -1, @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 4433));
+    defer conn.deinit();
+    conn.our_scid = .{};
+    const cfg: @FieldType(Pair, "client_cfg") = .{ .alpn = &support.alpn };
+    try handshake_integration.setupClientTransportParams(&conn, &cfg, a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const sent = try tp.TransportParams.decode(arena.allocator(), conn.getLocalTransportParams().?);
+    try testing.expectEqual(@as(?usize, 0), if (sent.initial_source_connection_id) |cid| cid.len else null);
+}
+
+test "a repeated parameter is refused" {
+    const value = [_]u8{0x01} ** 64;
+    // Every known parameter, max_datagram_frame_size and two unknown ones.
+    for ([_]u6{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x20, 0x1b, 0x3a }) |id| {
+        errdefer std.debug.print("parameter 0x{x}\n", .{id});
+        const len: u6 = switch (id) {
+            0x02 => 16, // stateless_reset_token
+            0x0c => 0, // disable_active_migration
+            0x0d => 41, // preferred_address
+            else => 1,
+        };
+        var one: [66]u8 = undefined;
+        one[0] = id;
+        one[1] = len;
+        @memcpy(one[2..], &value);
+        const param = one[0 .. 2 + @as(usize, len)];
+        // Not next to each other, with a parameter in between.
+        const between: []const u8 = if (id == 0x04) &.{ 0x05, 0x01, 0x01 } else &.{ 0x04, 0x01, 0x01 };
+        const once = try std.mem.concat(a, u8, &.{ param, between });
+        defer a.free(once);
+        const twice = try std.mem.concat(a, u8, &.{ once, param });
+        defer a.free(twice);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        _ = try tp.TransportParams.decode(arena.allocator(), once);
+        try testing.expectError(error.Duplicate, tp.TransportParams.decode(arena.allocator(), twice));
+
+        // The handshake ends with TRANSPORT_PARAMETER_ERROR for this error.
+        var allocator = a;
+        var conn: Connection = undefined;
+        conn.init(&allocator, .Server, -1, @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 4433));
+        defer conn.deinit();
+        try testing.expectError(error.MalformedTransportParams, conn.applyPeerTransportParameters(twice));
+    }
 }

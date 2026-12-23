@@ -476,6 +476,22 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
+        /// RFC 9000 §7.3 (NEWGAP-01): compare the connection IDs in the peer's
+        /// transport parameters with those seen in the packet headers, which
+        /// nothing else authenticates. `validate` has checked that all are there.
+        fn checkPeerConnectionIds(self: *const Connection, peer: *const tparams.TransportParams) error{TransportParameterCidMismatch}!void {
+            const matches = struct {
+                fn matches(sent: ?[]const u8, seen: anytype) bool {
+                    return std.mem.eql(u8, sent orelse return false, seen.bytes[0..seen.len]);
+                }
+            }.matches;
+            if (!matches(peer.initial_source_connection_id, &self.peer_initial_scid)) return error.TransportParameterCidMismatch;
+            if (self.role == .Server) return;
+            if (!matches(peer.original_destination_connection_id, &self.original_dcid)) return error.TransportParameterCidMismatch;
+            // After a Retry, the client sends to the connection ID it names.
+            if (self.retry_received and !matches(peer.retry_source_connection_id, &self.peer_initial_dcid)) return error.TransportParameterCidMismatch;
+        }
+
         /// Decode and apply peer transport parameters (limits, ack_delay_exponent, max_ack_delay, active_connection_id_limit).
         /// On malformed or invalid parameters, returns an error and leaves
         /// `transport_params_applied` false so callers can fail the handshake.
@@ -500,29 +516,8 @@ pub fn bind(comptime Connection: type) type {
 
             if (!peer_is_server and tp_dec.hasServerOnly()) return error.InvalidTransportParams;
 
-            // RFC 9000 §7.3 (NEWGAP-01): authenticate the connection IDs carried
-            // in the peer's transport parameters against the connection IDs
-            // actually observed on the wire. A mismatch is a
-            // TRANSPORT_PARAMETER_ERROR. Without this, the CID-injection defense
-            // the RFC mandates is absent. Checks are gated on the on-wire value
-            // being known so they never false-fail a legitimate handshake.
-            if (tp_dec.initial_source_connection_id) |iscid| {
-                if (self.peer_initial_scid_set) {
-                    const observed = self.peer_initial_scid.bytes[0..self.peer_initial_scid.len];
-                    if (!std.mem.eql(u8, iscid, observed)) return error.TransportParameterCidMismatch;
-                }
-            }
-            // A client also verifies the server's original_destination_connection_id
-            // equals the DCID the client first sent. (The Retry path rederives
-            // CIDs, so restrict this to the non-Retry case we can verify.)
-            if (self.role == .Client and !self.retry_received) {
-                if (tp_dec.original_destination_connection_id) |odcid| {
-                    if (self.original_dcid.len > 0) {
-                        const observed = self.original_dcid.bytes[0..self.original_dcid.len];
-                        if (!std.mem.eql(u8, odcid, observed)) return error.TransportParameterCidMismatch;
-                    }
-                }
-            }
+            // Also a TRANSPORT_PARAMETER_ERROR, which RFC 9000 §7.3 allows.
+            try checkPeerConnectionIds(self, &tp_dec);
 
             // Application threads open streams and write under Connection.mu.
             const io = std.Io.Threaded.global_single_threaded.io();
