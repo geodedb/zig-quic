@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Close with STREAM_STATE_ERROR when the peer names a stream of ours that we did not open, and with STREAM_LIMIT_ERROR for STREAM_DATA_BLOCKED and MAX_STREAM_DATA above the stream limit. The limit is the one we advertised, not credit that was not sent yet.
 - Queue each stream for `acceptStream` once. A stream is queued again only when new data can be read after it was accepted, and leaves the queue when it is released.
 - Close with INTERNAL_ERROR when there is no memory for received stream data or a new stream, instead of acknowledging data that was dropped.
+- Offer a stream that ends without data to the application once, through `acceptStream` or through `readAnyStream`, which returns 0 bytes for it. A stream that is reset before it was offered is released, and the peer is told that our side ended. Both kept their slot of the stream limit for good.
 - `teardownStream` tells the peer to end the stream: STOP_SENDING for a receive side and RESET_STREAM for a send side that has not ended, both sent again after a loss. A torn-down stream of the peer returns its stream credit when its final size arrives. `openStream` fails with `OutOfStreams` while the peer leaves 1024 of our torn-down streams open.
 
 ## [0.1.60] - 2026-12-21

@@ -143,6 +143,8 @@ pub const StreamRx = struct {
     discarded: bool = false,
     /// The stream is in `incoming_stream_queue`.
     queued: bool = false,
+    /// The stream was in `incoming_stream_queue`, now or before.
+    offered: bool = false,
 
     pub fn init() StreamRx {
         return .{
@@ -429,6 +431,12 @@ pub const StreamRx = struct {
         std.mem.copyForwards(Segment, items[0 .. items.len - count], items[count..]);
         self.bufs.items.len -= count;
         releaseSpare(Segment, &self.bufs, alloc, idle_segment_capacity);
+    }
+
+    /// The stream ended without data, and the application has not heard of
+    /// it yet: only the accept queue tells it.
+    pub fn emptyEndPending(self: *const StreamRx) bool {
+        return self.queued and self.fin_off == 0;
     }
 
     /// Check if stream is finished (FIN received and all data delivered).

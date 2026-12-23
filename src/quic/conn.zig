@@ -2508,6 +2508,7 @@ pub const Connection = struct {
     pub const issueNewConnectionIdRotating = methods_c.issueNewConnectionIdRotating;
 
     pub const hasStreamState = methods_retire.hasStreamState;
+    pub const retireResetStream = methods_retire.retireResetStream;
     pub const isStreamRetired = methods_retire.isStreamRetired;
     pub const admitStream = methods_retire.admitStream;
     pub const maybeRetireStream = methods_retire.maybeRetireStream;

@@ -1350,7 +1350,7 @@ pub fn bind(comptime Connection: type) type {
             s.buffered_bytes = 0;
             self.creditDiscarded(s, s.available());
             if (stream_id == 0) self.stream_recv_fin = true;
-            self.maybeRetireStream(stream_id);
+            self.retireResetStream(stream_id);
             self.flushMaxData();
         }
 

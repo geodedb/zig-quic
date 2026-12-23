@@ -557,6 +557,142 @@ test "a stream that the peer does not allow yet is ended once it does" {
     try testing.expect(!server.closed and !pair.conn.closed);
 }
 
+fn endedByServer(pair: *Pair, id: u64) bool {
+    const rx = pair.accepted.?.streams_rx.getPtr(id) orelse return pair.accepted.?.isStreamRetired(id);
+    return rx.fin_off != null;
+}
+
+test "a stream that ends without data is offered once" {
+    try skipUnsupported();
+    const Reader = enum { accept, any };
+    for ([_]bool{ false, true }) |uni| for ([_]Reader{ .accept, .any }) |reader| {
+        errdefer std.debug.print("unidirectional: {}, reader: {}\n", .{ uni, reader });
+        var pair: Pair = undefined;
+        try startPair(&pair);
+        defer pair.stop();
+        const server = pair.accepted.?;
+        var buf: [8]u8 = undefined;
+        for (0..2) |_| {
+            const id = try pair.conn.openStream(!uni);
+            const before = slots(server, uni);
+            try pair.conn.closeStream(id, 0);
+            try pollUntil(&pair, id, endedByServer);
+            try deliver(&pair, pair.conn, server, &.{ stream(id, 0, "", true), stream(id, 0, "", true) });
+            try testing.expectEqual(@as(usize, 1), server.incoming_stream_queue.items.len);
+            switch (reader) {
+                .accept => try testing.expectEqual(id, try server.acceptStream()),
+                .any => {
+                    const got = try server.readAnyStream(&buf);
+                    try testing.expectEqual(id, got.id);
+                    try testing.expectEqual(@as(usize, 0), got.n);
+                },
+            }
+            try testing.expectError(error.WouldBlock, server.acceptStream());
+            try testing.expectError(error.WouldBlock, server.readAnyStream(&buf));
+            // The read reports the end of the stream.
+            try testing.expectEqual(@as(usize, 0), try server.readStream(id, &buf));
+            if (!uni) _ = try server.writeStream(id, "", true);
+            const deadline = nowMs() + support.exchange_timeout_ms;
+            while (!server.isStreamRetired(id)) {
+                if (nowMs() >= deadline) return error.StreamNotReleased;
+                try pair.poll();
+            }
+            try testing.expectEqual(before + 1, slots(server, uni));
+            try testing.expect(!server.hasIncomingStreams());
+        }
+    };
+}
+
+test "an end after the data does not offer the stream again" {
+    try skipUnsupported();
+    var pair: Pair = undefined;
+    try startPair(&pair);
+    defer pair.stop();
+    const server = pair.accepted.?;
+    const id = try pair.conn.openStream(true);
+    try deliver(&pair, pair.conn, server, &.{stream(id, 0, "a", false)});
+    try testing.expectEqual(id, try server.acceptStream());
+    try deliver(&pair, pair.conn, server, &.{stream(id, 1, "", true)});
+    try testing.expect(!server.hasIncomingStreams());
+}
+
+test "a stream reset before it was offered is released on both sides" {
+    try skipUnsupported();
+    const Before = enum { nothing, credit, gap };
+    for ([_]bool{ false, true }) |uni| for (std.enums.values(Before)) |before_reset| {
+        if (uni and before_reset == .credit) continue;
+        errdefer std.debug.print("unidirectional: {}, before the reset: {}\n", .{ uni, before_reset });
+        var pair: Pair = undefined;
+        try startPair(&pair);
+        defer pair.stop();
+        const server = pair.accepted.?;
+        for (0..2) |_| {
+            const id = try pair.conn.openStream(!uni);
+            const before = slots(server, uni);
+            switch (before_reset) {
+                .nothing => {},
+                .credit => try deliver(&pair, pair.conn, server, &.{maxData(id)}),
+                // Data behind a gap cannot be read, so it offers nothing.
+                .gap => {
+                    try deliver(&pair, pair.conn, server, &.{stream(id, 5, "x", false)});
+                    if (id == 0) pair.conn.stream_send_off = 6 else pair.conn.stream_txs.getPtr(id).?.off = 6;
+                },
+            }
+            try pair.conn.resetStream(id, 7);
+            try pollUntil(&pair, id, endedByServer);
+            try testing.expect(!hasState(server, id));
+            try testing.expect(server.isStreamRetired(id));
+            try testing.expect(!server.hasIncomingStreams());
+            try testing.expectEqual(before + 1, slots(server, uni));
+            // The client learns that no answer comes.
+            try pollUntil(&pair, id, retiredByClient);
+        }
+        try testing.expectEqual(server.conn_recv_highest_total, server.conn_consumed_total);
+        try testing.expect(!server.closed and !pair.conn.closed);
+    };
+}
+
+test "a reset leaves a stream alone that the application writes to" {
+    try skipUnsupported();
+    var pair: Pair = undefined;
+    try startPair(&pair);
+    defer pair.stop();
+    const server = pair.accepted.?;
+    const first = try pair.conn.openStream(true);
+    const id = try pair.conn.openStream(true);
+    // Opens the lower stream as well (RFC 9000 §3.2).
+    try deliver(&pair, pair.conn, server, &.{stream(id, 0, "x", false)});
+    _ = try server.writeStream(first, "a", false);
+    try deliver(&pair, pair.conn, server, &.{reset(first)});
+    try testing.expect(!server.isStreamRetired(first));
+    try testing.expectEqual(@as(usize, 1), try server.writeStream(first, "b", true));
+}
+
+test "streams without data do not use up the stream limit" {
+    try skipUnsupported();
+    var pair: Pair = undefined;
+    try startPair(&pair);
+    defer pair.stop();
+    const server = pair.accepted.?;
+    const deadline = nowMs() + 6 * support.exchange_timeout_ms;
+    var opened: usize = 0;
+    while (opened < 3 * stream_limit) {
+        if (nowMs() >= deadline) {
+            std.debug.print("{d} streams\n", .{opened});
+            return error.OutOfStreams;
+        }
+        if (pair.conn.openStream(true)) |id| {
+            opened += 1;
+            if (opened % 2 == 0) try pair.conn.resetStream(id, 0) else try pair.conn.closeStream(id, 0);
+        } else |err| if (err != error.OutOfStreams) return err;
+        try pair.poll();
+        while (server.acceptStream()) |id| {
+            try server.closeStream(id, 0);
+        } else |_| {}
+    }
+    try testing.expect(!server.closed and !pair.conn.closed);
+}
+
 /// Deliver `frames` to a server whose `fail_index`th allocation and all later
 /// ones fail. Returns whether the connection was closed, or null if no
 /// allocation failed.

@@ -1028,12 +1028,16 @@ pub fn bind(comptime Connection: type) type {
 
             // Queue the stream when it has new data to read (not just the
             // first time), unless it waits in the queue already. Empty and
-            // repeated frames bring nothing new.
+            // repeated frames bring nothing new. A stream that ends without
+            // data is queued for its end, or nobody would hear of it.
             const is_peer_initiated = self.isPeerInitiatedStream(stream_id);
             const has_new_data = s.recv_off > readable_to;
+            const ended_unseen = s.fin_off == 0 and !s.offered;
 
-            // Not after acceptNewStream, which returns each stream once.
-            if (is_peer_initiated and has_new_data and !s.queued and !s.accepted) {
+            // Not after acceptNewStream, which returns each stream once, and
+            // not if nobody reads the stream.
+            const wanted = is_peer_initiated and !s.accepted and !s.discarded;
+            if (wanted and (has_new_data or ended_unseen) and !s.queued) {
                 try self.queueIncomingStream(stream_id);
                 logger.debugPrint("[P57-6-QUEUE] Stream {} queued ({} bytes in inbox, {} total in queue)\n", .{ stream_id, s.available(), self.incoming_stream_queue.items.len });
             }

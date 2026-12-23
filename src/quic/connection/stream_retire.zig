@@ -190,7 +190,29 @@ pub fn bind(comptime Connection: type) type {
             if (!self.isPeerInitiatedStream(id) and isUni(id)) return true; // send-only
             if (!self.streams_rx_init) return false;
             const srx = self.streams_rx.getPtr(id) orelse return false;
-            return srx.state.terminal();
+            return srx.state.terminal() and !srx.emptyEndPending();
+        }
+
+        /// Whether the application has not used our send side of `id` yet, if
+        /// there is one. MAX_STREAM_DATA creates send state on its own.
+        fn sendSideUnused(self: *Connection, id: u64) bool {
+            if (self.isPeerInitiatedStream(id) and isUni(id)) return true;
+            const stx = (if (self.stream_txs_init) self.stream_txs.getPtr(id) else null) orelse return true;
+            if (stx.wait != .none) return false;
+            if (id == 0) return self.stream_send_state == .Ready and self.stream_send_off == 0;
+            return stx.state == .Ready;
+        }
+
+        /// The peer reset its stream `id`. Release the state if both
+        /// directions are finished, or if the application never heard of the
+        /// stream: nobody will end our send side then, so the peer is told
+        /// that it ended.
+        pub fn retireResetStream(self: *Connection, id: u64) void {
+            const srx = self.streams_rx.getPtr(id) orelse return;
+            if (!self.isPeerInitiatedStream(id) or srx.offered or !sendSideUnused(self, id)) return maybeRetireStream(self, id);
+            const final_size = self.unendedSendSize(id);
+            releaseStreamState(self, id);
+            self.endStreamAtPeer(.{ .id = id, .final_size = final_size });
         }
 
         /// Release `id`'s state if both directions are finished.

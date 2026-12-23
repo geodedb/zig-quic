@@ -16,7 +16,8 @@ pub fn bind(comptime Connection: type) type {
         const StreamTx = @FieldType(StreamTxMap.KV, "value");
         const StreamRx = @FieldType(StreamRxMap.KV, "value");
 
-        /// Read from any stream that has data, like readStream.
+        /// Read from any stream that has data, like readStream. A stream
+        /// that ended without data is returned once, with `n` 0.
         pub fn readAnyStream(self: *Connection, buf: []u8) !struct { id: u64, n: usize } {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mu.lockUncancelable(io);
@@ -25,6 +26,13 @@ pub fn bind(comptime Connection: type) type {
             var it2 = self.streams_rx.iterator();
             while (it2.next()) |e| {
                 const sid = e.key_ptr.*;
+                if (e.value_ptr.emptyEndPending()) {
+                    // As with accept: report the end once.
+                    e.value_ptr.queued = false;
+                    self.unqueueIncomingStream(sid);
+                    self.maybeRetireStream(sid);
+                    return .{ .id = sid, .n = 0 };
+                }
                 if (e.value_ptr.available() == 0) continue;
                 // Returns credit, and may release the stream: `it2` ends here.
                 return .{ .id = sid, .n = try self.readStreamUnlocked(sid, buf) };
@@ -319,6 +327,7 @@ pub fn bind(comptime Connection: type) type {
             if (rx.queued) return;
             try self.incoming_stream_queue.append(self.allocator.*, stream_id);
             rx.queued = true;
+            rx.offered = true;
 
             // Update highest seen stream ID
             const dir_bit = (stream_id >> 1) & 0x1;
@@ -388,6 +397,8 @@ pub fn bind(comptime Connection: type) type {
 
         /// Accept an incoming peer-initiated stream (non-blocking). Returns a
         /// stream again when data arrived on it after the last time.
+        /// A stream that ended without data is returned too, once; reading it
+        /// reports the end.
         /// GAP-0200: Thread-safe - acquires connection mutex
         pub fn acceptStream(self: *Connection) !u64 {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -402,7 +413,8 @@ pub fn bind(comptime Connection: type) type {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
             defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
             const stream_id = try takeIncomingStream(self);
-            // A queued stream has receive state. The flag goes with it.
+            // A stream that ended without data can be gone already. It does
+            // not come back.
             if (self.streams_rx.getPtr(stream_id)) |rx| rx.accepted = true;
             return stream_id;
         }
@@ -432,6 +444,8 @@ pub fn bind(comptime Connection: type) type {
                     };
                 }
             }
+            // A stream that ended without data waited only for this call.
+            self.maybeRetireStream(stream_id);
 
             return stream_id;
         }
