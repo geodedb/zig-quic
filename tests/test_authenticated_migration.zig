@@ -886,3 +886,54 @@ test "a PATH_CHALLENGE on the path in use gets a non-probing answer" {
     }
     return error.NoPathResponse;
 }
+
+test "a duplicate counts neither for ECN nor for the limit nor as a sign of life" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const ce = 0x03;
+    s.conn.address_validated = false;
+    const pkt = try s.clientPacket(&ping);
+    defer a.free(pkt);
+    const later = try s.clientPacket(&ping);
+    defer a.free(later);
+    const marks = s.conn.ecn_app.ce;
+    const credit = s.conn.bytes_rx_unvalidated;
+    s.server.testInjectWithEcn(s.home, later, ce);
+    // Reordered, not a duplicate.
+    s.server.testInjectWithEcn(s.home, pkt, ce);
+    try testing.expectEqual(marks + 2, s.conn.ecn_app.ce);
+    try testing.expectEqual(credit + pkt.len + later.len, s.conn.bytes_rx_unvalidated);
+
+    s.conn.last_rx_ns = 1;
+    for ([_]SockAddr{ s.home, address(4001) }) |from| {
+        s.server.testInjectWithEcn(from, pkt, ce);
+        s.server.testInjectWithEcn(from, later, ce);
+    }
+    try testing.expectEqual(marks + 2, s.conn.ecn_app.ce);
+    try testing.expectEqual(credit + pkt.len + later.len, s.conn.bytes_rx_unvalidated);
+    try testing.expectEqual(@as(i128, 1), s.conn.last_rx_ns);
+}
+
+test "a Handshake packet that does not authenticate has no ECN count" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const scid = s.conn.our_scid.bytes[0..s.conn.our_scid.len];
+    var pkt: std.ArrayList(u8) = .empty;
+    defer pkt.deinit(a);
+    try pkt.appendSlice(a, &.{ 0xe0, 0, 0, 0, 1, @intCast(scid.len) });
+    try pkt.appendSlice(a, scid);
+    try pkt.appendSlice(a, &(.{ 0, 40 } ++ .{0x5a} ** 40));
+    const failures = s.conn.aead_rx_invalid_count;
+    // The keys are gone after the handshake; any will do.
+    const keys = s.conn.app_rx_keys.?;
+    s.conn.hs_rx_keys = .{ .key = keys.key, .iv = keys.iv, .hp = keys.hp };
+    defer s.conn.hs_rx_keys = null;
+    s.server.testInjectWithEcn(s.home, pkt.items, 0x03);
+    // It reached the connection and was refused there.
+    try testing.expectEqual(failures + 1, s.conn.aead_rx_invalid_count);
+    try testing.expectEqual(@as(u64, 0), s.conn.ecn_handshake.ce);
+}

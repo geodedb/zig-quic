@@ -207,6 +207,16 @@ const PnWindow = struct {
         this.win.set(idx);
     }
 
+    /// Whether `pn` was not received before. A number below the window counts
+    /// as received (RFC 9000 §12.3).
+    fn isNew(this: *const PnWindow, pn: u64) bool {
+        const span: u64 = 256;
+        if (!this.have_any or pn > this.max) return true;
+        if (this.max - pn >= span) return false;
+        const base: u64 = if (this.max + 1 >= span) this.max + 1 - span else 0;
+        return !this.win.isSet(@intCast(pn - base));
+    }
+
     fn buildAckRanges(this: *const PnWindow, out_buf: []frame.AckRange) struct { first_range: u64, ranges_len: usize } {
         if (!this.have_any) return .{ .first_range = 0, .ranges_len = 0 };
         const largest: u64 = this.max;
@@ -1138,6 +1148,10 @@ pub const Connection = struct {
     /// §13.2 for per-space ACK maintenance rules.
     pub fn trackRecvPnHandshake(self: *Connection, pn_full: u64) void {
         self.pn_handshake.track(pn_full);
+    }
+    /// Whether this 1-RTT packet number is received for the first time.
+    pub fn isNewPnApp(self: *const Connection, pn_full: u64) bool {
+        return self.pn_app.isNew(pn_full);
     }
     /// Track a received PN in App space for ACK generation. RFC 9000 §13.2
     /// requires independent ACK state for the Application packet number space.

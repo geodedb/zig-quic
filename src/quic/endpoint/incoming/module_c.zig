@@ -335,16 +335,6 @@ pub fn processShortHeaderResolved(
         timing.decrypt_ns += elapsedTimingNsSince(decrypt_start_ns);
     }
 
-    // Anti-amplification: the packet authenticated above, so credit its bytes
-    // to the unvalidated-address RX budget now (RFC 9000 §8.1). This mirrors the
-    // Initial-packet path, which also credits only after a successful decrypt.
-    // A packet from another address counts for that one, if it moves there.
-    if (!from_new_address) conn.addRxUnvalidated(bytes.len);
-    if (ecn_bits) |e| conn.onEcnMark(.Application, e);
-    // For the dead-connection reaper. Only endpoints that use it pay for
-    // reading the clock.
-    if (ctx.cfg.dead_conn_reap_ms != 0) conn.last_rx_ns = compat.nanoTimestamp();
-
     const dec_res = decrypt_result.decoded;
     const used_next = decrypt_result.used_next;
     const used_prev = decrypt_result.used_prev;
@@ -434,6 +424,19 @@ pub fn processShortHeaderResolved(
     // PHASE 42 PART 20: Capture PN state BEFORE tracking for duplicate/gap detection
     const prev_largest_pn = conn.pn_app.max;
     const had_any_before = conn.pn_app.have_any;
+
+    // The packet authenticated above. Anyone can send a copy of it again, so a
+    // duplicate counts for nothing here.
+    if (conn.isNewPnApp(pn_full)) {
+        // Credit its bytes to the unvalidated-address RX budget (RFC 9000
+        // §8.1), as the Initial-packet path does after a successful decrypt.
+        // A packet from another address counts for that one, if it moves there.
+        if (!from_new_address) conn.addRxUnvalidated(bytes.len);
+        if (ecn_bits) |e| conn.onEcnMark(.Application, e);
+        // For the dead-connection reaper. Only endpoints that use it pay for
+        // reading the clock.
+        if (ctx.cfg.dead_conn_reap_ms != 0) conn.last_rx_ns = compat.nanoTimestamp();
+    }
 
     conn.trackRecvPnApp(pn_full);
 

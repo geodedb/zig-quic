@@ -175,9 +175,6 @@ fn processHandshakeResolvedWithHeader(
     // threads from writing to ANY stream on this connection for the duration of
     // handshake processing, causing stalls under multiplexed load.
 
-    // Record ECN marking if present
-    if (ecn_bits) |e| conn.*.onEcnMark(.Handshake, e);
-
     // Check if we have Handshake RX keys
     const rx_keys = conn.*.hs_rx_keys orelse {
         logger.debugPrint("processHandshake: No Handshake RX keys available for conn={*} role={s}\n", .{ conn, if (conn.*.role == .Client) "Client" else "Server" });
@@ -203,6 +200,7 @@ fn processHandshakeResolvedWithHeader(
         return;
     };
     defer ctx.allocator.free(decrypted.payload);
+    if (ecn_bits) |e| conn.*.onEcnMark(.Handshake, e);
 
     // RFC 9001 §4.9.1:
     // - Server discards Initial keys after successfully processing first Handshake packet.
