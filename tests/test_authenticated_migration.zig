@@ -1009,3 +1009,16 @@ test "a packet is processed once" {
     s.server.testInject(s.home, unseen);
     try testing.expectEqual(@as(usize, 0), s.server.captureLen());
 }
+
+test "a long RTT does not extend validation without bound" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    s.conn.rec.rtt.smoothed_rtt_ns = std.time.ns_per_hour;
+    _ = try s.deliver(address(4001), &ping);
+    try testing.expect(s.conn.path_validation_pending);
+    // The deadline is one PTO after the start and the limit three.
+    const two_ptos = s.conn.path_validation_limit_ns - s.conn.path_validation_deadline_ns;
+    try testing.expectEqual(@as(u64, 2 * 6 * std.time.ns_per_s), two_ptos);
+}

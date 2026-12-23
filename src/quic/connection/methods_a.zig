@@ -1153,13 +1153,19 @@ pub fn bind(comptime Connection: type) type {
         /// 333 ms (RFC 9002 §6.2.2, Appendix A.2).
         const initial_path_pto_ns: u64 = 3 * 333 * std.time.ns_per_ms;
 
+        /// Bound for the same, so that a peer that delays its ACKs, and with
+        /// them the RTT samples, cannot stretch validation at will: the PTO of
+        /// a path with an RTT of two seconds that varies by half of that.
+        const max_path_pto_ns: u64 = 6 * std.time.ns_per_s;
+
         /// Time between two challenges, and a third of the time that
         /// validation may take: the larger of the current PTO and the PTO of
         /// a new path (RFC 9000 §8.2.4). It is not shorter than the time to
         /// the first retransmission of an Initial packet (§8.2.1). Without
         /// the PTO backoff, which describes the path that the peer left.
         fn pathValidationPtoNs(self: *const Connection) u64 {
-            return @max(initial_path_pto_ns, self.rec.rtt.computePtoNsWithBackoff(0, self.rec.timer_granularity_ns));
+            const current = self.rec.rtt.computePtoNsWithBackoff(0, self.rec.timer_granularity_ns);
+            return std.math.clamp(current, initial_path_pto_ns, max_path_pto_ns);
         }
 
         fn addNsSaturating(a: u64, b: u64) u64 {
