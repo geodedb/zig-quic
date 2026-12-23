@@ -81,8 +81,12 @@ const Fixture = struct {
 
     /// Give the client a Retry whose integrity tag is valid.
     fn injectRetry(self: *Fixture, scid: []const u8, token: []const u8) !void {
+        return self.injectRetryVersion(self.pair.conn.version, scid, token);
+    }
+
+    fn injectRetryVersion(self: *Fixture, version: u32, scid: []const u8, token: []const u8) !void {
         const c = self.pair.conn;
-        const bytes = try packet.encodeRetry(a, c.version, c.our_scid.bytes[0..c.our_scid.len], scid, c.original_dcid.bytes[0..c.original_dcid.len], token);
+        const bytes = try packet.encodeRetry(a, version, c.our_scid.bytes[0..c.our_scid.len], scid, c.original_dcid.bytes[0..c.original_dcid.len], token);
         defer a.free(bytes);
         self.pair.client.testInject(c.peer, bytes);
     }
@@ -157,15 +161,25 @@ fn lateRetry(id: support.Identity, stage: Stage) !void {
     try f.complete();
 }
 
+const ping = [_]u8{0x01} ++ [_]u8{0} ** 1100;
+
 /// Give one endpoint an Initial packet as an observer of the client's first
 /// packet can build it. `scid` replaces the sender's connection ID.
-fn injectInitial(f: *Fixture, to: enum { client, server }, payload: []const u8, pn: u32, scid: ?[]const u8) !void {
+fn injectInitial(f: *Fixture, to: Side, payload: []const u8, pn: u32, scid: ?[]const u8) !void {
+    return injectProtected(f, to, payload, pn, scid, f.pair.conn.version, true);
+}
+
+const Side = enum { client, server };
+
+/// `readable` tells whether the packet decrypts.
+fn injectProtected(f: *Fixture, to: Side, payload: []const u8, pn: u32, scid: ?[]const u8, version: u32, readable: bool) !void {
     const c = f.pair.conn;
     const odcid = c.original_dcid.bytes[0..c.original_dcid.len];
     const client_scid = c.our_scid.bytes[0..c.our_scid.len];
     const server_scid: []const u8 = if (f.pair.accepted) |s| s.our_scid.bytes[0..s.our_scid.len] else &other_cid;
-    const keys = packet.initialAeadKeys(false, to == .client, odcid).tx;
-    const bytes = try packet.encodeInitialProtected(a, c.version, if (to == .client) client_scid else odcid, scid orelse if (to == .client) server_scid else client_scid, "", pn, 4, payload, keys);
+    const both = packet.initialAeadKeys(version == packet.QUIC_V2, to == .client, odcid);
+    const keys = if (readable) both.tx else both.rx;
+    const bytes = try packet.encodeInitialProtected(a, version, if (to == .client) client_scid else odcid, scid orelse if (to == .client) server_scid else client_scid, "", pn, 4, payload, keys);
     defer a.free(bytes);
     if (to == .client) f.pair.client.testInject(c.peer, bytes) else {
         const from = if (f.pair.accepted) |s| s.peer else @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, support.api.getPort(&f.pair.client));
@@ -283,15 +297,44 @@ test "without memory a Retry has no effect and the handshake continues" {
     try testing.expect(applied_without_memory > 0);
 }
 
-/// Gives the client a Retry on another thread.
+/// Gives the client a packet on another thread.
 const Injector = struct {
     f: *Fixture,
+    kind: enum { retry, close } = .retry,
     done: std.atomic.Value(bool) = .init(false),
     result: anyerror!void = {},
 
     fn run(self: *Injector) void {
-        self.result = self.f.injectRetry(&other_cid, "token");
+        self.result = switch (self.kind) {
+            .retry => self.f.injectRetry(&other_cid, "token"),
+            .close => injectInitial(self.f, .client, &refused_close, 0, null),
+        };
         self.done.store(true, .release);
+    }
+
+    /// Run it while this thread holds Connection.mu, and check that it waits.
+    fn runLocked(self: *Injector) !void {
+        const c = self.f.pair.conn;
+        const before = ClientState.of(c);
+        c.mu.lockUncancelable(io);
+        const thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
+            c.mu.unlock(io);
+            return err;
+        };
+        defer thread.join();
+        defer c.mu.unlock(io);
+        const deadline = nowMs() + wait_ms;
+        while (!self.done.load(.acquire) and c.mu.state.load(.acquire) != .contended) {
+            if (nowMs() > deadline) return error.NeverWaited;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        if (self.done.load(.acquire)) return error.DidNotWait;
+        // Whoever waits for Connection.mu must have tls_context_mu already,
+        // if it needs that one too (see Connection.mu).
+        if (self.kind == .retry) try testing.expect(c.tls_context_mu.state.load(.acquire) != .unlocked);
+        try testing.expect(!c.closed and c.peer_close_code == null);
+        // A close comes in an authentic packet, whose keys are kept already.
+        if (self.kind == .retry) try testing.expectEqual(before, ClientState.of(c));
     }
 };
 
@@ -306,23 +349,7 @@ test "a Retry changes the send keys only under the connection lock" {
     // Stand in for keys that an application thread has just checked.
     c.app_tx_keys = .{ .key = @splat(1), .iv = @splat(2), .hp = @splat(3) };
     var injector: Injector = .{ .f = &f };
-    {
-        c.mu.lockUncancelable(io);
-        const thread = std.Thread.spawn(.{}, Injector.run, .{&injector}) catch |err| {
-            c.mu.unlock(io);
-            return err;
-        };
-        defer thread.join();
-        defer c.mu.unlock(io);
-        const deadline = nowMs() + wait_ms;
-        while (!injector.done.load(.acquire) and c.mu.state.load(.acquire) != .contended) {
-            try testing.expect(nowMs() < deadline);
-            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
-        }
-        try testing.expect(!injector.done.load(.acquire));
-        try testing.expect(c.app_tx_keys != null);
-        try testing.expect(!c.retry_received);
-    }
+    try injector.runLocked();
     try injector.result;
     try testing.expect(c.retry_received);
     try testing.expect(c.app_tx_keys == null);
@@ -518,7 +545,6 @@ test "the server's connection ID comes from the packet with the ServerHello" {
     try support.skipUnsupported();
     const id = try support.Identity.create();
     defer id.deinit();
-    const ping = [_]u8{0x01} ++ [_]u8{0} ** 1100;
     for ([_]enum { unreadable, valid }{ .unreadable, .valid }) |kind| {
         errdefer std.debug.print("{s}\n", .{@tagName(kind)});
         var f: Fixture = undefined;
@@ -766,4 +792,130 @@ test "a resend that an ACK causes stays within the congestion window" {
     try testing.expectEqual(@as(usize, 1), acked.len);
     try testing.expectEqual(@as(u64, 0), acked[0].start);
     try testing.expectEqual(@as(u64, data.len), acked[0].end);
+}
+
+test "a Retry with the client's own destination ID or another version is ignored" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var f: Fixture = undefined;
+    try f.start(id, true);
+    defer f.pair.stop();
+    const c = f.pair.conn;
+    const before = ClientState.of(c);
+    try f.injectRetry(c.original_dcid.bytes[0..c.original_dcid.len], "token");
+    try testing.expectEqual(before, ClientState.of(c));
+    try f.injectRetryVersion(packet.QUIC_V2, &other_cid, "token");
+    try testing.expectEqual(before, ClientState.of(c));
+    try testing.expectEqual(packet.QUIC_V1, c.version);
+    try testing.expectEqual(@as(u32, 2), c.retry_reject_invalid);
+    // The genuine one still counts.
+    try f.complete();
+    try testing.expectEqual(@as(u32, 1), c.retry_apply_count);
+}
+
+test "Initial keys come only from an authentic packet of the connection's version" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var f: Fixture = undefined;
+    try f.start(id, false);
+    defer f.pair.stop();
+    const c = f.pair.conn;
+    const cases = [_]struct { version: u32, readable: bool }{
+        .{ .version = packet.QUIC_V1, .readable = false },
+        .{ .version = packet.QUIC_V2, .readable = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("version 0x{x}\n", .{case.version});
+        try injectProtected(&f, .client, &ping, 0, null, case.version, case.readable);
+        try testing.expect(c.initial_rx_keys == null and c.initial_tx_keys == null);
+        try testing.expect(!c.pn_initial.have_any);
+    }
+    try f.complete();
+}
+
+test "a client whose TLS refuses the ServerHello ends with an error" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    for ([_]bool{ false, true }) |buffered| {
+        errdefer std.debug.print("buffered: {}\n", .{buffered});
+        var f: Fixture = undefined;
+        try f.start(id, false);
+        defer f.pair.stop();
+        const c = f.pair.conn;
+        // A ServerHello whose body is shorter than its fixed fields.
+        const hello = [_]u8{ 0x02, 0x00, 0x00, 0x04, 0x03, 0x03, 0x00, 0x00 };
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(a);
+        if (buffered) {
+            try support.appendCrypto(&payload, 1, hello[1..]);
+            try support.appendCrypto(&payload, 0, hello[0..1]);
+        } else try support.appendCrypto(&payload, 0, &hello);
+        try payload.appendNTimes(a, 0, 1100);
+        try testing.expect(support.api.handshakeError(c) == null);
+        try injectInitial(&f, .client, payload.items, 0, null);
+        try testing.expect(support.api.isDrained(c));
+        try testing.expect(support.api.handshakeError(c) != null);
+        try testing.expect(!c.pn_initial.have_any);
+    }
+}
+
+test "a connection closes on an Initial packet only under the connection lock" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var f: Fixture = undefined;
+    try f.start(id, false);
+    defer f.pair.stop();
+    var injector: Injector = .{ .f = &f, .kind = .close };
+    try injector.runLocked();
+    try injector.result;
+    try testing.expect(support.api.isDrained(f.pair.conn));
+    try testing.expectEqual(@as(?u64, 0x02), support.api.peerCloseCode(f.pair.conn));
+}
+
+test "a server takes the client's connection ID and version from the ClientHello it accepts" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const malformed = [_]u8{0x1e} ++ [_]u8{0} ** 1100; // HANDSHAKE_DONE
+    const cases = [_]struct { name: []const u8, payload: []const u8, version: u32 = packet.QUIC_V1, readable: bool = true }{
+        .{ .name = "does not decrypt", .payload = &ping, .readable = false },
+        .{ .name = "malformed", .payload = &malformed },
+        .{ .name = "malformed, version 2", .payload = &malformed, .version = packet.QUIC_V2 },
+        .{ .name = "PING", .payload = &ping },
+        .{ .name = "PING, version 2", .payload = &ping, .version = packet.QUIC_V2 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var f: Fixture = undefined;
+        try f.start(id, false);
+        defer f.pair.stop();
+        const c = f.pair.conn;
+        // Before the server has read the ClientHello.
+        try injectProtected(&f, .server, case.payload, 40, &other_cid, case.version, case.readable);
+        try f.complete();
+        const s = f.pair.accepted.?;
+        try testing.expectEqual(packet.QUIC_V1, s.version);
+        try testing.expectEqualSlices(u8, c.our_scid.bytes[0..c.our_scid.len], s.peer_initial_scid.bytes[0..s.peer_initial_scid.len]);
+    }
+}
+
+test "a server that has accepted the ClientHello ignores another source connection ID" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var f: Fixture = undefined;
+    try f.start(id, false);
+    defer f.pair.stop();
+    const s = try f.serverFlight();
+    const before = s.pn_initial.max;
+    try injectInitial(&f, .server, &ping, 40, &other_cid);
+    try testing.expectEqual(before, s.pn_initial.max);
+    // The same packet with the client's own ID counts.
+    try injectInitial(&f, .server, &ping, 40, null);
+    try testing.expectEqual(@as(u64, 40), s.pn_initial.max);
+    try f.complete();
 }

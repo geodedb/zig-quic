@@ -600,6 +600,10 @@ pub const Connection = struct {
     /// Installing packet protection keys from a TLS secret failed. TLS has
     /// consumed the message by then, so the handshake cannot continue.
     key_install_error: ?anyerror = null,
+    /// TLS, or what QUIC does with its results, has failed for good: the
+    /// handshake cannot continue. Unlike `last_handshake_error`, not set for
+    /// input that QUIC refuses before TLS sees it.
+    handshake_failed: bool = false,
     /// Code of the CONNECTION_CLOSE with which the peer ended the handshake.
     peer_close_code: ?u64 = null,
     /// Deferred handshake output. A client sets it while its Finished waits in
@@ -865,6 +869,8 @@ pub const Connection = struct {
     retry_reject_integrity: u32 = 0,
     retry_reject_post_handshake: u32 = 0,
     retry_reject_duplicate: u32 = 0,
+    /// Own destination connection ID, or another version.
+    retry_reject_invalid: u32 = 0,
     // Simple path validation & tokens
     /// PATH_CHALLENGE validation state per RFC 9000 §9; true until a matching
     /// PATH_RESPONSE arrives for the outstanding challenge data.
@@ -1390,6 +1396,7 @@ pub const Connection = struct {
         self.pending_hs_send = false;
         self.last_handshake_error = null;
         self.key_install_error = null;
+        self.handshake_failed = false;
         self.peer_close_code = null;
         self.session_ticket_sent = false;
         self.zero_rtt_keys = null;
@@ -1454,6 +1461,7 @@ pub const Connection = struct {
         self.retry_reject_integrity = 0;
         self.retry_reject_post_handshake = 0;
         self.retry_reject_duplicate = 0;
+        self.retry_reject_invalid = 0;
         // Initialize crypto offsets
         self.crypto_tx_off_initial = 0;
         self.crypto_tx_off_handshake = 0;

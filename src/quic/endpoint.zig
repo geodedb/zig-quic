@@ -2705,6 +2705,13 @@ pub const Endpoint = struct {
             return;
         }
 
+        // RFC 9000 §17.2.5.1: the server must choose another connection ID than
+        // the client did. §17.2.5.2: a Retry does not change the version.
+        if (version != c.version or std.mem.eql(u8, scid, current)) {
+            c.retry_reject_invalid +%= 1;
+            return;
+        }
+
         // Everything that can fail comes first: without memory the Retry has
         // no effect, and the server repeats it when the client probes.
         var restart = self.prepareRetry(c, token_bytes) catch |err| {
@@ -2728,8 +2735,11 @@ pub const Endpoint = struct {
     /// Take over what prepareRetry built. Nothing here can fail. The caller
     /// holds endpoint_rx_serial_mu. Application threads read the send keys
     /// under Connection.mu, so the state changes under it as well.
+    /// tls_context_mu comes before Connection.mu, see there.
     fn restartWithRetry(c: *conn_mod.Connection, restart: *const client_mod.RetryRestart, version: u32, scid: []const u8) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        c.tls_context_mu.lockUncancelable(io);
+        defer c.tls_context_mu.unlock(io);
         c.lockForEndpoint();
         defer c.mu.unlock(io);
 
@@ -2764,8 +2774,6 @@ pub const Endpoint = struct {
         c.crypto_buffer_initial.clear(c.allocator.*);
         c.resetCryptoOrder();
 
-        c.tls_context_mu.lockUncancelable(io);
-        defer c.tls_context_mu.unlock(io);
         const tls_ctx = c.tls_context.?; // prepareRetry checked it
         tls_ctx.deinit();
         tls_ctx.* = restart.tls;

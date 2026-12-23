@@ -556,10 +556,14 @@ pub fn bind(comptime Connection: type) type {
                 .client_cert_requested = tls_ctx.config.request_client_cert,
                 .hello_retry_sent = tls_ctx.hrr_sent,
             }, hs);
-            try tls_ctx.processCrypto(switch (space) {
+            tls_ctx.processCrypto(switch (space) {
                 .Initial => .Initial,
                 .Handshake => .Handshake,
-            }, hs);
+            }, hs) catch |err| {
+                // Every TLS error is final. The refusals above are not.
+                self.handshake_failed = true;
+                return err;
+            };
             guard.* = checked;
             cryptoRxOffset(self, space).* += hs.len;
         }
@@ -568,7 +572,8 @@ pub fn bind(comptime Connection: type) type {
         /// derive keys when secrets become available. The packet number space
         /// that carried the bytes is their encryption level (RFC 9001 §4.1.3).
         ///
-        /// An error means that the peer's handshake cannot continue. Failures
+        /// An error means that these bytes were refused; handshake_failed
+        /// tells whether the handshake can still continue. Failures
         /// to send our own messages are not returned: they set
         /// pending_hs_send, and the endpoint poll loop deals with them.
         pub fn pushCrypto(self: *Connection, space: CryptoSpace, hs: []const u8) !void {
@@ -623,7 +628,10 @@ pub fn bind(comptime Connection: type) type {
                 return err;
             };
 
-            if (self.key_install_error) |err| return err;
+            if (self.key_install_error) |err| {
+                self.handshake_failed = true;
+                return err;
+            }
 
             // Phase 24 FIX: Poll for client's Finished message after processing server's Finished
             // The server has separate code in handshake_integration.zig that sends its messages.
@@ -697,7 +705,10 @@ pub fn bind(comptime Connection: type) type {
             // Before HANDSHAKE_DONE: the peer's limits must hold for 1-RTT.
             if (tls_ctx.peer_quic_transport_parameters) |peer_tp_bytes| {
                 self.acceptPeerTransportParameters(peer_tp_bytes) catch |err| {
-                    if (err != error.OutOfMemory) return err;
+                    if (err != error.OutOfMemory) {
+                        self.handshake_failed = true;
+                        return err;
+                    }
                     // Ours to retry, at the latest before the peer's Finished
                     // is accepted (onPeerFinished).
                     logger.warn("peer transport parameters deferred: {s}", .{@errorName(err)});
@@ -764,7 +775,7 @@ pub fn bind(comptime Connection: type) type {
             try self.pushCrypto(space, data[@intCast(consumed)..]);
 
             drainCrypto(self, allocator, space) catch |err| {
-                if (space == .Handshake) return err;
+                if (space == .Handshake or self.handshake_failed) return err;
                 // Anyone who saw the first Initial can forge fragments. This
                 // frame itself was good: drop only what was buffered.
                 logger.debugPrint("Buffered Initial CRYPTO refused: {}\n", .{err});

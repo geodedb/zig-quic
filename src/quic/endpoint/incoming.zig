@@ -642,27 +642,55 @@ pub fn processInitial(
     processInitialResolved(ctx, peer, bytes, version, header, token_bytes, conn);
 }
 
-/// Take the server's connection ID from an Initial packet that passed every
-/// check. Returns whether the packet may be processed.
+/// Take the peer's connection ID, and on a server the version, from an Initial
+/// packet that passed every check. Returns whether the packet may be processed.
 ///
 /// Keep peer_initial_dcid unchanged: it tracks the client's current Initial
 /// destination CID and is used for Initial key derivation (RFC 9001 §5.2).
 ///
-/// Anyone who saw the first Initial can build such a packet, so its connection
-/// ID counts only until another packet brings the ServerHello that TLS
-/// accepts. From then on, RFC 9000 §7.2 applies: a packet with a different
-/// source connection ID is discarded.
-fn adoptServerCid(conn: *conn_mod.Connection, scid: []const u8) bool {
+/// Anyone who saw the first Initial can build such a packet, so these values
+/// count only until another packet brings the hello message that TLS accepts.
+/// From then on, RFC 9000 §7.2 applies: a packet with a different source
+/// connection ID is discarded.
+///
+/// This does not make the handshake safe from such an observer. A valid packet
+/// with a huge packet number, with a hello message that TLS refuses, or with an
+/// ACK for a flight that was lost can still stall or end it. QUIC accepts that
+/// (RFC 9000 §21.2).
+fn adoptPeerCid(conn: *conn_mod.Connection, scid: []const u8, version: u32) bool {
     if (scid.len > conn.peer_initial_scid.bytes.len) return false;
-    if (conn.peer_initial_scid_set) {
-        if (std.mem.eql(u8, scid, conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len])) return true;
-        if (conn.hs_rx_keys != null) return false;
+    if (conn.hs_rx_keys != null and conn.peer_initial_scid_set) {
+        return std.mem.eql(u8, scid, conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len]);
     }
     conn.peer_initial_scid.len = @intCast(scid.len);
     @memcpy(conn.peer_initial_scid.bytes[0..scid.len], scid);
     conn.peer_initial_scid_set = true;
     conn.expected_rx_dcid_len = null;
+    if (version != conn.version) {
+        // Only a server gets here, see versionAllowed.
+        conn.version = version;
+        conn.version_v2 = (version == packet.QUIC_V2);
+        conn.initial_version = version;
+        conn.initial_rx_keys = null;
+        conn.initial_tx_keys = null;
+    }
     return true;
+}
+
+/// The client chose the version. A server learns it from the ClientHello that
+/// TLS accepts: what created the connection may be another packet.
+fn versionAllowed(conn: *const conn_mod.Connection, version: u32) bool {
+    return version == conn.version or (conn.role == .Server and conn.hs_rx_keys == null);
+}
+
+/// End a connection because of an Initial packet. Caller holds
+/// endpoint_rx_serial_mu, but not Connection.mu.
+fn closeOnInitial(conn: *conn_mod.Connection, err: anyerror, peer_code: ?u64) void {
+    conn.lockForEndpoint();
+    defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    conn.peer_close_code = peer_code;
+    conn.last_handshake_error = err;
+    conn.markClosed();
 }
 
 /// Check every frame of an Initial packet before any of them takes effect.
@@ -707,6 +735,7 @@ pub fn processInitialResolved(
         logger.debugPrint("processInitial: Initial keys already dropped for conn={*}; discarding packet\n", .{conn});
         return;
     }
+    if (!versionAllowed(conn, version)) return;
 
     // Address validation via token (RFC 9000 §8.1.4)
     if (conn.role == .Server and !conn.address_validated and token_bytes.len > 0) {
@@ -804,24 +833,6 @@ pub fn processInitialResolved(
     // Derive Initial keys for this connection
     const keys_result = deriveInitialKeys(conn, header.dcid, version);
 
-    // Store Initial keys in connection if not already set
-    if (conn.initial_rx_keys == null) {
-        conn.initial_rx_keys = packet.InitialKeys{
-            .key = keys_result.rx_keys.key,
-            .iv = keys_result.rx_keys.iv,
-            .hp = keys_result.rx_keys.hp,
-        };
-
-        logger.debugPrint("[Server RX] Initial keys derived (dcid len={})\n", .{header.dcid.len});
-    }
-    if (conn.initial_tx_keys == null) {
-        conn.initial_tx_keys = packet.InitialKeys{
-            .key = keys_result.tx_keys.key,
-            .iv = keys_result.tx_keys.iv,
-            .hp = keys_result.tx_keys.hp,
-        };
-    }
-
     // Decrypt Initial packet
     // RFC 9000 §12.3: expected_pn is largest received in this packet number
     // space plus one (or zero when no packet was received yet).
@@ -850,13 +861,24 @@ pub fn processInitialResolved(
         conn.addRxUnvalidated(bytes.len);
     }
 
-    // A packet that is dropped here was not processed: it is not acknowledged
-    // and not recorded (RFC 9000 §13.1).
+    // A packet that is dropped here was not processed: no frame takes effect,
+    // and it is not acknowledged and not recorded (RFC 9000 §13.1).
     checkInitialFrames(conn, decrypted.payload) catch |err| {
         logger.debugPrint("processInitial: dropping a malformed packet: {}\n", .{err});
         return;
     };
-    if (conn.role == .Client and !adoptServerCid(conn, header.scid)) return;
+    if (!adoptPeerCid(conn, header.scid, version)) return;
+    // The packet is authentic, so its keys are the connection's.
+    if (conn.initial_rx_keys == null) conn.initial_rx_keys = .{
+        .key = keys_result.rx_keys.key,
+        .iv = keys_result.rx_keys.iv,
+        .hp = keys_result.rx_keys.hp,
+    };
+    if (conn.initial_tx_keys == null) conn.initial_tx_keys = .{
+        .key = keys_result.tx_keys.key,
+        .iv = keys_result.tx_keys.iv,
+        .hp = keys_result.tx_keys.hp,
+    };
 
     // Parse frames from decrypted payload
     var offset: usize = 0;
@@ -892,10 +914,19 @@ pub fn processInitialResolved(
                     cr.offset,
                     cr.data,
                 ) catch |err| {
-                    // Anyone who saw the first Initial can forge this packet
-                    // (RFC 9001 §5.2), so it must not end the connection:
-                    // drop it, without acknowledging it.
-                    logger.debugPrint("processInitial: handleInitialCrypto error, dropping the packet: {}\n", .{err});
+                    logger.debugPrint("processInitial: handleInitialCrypto error: {}\n", .{err});
+                    if (conn.role == .Client and conn.handshake_failed) {
+                        // TLS has ended, and no later packet can revive it.
+                        // Tell the application instead of letting it wait.
+                        closeOnInitial(conn, err, null);
+                        return;
+                    }
+                    // TLS has not seen the data, or this is a server, whose
+                    // idle timeout ends the connection. Anyone who saw the first
+                    // Initial can forge this packet (RFC 9001 §5.2), so it must
+                    // not end the connection: go no further, and do not
+                    // acknowledge it. Frames in front of this one keep their
+                    // effect; each of them could have come alone.
                     conn.last_handshake_error = err;
                     return;
                 };
@@ -932,9 +963,7 @@ pub fn processInitialResolved(
                 // The server refused our ClientHello and has no other keys to
                 // say so (RFC 9000 §10.2.3). Once there are Handshake keys, it
                 // uses those, and this packet may be forged.
-                conn.peer_close_code = close.error_code;
-                conn.last_handshake_error = error.ConnectionClosedByPeer;
-                conn.markClosed();
+                closeOnInitial(conn, error.ConnectionClosedByPeer, close.error_code);
                 return;
             },
             else => unreachable, // refused by checkInitialFrames
