@@ -404,8 +404,18 @@ pub fn openUni(conn: *Connection) !QuicStreamId {
 ///
 /// Stream acceptance honours the MAX_STREAMS flow control described in RFC 9000
 /// §4.7; if the peer exhausts credit the underlying connection will block.
+///
+/// This returns a stream again each time more data has arrived on it. Look the
+/// id up before you start work for it, or use `acceptNewStream`.
 pub fn acceptStream(conn: *Connection) !QuicStreamId {
     return conn.acceptStream();
+}
+
+/// As `acceptStream`, but return each stream once, also when several threads
+/// accept. More data on a stream that this returned does not show in
+/// `hasIncomingStreams` or `acceptStream` either: read the stream to find it.
+pub fn acceptNewStream(conn: *Connection) !QuicStreamId {
+    return conn.acceptNewStream();
 }
 
 /// Report whether any streams are waiting to be accepted.
@@ -446,15 +456,22 @@ pub const StreamRead = conn_mod.StreamRead;
 /// As `readStream`, but tell the end of a stream from a reset.
 ///
 /// `fin` is true once the peer finished the stream and all of its data has
-/// been read, which can be together with the last bytes. `error.StreamReset`:
-/// the peer reset the stream (RFC 9000 §3.2), so data is missing; what
-/// arrived before may be dropped unread. It is returned again on each call,
-/// also after the connection released the stream. `error.WouldBlock`: nothing
-/// has arrived.
+/// been read, which can be together with the last bytes. Stop there.
 ///
-/// Stop at `fin` instead of reading once more: after more than
-/// `max_remembered_resets` resets on a connection, an old stream that ended
-/// long ago can be reported as reset.
+/// - `error.StreamReset`: the peer reset the stream (RFC 9000 §3.2), so data
+///   is missing; what arrived before may be dropped unread.
+/// - `error.StreamEndUnknown`: the stream is over and there is no more data,
+///   but the connection does not know any more whether the peer finished or
+///   reset it. Treat the data as incomplete.
+/// - `error.WouldBlock`: nothing has arrived.
+///
+/// The connection releases a stream that ended in both directions, also before
+/// the application has asked for the end. After that it remembers the last
+/// 1024 resets, and as many normal ends that no call has reported. So
+/// `error.StreamEndUnknown` needs more than 1024 resets on the connection, or a
+/// reset for which there was no memory, and a stream that is not newer than one
+/// of the forgotten ones. A stream that ended normally never gives
+/// `error.StreamReset`, and one that the peer reset never gives `fin`.
 pub fn readStreamResult(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !StreamRead {
     return conn.readStreamResult(stream_id, buffer);
 }

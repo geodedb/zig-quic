@@ -366,12 +366,39 @@ pub fn bind(comptime Connection: type) type {
         // used out of order results in all streams of that type with lower-
         // numbered stream IDs also being opened.
 
-        /// Accept an incoming peer-initiated stream (non-blocking)
+        /// Accept an incoming peer-initiated stream (non-blocking). Returns a
+        /// stream again each time more data has arrived on it.
         /// GAP-0200: Thread-safe - acquires connection mutex
         pub fn acceptStream(self: *Connection) !u64 {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
             defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            return takeIncomingStream(self);
+        }
 
+        /// As acceptStream, but return each stream once, also when several
+        /// threads call this. From then on acceptStream does not return the
+        /// stream either.
+        pub fn acceptNewStream(self: *Connection) !u64 {
+            self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            const stream_id = try takeIncomingStream(self);
+            // The flag goes when the stream is retired, and a retired stream
+            // is not accepted.
+            ensureStreamRx(self, stream_id).accepted = true;
+            // Data that arrived before this call may have queued it repeatedly.
+            const queue = &self.incoming_stream_queue;
+            var kept: usize = 0;
+            for (queue.items) |id| {
+                if (id == stream_id) continue;
+                queue.items[kept] = id;
+                kept += 1;
+            }
+            queue.shrinkRetainingCapacity(kept);
+            return stream_id;
+        }
+
+        /// Caller holds `mu`.
+        fn takeIncomingStream(self: *Connection) !u64 {
             if (self.incoming_stream_queue.items.len == 0) {
                 return error.WouldBlock;
             }

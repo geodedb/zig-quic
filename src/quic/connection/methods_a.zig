@@ -1028,7 +1028,8 @@ pub fn bind(comptime Connection: type) type {
             const is_peer_initiated = self.isPeerInitiatedStream(stream_id);
             const has_data_now = (s.available() > 0);
 
-            if (is_peer_initiated and has_data_now) {
+            // Not after acceptNewStream, which returns each stream once.
+            if (is_peer_initiated and has_data_now and !s.accepted) {
                 try self.queueIncomingStream(stream_id);
                 logger.debugPrint("[P57-6-QUEUE] Stream {} queued ({} bytes in inbox, {} total in queue)\n", .{ stream_id, s.available(), self.incoming_stream_queue.items.len });
             }

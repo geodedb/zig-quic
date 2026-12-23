@@ -990,15 +990,25 @@ pub fn bind(comptime Connection: type) type {
             return self.readStreamUnlocked(id, buf);
         }
 
-        /// As readStream, but tell a reset from the end of the stream:
-        /// `error.StreamReset` where readStream returns 0 for both.
+        /// As readStream, but tell how the stream ended: `error.StreamReset`
+        /// or `error.StreamEndUnknown` where readStream returns 0.
         pub fn readStreamResult(self: *Connection, id: u64, buf: []u8) !stream_mod.StreamRead {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
             defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            const n = try self.readStreamUnlocked(id, buf);
-            if (n == 0 and self.isStreamReset(id)) return error.StreamReset;
-            const unread = if (self.streams_rx.getPtr(id)) |rx| rx.available() else 0;
-            return .{ .len = n, .fin = unread == 0 and self.isStreamFinished(id) and !self.isStreamReset(id) };
+            const rx = (if (self.streams_rx_init) self.streams_rx.getPtr(id) else null) orelse {
+                const n = try self.readStreamUnlocked(id, buf);
+                return switch (self.retiredStreamEnd(id)) {
+                    .finished => .{ .len = n, .fin = true },
+                    .reset => error.StreamReset,
+                    .unknown => error.StreamEndUnknown,
+                };
+            };
+            // Before the read: it may release the state of the stream.
+            const reset = rx.state == .ResetRead;
+            if (reset and rx.available() == 0) return error.StreamReset;
+            const fin = !reset and rx.isFinished() and rx.available() <= buf.len;
+            if (fin) rx.end_reported = true;
+            return .{ .len = try self.readStreamUnlocked(id, buf), .fin = fin };
         }
 
         /// Internal unlocked version of readStream (caller must hold mu)

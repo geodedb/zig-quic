@@ -133,6 +133,10 @@ pub const StreamRx = struct {
     /// insert() and tryDrain(). Lets tests bound the reassembly work per
     /// received packet.
     reassembly_steps: u64 = 0,
+    /// `acceptNewStream` returned this stream, so it is not queued again.
+    accepted: bool = false,
+    /// `readStreamResult` told the application that the stream is complete.
+    end_reported: bool = false,
 
     pub fn init() StreamRx {
         return .{

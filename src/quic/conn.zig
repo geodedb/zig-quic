@@ -280,7 +280,7 @@ const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
 const recv_credit_mod = @import("connection/recv_credit.zig");
 pub const crypto_retx = @import("connection/crypto_retx.zig");
 const stream_retire = @import("connection/stream_retire.zig");
-pub const max_remembered_resets = stream_retire.max_remembered_resets;
+pub const max_remembered_ends = stream_retire.max_remembered_ends;
 pub const StreamRead = @import("connection/stream.zig").StreamRead;
 pub const retx_diag = @import("connection/retx_diag.zig");
 const Segment = stream_mod.Segment;
@@ -849,8 +849,8 @@ pub const Connection = struct {
     /// Peer-initiated stream ids opened implicitly (RFC 9000 §3.2) by a
     /// higher-numbered stream and not used yet.
     peer_stream_gaps: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    /// Which of the retired streams the peer reset.
-    stream_resets: stream_retire.ResetMemory = .{},
+    /// How the retired streams ended, for a reader that asks late.
+    stream_ends: stream_retire.EndMemory = .{},
     /// Diagnostic counter: streams whose state has been released.
     streams_retired: u64 = 0,
     /// Control frames (MAX_*, RESET_STREAM) in flight by packet number, for
@@ -1401,7 +1401,7 @@ pub const Connection = struct {
         self.peer_stream_next = .{ 0, 0 };
         self.peer_streams_retired = .{ 0, 0 };
         self.peer_stream_gaps = .empty;
-        self.stream_resets = .{};
+        self.stream_ends = .{};
         self.streams_retired = 0;
         self.ctrl_retx = .empty;
         self.tx_sent_bytes_since_key = 0;
@@ -1680,7 +1680,7 @@ pub const Connection = struct {
         if (self.stream_txs_init) self.stream_txs.deinit();
         self.peer_stream_gaps.deinit(self.allocator.*);
         self.aborted_recv.deinit(self.allocator.*);
-        self.stream_resets.deinit(self.allocator.*);
+        self.stream_ends.deinit(self.allocator.*);
         self.deinitControlTracking();
         self.retx_diag.deinit(self.allocator.*);
         if (self.app_stream_retx_init) {
@@ -2473,6 +2473,7 @@ pub const Connection = struct {
     pub const isStreamKnown = methods_c.isStreamKnown;
     pub const queueIncomingStream = methods_c.queueIncomingStream;
     pub const acceptStream = methods_c.acceptStream;
+    pub const acceptNewStream = methods_c.acceptNewStream;
     pub const hasIncomingStreams = methods_c.hasIncomingStreams;
     pub const getFirstStream = methods_c.getFirstStream;
     pub const initialPeerStreamLimit = methods_c.initialPeerStreamLimit;
@@ -2493,7 +2494,7 @@ pub const Connection = struct {
     pub const admitStream = methods_retire.admitStream;
     pub const maybeRetireStream = methods_retire.maybeRetireStream;
     pub const releaseStreamState = methods_retire.releaseStreamState;
-    pub const isStreamReset = methods_retire.isStreamReset;
+    pub const retiredStreamEnd = methods_retire.retiredStreamEnd;
     pub const noteStreamPacketTracked = methods_retire.noteStreamPacketTracked;
     pub const noteStreamPacketReleased = methods_retire.noteStreamPacketReleased;
     pub const maybeSendMaxStreams = methods_retire.maybeSendMaxStreams;

@@ -76,6 +76,9 @@ pub const QuicError = error{
     ConnectionClosed,
     /// The peer reset the stream: its data is not complete.
     StreamReset,
+    /// The stream is over, but whether the peer finished or reset it was
+    /// forgotten: see `api.readStreamResult`.
+    StreamEndUnknown,
 };
 
 /// How long a stream helper waits without any progress before it returns
@@ -955,6 +958,9 @@ pub const QuicConnection = struct {
     /// Compatibility alias used by geode integration.
     inner: *api.QuicConnection,
     streams: std.ArrayList(*QuicStream),
+    /// Protects `streams`. Taken inside `PollSync.enterIo` and before the lock
+    /// of the inner connection.
+    streams_mutex: std.Io.Mutex = .init,
     streams_init: bool = false,
     next_stream_id: usize = 0,
     poll_sync: ?*PollSync = null,
@@ -972,12 +978,24 @@ pub const QuicConnection = struct {
         const qc = blk: {
             if (self.poll_sync) |ps| ps.enterIo();
             defer if (self.poll_sync) |ps| ps.leaveIo();
-            for (self.streams.items) |s| s.quic_stream_id = null;
+            {
+                self.lockStreams();
+                defer self.unlockStreams();
+                for (self.streams.items) |s| s.quic_stream_id = null;
+            }
             defer self.quic_connection = null;
             break :blk self.quic_connection orelse return;
         };
         // The endpoint keeps the connection until the transport destroys it.
         closeInner(qc, self.poll_sync);
+    }
+
+    fn lockStreams(self: *QuicConnection) void {
+        self.streams_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    fn unlockStreams(self: *QuicConnection) void {
+        self.streams_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
     }
 
     /// Free the streams that the application did not destroy.
@@ -993,6 +1011,12 @@ pub const QuicConnection = struct {
     /// RFC 9000 §2.1 permits peers to open bidirectional streams subject to
     /// MAX_STREAMS credit. The underlying API enforces those limits before this
     /// helper returns a live `QuicStream`.
+    ///
+    /// Returns each stream once, also when several threads call this, and
+    /// `error.WouldBlock` if there is no new one. More data on a stream does
+    /// not return it again, not even after it was closed or destroyed. So read
+    /// a stream to its end before you close it: unread data keeps it open, and
+    /// it counts against the limit of streams that the peer may open.
     pub fn acceptStream(self: *QuicConnection) !*QuicStream {
         // CANARY: REQ=REQ-GQL-074; FEATURE="Network Transport"; ASPECT=QUICStream; STATUS=TESTED; TEST=TestCANARY_REQ_GQL_074_QUICStream; OWNER=wire; UPDATED=2025-09-22
 
@@ -1006,9 +1030,11 @@ pub const QuicConnection = struct {
 
         const qc = self.quic_connection orelse return QuicError.StreamFailed;
 
+        self.lockStreams();
+        defer self.unlockStreams();
         // Memory first: a stream that was accepted cannot be given back.
         try self.streams.ensureUnusedCapacity(self.allocator, 1);
-        const stream_id = try api.acceptStream(qc);
+        const stream_id = try api.acceptNewStream(qc);
 
         stream.* = QuicStream{
             .allocator = self.allocator,
@@ -1039,6 +1065,8 @@ pub const QuicConnection = struct {
         }
 
         const qc = self.quic_connection orelse return QuicError.StreamFailed;
+        self.lockStreams();
+        defer self.unlockStreams();
         // Memory first: an opened stream cannot be given back.
         try self.streams.ensureUnusedCapacity(self.allocator, 1);
         const stream_id = try api.openStream(qc, bidirectional);
@@ -1055,6 +1083,8 @@ pub const QuicConnection = struct {
         return stream;
     }
 
+    /// Whether `acceptStream` has a stream to return. It can still return
+    /// `error.WouldBlock`, if another thread was faster or the stream is over.
     pub fn hasIncomingStreams(self: *QuicConnection) bool {
         const qc = self.quic_connection orelse return false;
         return api.hasIncomingStreams(qc);
@@ -1082,16 +1112,23 @@ pub const QuicConnection = struct {
         return qc.peer_leaf_cert;
     }
 
+    fn untrackStream(self: *QuicConnection, stream: *QuicStream) bool {
+        self.lockStreams();
+        defer self.unlockStreams();
+        const i = std.mem.indexOfScalar(*QuicStream, self.streams.items, stream) orelse return false;
+        _ = self.streams.swapRemove(i);
+        return true;
+    }
+
     /// Free `stream`, which must not be used any more. This sends nothing:
     /// call `close` or `finish` first, or the peer waits for the end of the
     /// stream. A stream that this connection does not own, for example one
     /// that was destroyed already, is ignored.
     pub fn destroyStream(self: *QuicConnection, stream: *QuicStream) void {
-        const idx = std.mem.indexOfScalar(*QuicStream, self.streams.items, stream) orelse {
+        if (!self.untrackStream(stream)) {
             logger.warn("destroyStream: the connection does not own this stream", .{});
             return;
-        };
-        _ = self.streams.swapRemove(idx);
+        }
         stream.free();
     }
 };
@@ -1126,7 +1163,9 @@ pub const QuicStream = struct {
     /// Finish the stream, if that is still open, and stop using it. The peer
     /// reads the end of the stream after all data. If the last `writeAll`
     /// failed and the rest was not sent since, this resets the stream instead,
-    /// and the peer gets an error. Does not free the stream; can be repeated.
+    /// and the peer gets an error. The reset can also drop data from earlier,
+    /// successful writes that the peer has not received yet. Does not free the
+    /// stream; can be repeated.
     pub fn close(self: *QuicStream) void {
         stream_ops.close(self);
     }
@@ -1194,7 +1233,10 @@ pub const QuicStream = struct {
     /// Read until `buf` is full or the stream ends, waiting for data as needed.
     /// Returns the bytes read; fewer than `buf.len` means that the stream
     /// ended. `error.StreamReset`: the peer gave up the stream, so data is
-    /// missing. On an error `buf[0..transferred]` holds what arrived.
+    /// missing. `error.StreamEndUnknown`: the stream is over, but it is not
+    /// known any more whether data is missing; only possible after more than
+    /// 1024 resets on the connection (see `api.readStreamResult`). On an error
+    /// `buf[0..transferred]` holds what arrived.
     /// Polls as `writeAll` does.
     pub fn readAll(self: *QuicStream, buf: []u8) !usize {
         return stream_ops.readAll(self, buf);
@@ -1211,6 +1253,7 @@ pub const QuicStream = struct {
     ///   that part.
     /// - `error.StreamReset`: the peer gave up the stream. `read` returns the
     ///   part of a line that arrived, then this error.
+    /// - `error.StreamEndUnknown`: as for `readAll`.
     pub fn readLine(self: *QuicStream, max_size: usize) ![]u8 {
         return stream_ops.readLine(self, max_size, null);
     }
@@ -1522,7 +1565,10 @@ pub const QuicClientStream = struct {
     /// Read until `buf` is full or the stream ends, waiting for data as needed.
     /// Returns the bytes read; fewer than `buf.len` means that the stream
     /// ended. `error.StreamReset`: the peer gave up the stream, so data is
-    /// missing. On an error `buf[0..transferred]` holds what arrived.
+    /// missing. `error.StreamEndUnknown`: the stream is over, but it is not
+    /// known any more whether data is missing; only possible after more than
+    /// 1024 resets on the connection (see `api.readStreamResult`). On an error
+    /// `buf[0..transferred]` holds what arrived.
     pub fn readAll(self: *QuicClientStream, buf: []u8) !usize {
         return stream_ops.readAll(self, buf);
     }
@@ -1538,6 +1584,7 @@ pub const QuicClientStream = struct {
     ///   that part.
     /// - `error.StreamReset`: the peer gave up the stream. `read` returns the
     ///   part of a line that arrived, then this error.
+    /// - `error.StreamEndUnknown`: as for `readAll`.
     pub fn readLine(self: *QuicClientStream, max_size: usize) ![]u8 {
         return self.readLineWithInterrupt(max_size, null);
     }
@@ -1559,7 +1606,9 @@ pub const QuicClientStream = struct {
     /// Finish the stream, if that is still open, and stop using it. The peer
     /// reads the end of the stream after all data. If the last `writeAll`
     /// failed and the rest was not sent since, this resets the stream instead,
-    /// and the peer gets an error. Does not free the stream; can be repeated.
+    /// and the peer gets an error. The reset can also drop data from earlier,
+    /// successful writes that the peer has not received yet. Does not free the
+    /// stream; can be repeated.
     pub fn close(self: *QuicClientStream) void {
         stream_ops.close(self);
     }

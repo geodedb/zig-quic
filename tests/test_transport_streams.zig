@@ -116,19 +116,49 @@ const Net = struct {
 
     const Streams = struct { client: *transport.QuicClientStream, server: *transport.QuicStream };
 
-    /// The connection reports a stream again when more data arrives, so skip
-    /// the ones from earlier in the test.
     fn accept(self: *Net, id: u64) !*transport.QuicStream {
         const deadline = expiry();
         while (true) {
-            while (!self.conn.hasIncomingStreams()) {
+            const s = self.conn.acceptStream() catch |err| {
+                if (err != error.WouldBlock) return err;
                 try self.poll();
                 try failAfter(deadline);
-            }
-            const s = try self.conn.acceptStream();
-            if (s.quic_stream_id.? == id) return s;
-            self.conn.destroyStream(s);
+                continue;
+            };
+            try testing.expectEqual(id, s.quic_stream_id.?);
+            return s;
         }
+    }
+
+    /// Wait until the server has `count` bytes of stream `id`, read or not.
+    fn waitArrived(self: *Net, id: u64, count: u64) !void {
+        const conn = self.conn.inner;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const deadline = expiry();
+        while (true) {
+            conn.mu.lockUncancelable(io);
+            const have = if (conn.streams_rx.getPtr(id)) |rx| rx.recv_off else 0;
+            conn.mu.unlock(io);
+            if (have >= count) return;
+            try self.poll();
+            try failAfter(deadline);
+        }
+    }
+
+    /// Send `parts` on a new client stream, each in a packet of its own.
+    fn sendParts(self: *Net, parts: []const []const u8) !*transport.QuicClientStream {
+        const c = try self.client.openStream(true);
+        c.io_timeout_ms = patience_ms;
+        for (parts) |part| try self.sendPart(c, part);
+        return c;
+    }
+
+    fn sendPart(self: *Net, c: *transport.QuicClientStream, part: []const u8) !void {
+        const id = c.quic_stream_id.?;
+        const conn = self.client.quic_connection.?;
+        const before = if (id == 0) conn.stream_send_off else conn.stream_txs.getPtr(id).?.off;
+        try c.writeAll(part);
+        try self.waitArrived(id, before + part.len);
     }
 
     /// A bidirectional stream on which the client has sent `first`.
@@ -1032,4 +1062,160 @@ test "server threads share one connection when no thread polls" {
     for (workers[0..started]) |*w| w.thread.join();
     if (failure) |err| return err;
     for (workers) |w| try w.result;
+}
+
+test "a request in two or three packets is accepted once" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    for ([_][]const []const u8{ &.{ "re", "quest" }, &.{ "r", "equ", "est" } }) |parts| {
+        // All of it arrived before the stream is accepted.
+        const early = try net.sendParts(parts);
+        const a = try net.accept(early.quic_stream_id.?);
+        try testing.expect(!net.conn.hasIncomingStreams());
+        try testing.expectError(error.WouldBlock, net.conn.acceptStream());
+
+        // Only the first packet did.
+        const late = try net.sendParts(parts[0..1]);
+        const b = try net.accept(late.quic_stream_id.?);
+        for (parts[1..]) |part| {
+            try net.sendPart(late, part);
+            try testing.expect(!net.conn.hasIncomingStreams());
+            try testing.expectError(error.WouldBlock, net.conn.acceptStream());
+        }
+        var buf: [7]u8 = undefined;
+        inline for (.{ a, b }) |s| {
+            try testing.expectEqual(buf.len, try s.readAll(&buf));
+            try testing.expectEqualStrings("request", &buf);
+        }
+    }
+}
+
+test "more data does not start a second handler that ends the answer of the first" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const c = try net.sendParts(&.{"req"});
+    const first = try net.accept(c.quic_stream_id.?);
+    try first.writeAll("first half, ");
+    try net.sendPart(c, "uest");
+    // What a server loop does with each stream that it accepts.
+    while (net.conn.acceptStream()) |again| again.close() else |err| {
+        try testing.expectEqual(@as(anyerror, error.WouldBlock), err);
+    }
+    try first.writeAll("second half");
+    first.close();
+    var buf: [64]u8 = undefined;
+    const n = try readPolling(&net, c, &buf);
+    try testing.expectEqualStrings("first half, second half", buf[0..n]);
+}
+
+test "a closed stream is not accepted again when more data arrives" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    for ([_]bool{ false, true }) |destroy| {
+        const c = try net.sendParts(&.{"req"});
+        const s = try net.accept(c.quic_stream_id.?);
+        s.close();
+        if (destroy) net.conn.destroyStream(s);
+        try net.sendPart(c, "uest");
+        try testing.expect(!net.conn.hasIncomingStreams());
+        try testing.expectError(error.WouldBlock, net.conn.acceptStream());
+        // The next stream is not affected.
+        const next = try net.sendParts(&.{"x"});
+        _ = try net.accept(next.quic_stream_id.?);
+    }
+}
+
+/// A thread that accepts streams until it is stopped.
+const Acceptor = struct {
+    conn: *transport.QuicConnection,
+    stopping: *std.atomic.Value(bool),
+    ids: [stream_count * 3]u64 = undefined,
+    count: usize = 0,
+    result: anyerror!void = {},
+    thread: std.Thread = undefined,
+
+    const stream_count = 48;
+
+    fn main(self: *Acceptor) void {
+        self.result = self.run();
+    }
+
+    fn run(self: *Acceptor) anyerror!void {
+        while (true) {
+            // Before the attempt, so that nothing is left when it ends.
+            const last = self.stopping.load(.acquire);
+            const s = self.conn.acceptStream() catch |err| {
+                if (err != error.WouldBlock) return err;
+                if (last) return;
+                std.Thread.yield() catch {};
+                continue;
+            };
+            if (self.count == self.ids.len) return error.TooManyStreams;
+            self.ids[self.count] = s.quic_stream_id.?;
+            self.count += 1;
+            // Half of them, so that the list of streams changes both ways.
+            if (self.count % 2 == 0) self.conn.destroyStream(s);
+        }
+    }
+};
+
+fn sendToAcceptors(net: *Net) !void {
+    var streams: [Acceptor.stream_count]*transport.QuicClientStream = undefined;
+    for (&streams) |*c| c.* = try net.sendParts(&.{ "r", "equ" });
+    for (streams) |c| try net.sendPart(c, "est");
+}
+
+test "threads that accept get each stream once" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    var stopping = std.atomic.Value(bool).init(false);
+    var acceptors: [4]Acceptor = undefined;
+    for (&acceptors) |*a| a.* = .{ .conn = net.conn, .stopping = &stopping };
+    var started: usize = 0;
+    const sent = blk: {
+        defer {
+            stopping.store(true, .release);
+            for (acceptors[0..started]) |*a| a.thread.join();
+        }
+        for (&acceptors) |*a| {
+            a.thread = std.Thread.spawn(.{}, Acceptor.main, .{a}) catch |err| break :blk err;
+            started += 1;
+        }
+        break :blk sendToAcceptors(&net);
+    };
+    try sent;
+    var seen: [Acceptor.stream_count]u32 = @splat(0);
+    for (&acceptors) |*a| {
+        try a.result;
+        for (a.ids[0..a.count]) |id| seen[@intCast(id >> 2)] += 1;
+    }
+    for (seen) |times| try testing.expectEqual(@as(u32, 1), times);
+}
+
+test "a stream helper says when the end of a stream is not known any more" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("abc");
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3), try s.server.readAll(buf[0..3]));
+    try s.server.finish();
+    try s.client.finish();
+    const conn = net.conn.inner;
+    const id = s.server.quic_stream_id.?;
+    try waitRetired(&net, conn, id);
+    {
+        // As after more ends and resets than are remembered.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        conn.mu.lockUncancelable(io);
+        defer conn.mu.unlock(io);
+        conn.stream_ends.finished.ids.clearRetainingCapacity();
+        conn.stream_ends.forgotten[@intCast(id & 0x3)] = (id >> 2) + 1;
+    }
+    try testing.expectError(error.StreamEndUnknown, s.server.readAll(&buf));
+    try testing.expectError(error.StreamEndUnknown, s.server.readLine(8));
 }

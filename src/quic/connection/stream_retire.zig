@@ -18,8 +18,8 @@
 //! Only those not-yet-used ids are kept, so the bookkeeping is bounded by the
 //! stream-count limit, not by how many streams a connection has completed.
 //!
-//! A reset stream did not deliver everything, and its reader has to be told
-//! also after the state is gone: see `ResetMemory`.
+//! A reader can ask how a stream ended after its state is gone: see
+//! `EndMemory`.
 //!
 //! Callers hold `Connection.mu`.
 
@@ -27,49 +27,80 @@ const std = @import("std");
 const frame = @import("quic_frame");
 const logger = @import("quic_logger");
 
-/// Reset streams that are remembered by id, for each connection. A peer can
-/// open and reset streams without end, so there has to be a limit: 8 KiB, and
-/// about as many streams as the peer may have open at once by default.
-pub const max_remembered_resets: usize = 1024;
+/// Streams of each kind (reset, finished) that `EndMemory` keeps by id. A peer
+/// can open and end streams without limit, so there has to be one: 8 KiB for
+/// each kind, and about as many streams as the peer may have open at once.
+pub const max_remembered_ends: usize = 1024;
 
-/// The retired streams that the peer reset. A reader that asks late must not
-/// take such a stream for complete, so forgetting an id errs the other way:
-/// every retired stream of the same type up to that id then counts as reset.
-/// That can be wrong only for a stream older than `max_remembered_resets`
-/// resets whose end was not yet reported together with its last data.
-pub const ResetMemory = struct {
-    /// Used as a ring once it is full; `oldest` is replaced next.
-    ids: std.ArrayList(u64) = .empty,
-    oldest: usize = 0,
+/// How the peer ended a stream. `unknown`: that was forgotten.
+pub const StreamEnd = enum { finished, reset, unknown };
+
+/// How the released streams of a connection ended, for a reader that asks
+/// late. A reset must never pass for a normal end, nor a normal end for a
+/// reset, so once a reset had to be forgotten, the end of an older stream is
+/// `unknown` unless it is kept by id.
+pub const EndMemory = struct {
+    resets: RecentIds = .{},
+    /// Only ends that no `readStreamResult` has reported: the others are known
+    /// to the reader and need no room.
+    finished: RecentIds = .{},
     /// By stream type (the low two bits of the id): one past the highest
-    /// stream number that was forgotten.
+    /// stream number whose reset was forgotten. A stream at or above it ended
+    /// normally unless `resets` has it.
     forgotten: [4]u64 = @splat(0),
 
-    pub fn deinit(self: *ResetMemory, alloc: std.mem.Allocator) void {
-        self.ids.deinit(alloc);
+    pub fn deinit(self: *EndMemory, alloc: std.mem.Allocator) void {
+        self.resets.deinit(alloc);
+        self.finished.deinit(alloc);
         self.* = .{};
     }
 
-    fn remember(self: *ResetMemory, alloc: std.mem.Allocator, id: u64) void {
-        if (self.ids.items.len < max_remembered_resets) {
+    fn rememberReset(self: *EndMemory, alloc: std.mem.Allocator, id: u64) void {
+        const lost = self.resets.add(alloc, id) orelse return;
+        const mark = &self.forgotten[@intCast(lost & 0x3)];
+        mark.* = @max(mark.*, (lost >> 2) + 1);
+    }
+
+    /// Also while the stream is above the mark, which later resets can move.
+    fn rememberFinished(self: *EndMemory, alloc: std.mem.Allocator, id: u64) void {
+        // Losing one can only turn its end into `unknown`.
+        _ = self.finished.add(alloc, id);
+    }
+
+    fn lookUp(self: *const EndMemory, id: u64) StreamEnd {
+        if (self.resets.contains(id)) return .reset;
+        if ((id >> 2) >= self.forgotten[@intCast(id & 0x3)]) return .finished;
+        return if (self.finished.contains(id)) .finished else .unknown;
+    }
+};
+
+/// The last `max_remembered_ends` ids that were added.
+const RecentIds = struct {
+    /// Used as a ring once it is full; `oldest` is replaced next.
+    ids: std.ArrayList(u64) = .empty,
+    oldest: usize = 0,
+
+    fn deinit(self: *RecentIds, alloc: std.mem.Allocator) void {
+        self.ids.deinit(alloc);
+    }
+
+    /// Returns the id that is not kept: the oldest one, or `id` itself if
+    /// there is no memory for it.
+    fn add(self: *RecentIds, alloc: std.mem.Allocator, id: u64) ?u64 {
+        if (self.ids.items.len < max_remembered_ends) {
             self.ids.append(alloc, id) catch |err| {
-                logger.warn("reset of stream {d} not recorded by id: {s}", .{ id, @errorName(err) });
-                self.forget(id);
+                logger.warn("the end of stream {d} is not remembered: {s}", .{ id, @errorName(err) });
+                return id;
             };
-            return;
+            return null;
         }
-        self.forget(self.ids.items[self.oldest]);
+        const lost = self.ids.items[self.oldest];
         self.ids.items[self.oldest] = id;
-        self.oldest = (self.oldest + 1) % max_remembered_resets;
+        self.oldest = (self.oldest + 1) % max_remembered_ends;
+        return lost;
     }
 
-    fn forget(self: *ResetMemory, id: u64) void {
-        const mark = &self.forgotten[@intCast(id & 0x3)];
-        mark.* = @max(mark.*, (id >> 2) + 1);
-    }
-
-    fn contains(self: *const ResetMemory, id: u64) bool {
-        if ((id >> 2) < self.forgotten[@intCast(id & 0x3)]) return true;
+    pub fn contains(self: *const RecentIds, id: u64) bool {
         return std.mem.indexOfScalar(u64, self.ids.items, id) != null;
     }
 };
@@ -132,12 +163,9 @@ pub fn bind(comptime Connection: type) type {
             return false;
         }
 
-        /// True if the peer reset the stream and nothing is left to read.
-        pub fn isStreamReset(self: *const Connection, id: u64) bool {
-            if (self.streams_rx_init) {
-                if (self.streams_rx.getPtr(id)) |rx| return rx.state == .ResetRead and rx.available() == 0;
-            }
-            return isStreamRetired(self, id) and self.stream_resets.contains(id);
+        /// How the peer ended a retired stream.
+        pub fn retiredStreamEnd(self: *const Connection, id: u64) StreamEnd {
+            return self.stream_ends.lookUp(id);
         }
 
         fn sendSideFinished(self: *Connection, id: u64) bool {
@@ -176,7 +204,12 @@ pub fn bind(comptime Connection: type) type {
                 if (self.streams_rx.fetchRemove(id)) |kv| {
                     var rx = kv.value;
                     self.creditDiscarded(&rx, 0);
-                    if (rx.state == .ResetRead) self.stream_resets.remember(self.allocator.*, id);
+                    switch (rx.state) {
+                        .ResetRead => self.stream_ends.rememberReset(self.allocator.*, id),
+                        .DataRead => if (!rx.end_reported) self.stream_ends.rememberFinished(self.allocator.*, id),
+                        // Torn down by the application before it ended.
+                        else => {},
+                    }
                     rx.deinit(self.allocator);
                 }
             }

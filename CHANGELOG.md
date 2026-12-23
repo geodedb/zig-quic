@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server does not start with a `token_secret` shorter than 32 bytes: creating the endpoint returns `error.TokenSecretTooShort`. A client ignores the secret, as before (SONNY-8294).
 - Stream helpers in `transport.zig` wait. `readAll`, `writeAll`, `finish`, and `readLine` within a line, return `error.Timeout` after `io_timeout_ms` (default 30 s) without progress, and `transferred` says how far they got. They returned `WouldBlock` or `FlowControlBlocked` before. A server stream polls the endpoint while it waits if no other thread does.
 - `readLine` returns `EndOfStream` or `UnexpectedEndOfStream` at the end of a stream, not `WouldBlock`, and keeps an incomplete line.
-- Reads return `error.StreamReset` when the peer reset the stream; it looked like a normal end. `api.readStream` is unchanged, and the new `api.readStreamResult` tells the two apart.
+- Reads return `error.StreamReset` when the peer reset the stream; it looked like a normal end. `api.readStream` is unchanged, and the new `api.readStreamResult` tells the two apart. If a connection had more than 1024 resets, the end of an old stream can be `error.StreamEndUnknown`.
+- `QuicConnection.acceptStream` returns each stream once. It returned another object for the same stream whenever more data had arrived, and closing that one ended the answer of the first. `hasIncomingStreams` no longer reports more data on an accepted stream. `api.acceptStream` is unchanged; `api.acceptNewStream` is new.
 - `close` on a stream does not free it. After a failed `writeAll` it resets the stream instead of finishing it.
 - `QuicConnection.close` keeps its streams until the connection is destroyed. `destroyStream` and `destroyConnection` ignore objects they do not own.
 - `QuicClient.deinit` always sends CONNECTION_CLOSE. The `GEODE_QUIC_FORCE_*` environment variables are gone.
