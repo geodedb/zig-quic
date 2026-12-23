@@ -408,7 +408,7 @@ fn replaceKeyShareGroups(hello: []u8) !void {
 
 /// How often a timer let `conn` try again.
 fn timersExpired(conn: *const Connection) usize {
-    return conn.pto_initial_count + conn.pto_handshake_count + conn.pto_app_count + conn.hs_send_failures.load(.acquire);
+    return conn.pto_initial_count + conn.pto_handshake_count + conn.pto_app_count + conn.hs_send_timeouts.load(.acquire);
 }
 
 test "after a lasting socket error only a timer tries again" {
@@ -504,4 +504,106 @@ test "every connection that waits for the socket gets its turn" {
     r.server.refused.clearRetainingCapacity();
     for (0..2) |_| try r.pair.pollServer();
     try testing.expectEqual(@as(usize, count), r.server.refused.count());
+}
+
+/// Milliseconds until the timer for held back handshake output, if it runs.
+fn sendTimerDelayMs(ep: *const Endpoint) ?i64 {
+    for (ep.timers.items) |t| {
+        if (t.kind != .HandshakeSend) continue;
+        const now: i64 = @intCast(@divTrunc(@import("compat").nanoTimestamp(), std.time.ns_per_ms));
+        return t.deadline_ms - now;
+    }
+    return null;
+}
+
+/// Poll the server alone until it has accepted the client and made its flight.
+fn acceptAlone(r: *Run) !*Connection {
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (r.pair.accepted == null or r.pair.accepted.?.crypto_tx_off_handshake == 0) {
+        try testing.expect(support.nowMs() < deadline);
+        try r.pair.pollServer();
+    }
+    return r.pair.accepted.?;
+}
+
+test "the wait after a socket error grows with expired timers, up to a few seconds" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id, .server = .{ .fail_from = 0 } });
+    defer r.stop();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = try acceptAlone(&r);
+    // Several failures before one timer count once.
+    for (0..6) |_| {
+        s.endpoint_rx_serial_mu.lockUncancelable(io);
+        defer s.endpoint_rx_serial_mu.unlock(io);
+        s.deferHandshakeSend();
+    }
+    try r.pair.pollServer();
+    r.pair.server.forceExpireAllTimers();
+    try r.pair.pollServer();
+    const base_ms: i64 = @intCast(s.rec.rtt.computePtoNsWithBackoff(0, s.rec.timer_granularity_ns) / std.time.ns_per_ms);
+    try r.pair.pollServer();
+    try testing.expect(sendTimerDelayMs(&r.pair.server).? <= 2 * base_ms + 1);
+    for (0..12) |_| {
+        r.pair.server.forceExpireAllTimers();
+        for (0..2) |_| try r.pair.pollServer();
+    }
+    const delay = sendTimerDelayMs(&r.pair.server).?;
+    try testing.expect(delay <= 5000);
+    r.server.fail_from = null;
+    try r.complete();
+}
+
+test "a datagram too large for the socket ends the connection" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    for ([_]bool{ true, false }) |client_fails| {
+        errdefer std.debug.print("client fails: {}\n", .{client_fails});
+        var r: Run = undefined;
+        try r.start(.{ .server_id = &id, .server = .{ .fail_from = if (client_fails) null else 0, .failure = error.WouldBlock } });
+        defer r.stop();
+        const s = try acceptAlone(&r);
+        const link = if (client_fails) &r.client else &r.server;
+        const conn = if (client_fails) r.pair.conn else s;
+        link.failure = error.MessageTooBig;
+        link.fail_from = 0;
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (!conn.closed) {
+            try testing.expect(support.nowMs() < deadline);
+            if (client_fails) try r.pair.pollClient() else try r.pair.pollServer();
+        }
+        try testing.expectEqual(@as(?anyerror, error.MessageTooBig), conn.last_handshake_error);
+    }
+}
+
+test "the UDP transport reports a datagram that is too large" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id });
+    defer r.stop();
+    const oversized = try a.alloc(u8, 70_000);
+    defer a.free(oversized);
+    @memset(oversized, 0);
+    try testing.expectError(error.MessageTooBig, r.server.inner.send(r.pair.conn.peer, oversized));
+}
+
+test "a long poll does not delay output that waits for the socket" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id, .server = .{ .fail_from = 0, .failure = error.WouldBlock } });
+    defer r.stop();
+    _ = try acceptAlone(&r);
+    r.server.fail_from = null;
+    const began = support.nowMs();
+    try r.pair.server.poll(10_000);
+    try testing.expect(support.nowMs() - began < 5000);
+    try testing.expect(r.server.delivered.items.len > 0);
 }

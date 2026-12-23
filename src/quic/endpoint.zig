@@ -239,6 +239,9 @@ fn maxInitialPacketsPerPollCycleForRole(role: EndpointRole) usize {
 // progressive without monopolizing the poll loop.
 const max_pending_hs_send_retries_per_poll_cycle: usize = udp_transport_mod.UdpBatchCap;
 
+/// The longest wait of a poll while handshake output waits for the next one.
+const pending_hs_send_wait_ms: i32 = 10;
+
 // CANARY: REQ=REQ-QUIC-HC-090; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PtoDirtyPollBudget; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
 // ACK processing can mark hundreds of active connections PTO-dirty at once.
 // Recomputing every dirty connection in a single endpoint poll call creates
@@ -1850,7 +1853,7 @@ pub const Endpoint = struct {
             return;
         }
         c.pending_hs_send = false;
-        c.hs_send_failures.store(0, .release);
+        c.noteHandshakeSent();
         c.dropHandshakeKeysAfterDone();
     }
 
@@ -2084,6 +2087,9 @@ pub const Endpoint = struct {
             const now_ms: i64 = nowMsMonotonic();
             eff_timeout = self.nextTimeoutFromTimers(now_ms, timeout_ms);
             if (eff_timeout < 0) eff_timeout = -1;
+            // Output that waits for the socket has no timer.
+            if (self.pending_hs_send_count.load(.acquire) > 0 and
+                (eff_timeout < 0 or eff_timeout > pending_hs_send_wait_ms)) eff_timeout = pending_hs_send_wait_ms;
         }
 
         // Phase 3: Poll transport (NO lock - blocks until data available or timeout)
@@ -2995,6 +3001,8 @@ pub const Endpoint = struct {
                 // (wait-for-it-quic), which sends an Initial-like packet with
                 // an unknown version and expects a Version Negotiation reply.
                 if (self.role == .Server and version != packet.QUIC_V1 and version != packet.QUIC_V2) {
+                    // Only the first packet of a datagram draws one.
+                    if (remaining.len != bytes.len) break;
                     var dcid: []const u8 = &[_]u8{};
                     var scid: []const u8 = &[_]u8{};
                     if (packet_bytes.len >= 7) {
@@ -3371,9 +3379,8 @@ pub const Endpoint = struct {
                     if (!self.isConnectionLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    c.hs_send_timer_armed = false;
-                    // Sent in the meantime, for example with an answer.
-                    if (c.closed or c.hs_send_failures.load(.acquire) == 0) continue;
+                    // False: sent in the meantime, for example with an answer.
+                    if (!c.handshakeSendTimerExpired()) continue;
                     self.markPendingHandshakeSend(c);
                     self.pending_hs_send_due.store(true, .release);
                 },

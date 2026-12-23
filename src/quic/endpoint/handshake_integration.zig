@@ -119,7 +119,7 @@ pub fn flushServerFlight(ctx: *HandshakeContext) void {
     conn.pending_hs_send = false;
     sendServerFlight(ctx) catch |err| {
         if (err == error.AmplificationLimited) {
-            conn.hs_send_failures.store(0, .release);
+            conn.noteHandshakeSent();
             return;
         }
         const retry: conn_mod.Connection.SendRetry = if (err == error.NoHandshakeKeys) .next_poll else conn_mod.Connection.sendRetry(err);
@@ -134,12 +134,16 @@ pub fn flushServerFlight(ctx: *HandshakeContext) void {
             return;
         }
         // It would fail the same way every time.
+        if (err == error.MessageTooBig) return failHandshake(ctx, err, internal_error);
         conn.last_handshake_error = err;
         logger.err("server flight not sent: {s}", .{@errorName(err)});
         return;
     };
-    conn.hs_send_failures.store(0, .release);
+    conn.noteHandshakeSent();
 }
+
+/// INTERNAL_ERROR (RFC 9000 §20.1).
+const internal_error: u64 = 0x01;
 
 fn sendServerFlight(ctx: *HandshakeContext) !void {
     // ServerHello must be sent in Initial packet (RFC 9001 §4.1.1)

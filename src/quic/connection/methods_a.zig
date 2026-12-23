@@ -493,7 +493,7 @@ pub fn bind(comptime Connection: type) type {
             self.allocator.free(outgoing);
             self.pending_hs_messages = null;
             self.pending_hs_send = false;
-            self.hs_send_failures.store(0, .release);
+            noteHandshakeSent(self);
             try tls_ctx.markLocalFinished();
             self.maybeDeriveAppKeysAfterFlush();
         }
@@ -509,34 +509,54 @@ pub fn bind(comptime Connection: type) type {
                 // The socket refuses the datagram and may do so for long.
                 error.SendFailed, error.ShortWrite => .timer,
                 // The message or the connection state is at fault, so that the
-                // connection cannot complete its handshake.
+                // connection cannot complete its handshake. MessageTooBig: the
+                // datagram would be as large the next time. Path MTU probes do
+                // not come here.
                 else => .never,
             };
         }
 
         /// The error of a transport as `sendRetry` knows it.
         pub fn classifiedSendError(err: anyerror) anyerror {
-            return if (sendRetry(err) == .next_poll) err else error.SendFailed;
+            return if (sendRetry(err) == .next_poll or err == error.MessageTooBig) err else error.SendFailed;
         }
+
+        /// The longest wait for the timer, so that a handshake goes on soon
+        /// after a long outage.
+        const max_handshake_send_delay_ms: u64 = 4 * std.time.ms_per_s;
 
         /// A lasting socket error held back handshake output: try again when a
         /// timer expires, after twice as long each time like a probe (RFC 9002
-        /// §6.2.1). A failed send uses no credit of the anti-amplification
-        /// limit, so that nothing else would bound the attempts. Caller holds
-        /// endpoint_rx_serial_mu.
+        /// §6.2.1), up to a limit. A failed send uses no credit of the
+        /// anti-amplification limit, so that nothing else would bound the
+        /// attempts. Caller holds endpoint_rx_serial_mu.
         pub fn deferHandshakeSend(self: *Connection) void {
-            self.hs_send_failures.store(self.hs_send_failures.load(.acquire) +| 1, .release);
+            self.hs_send_deferred.store(true, .release);
             self.markPtoDirty();
+        }
+
+        /// The output went out, or no longer waits for the socket.
+        pub fn noteHandshakeSent(self: *Connection) void {
+            self.hs_send_deferred.store(false, .release);
+            self.hs_send_timeouts.store(0, .release);
         }
 
         /// Caller holds Connection.mu.
         pub fn armHandshakeSendTimer(self: *Connection, ep: anytype) void {
-            const failures = self.hs_send_failures.load(.acquire);
-            if (failures == 0 or self.hs_send_timer_armed) return;
-            const delay_ns = self.rec.rtt.computePtoNsWithBackoff(failures - 1, self.rec.timer_granularity_ns);
-            const delay_ms = std.math.clamp(delay_ns / std.time.ns_per_ms, 1, std.math.maxInt(u32));
+            if (self.hs_send_timer_armed or !self.hs_send_deferred.load(.acquire)) return;
+            const delay_ns = self.rec.rtt.computePtoNsWithBackoff(self.hs_send_timeouts.load(.acquire), self.rec.timer_granularity_ns);
+            const delay_ms = std.math.clamp(delay_ns / std.time.ns_per_ms, 1, max_handshake_send_delay_ms);
             _ = ep.scheduleConnPto(self, .HandshakeSend, @intCast(delay_ms)) catch return self.markPtoDirty();
             self.hs_send_timer_armed = true;
+        }
+
+        /// Whether the output still waits, so that it has to be sent now.
+        /// Caller holds Connection.mu.
+        pub fn handshakeSendTimerExpired(self: *Connection) bool {
+            self.hs_send_timer_armed = false;
+            if (self.closed or !self.hs_send_deferred.swap(false, .acq_rel)) return false;
+            self.hs_send_timeouts.store(self.hs_send_timeouts.load(.acquire) +| 1, .release);
+            return true;
         }
 
         /// Server: send HANDSHAKE_DONE when the handshake is complete. The

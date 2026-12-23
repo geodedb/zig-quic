@@ -611,10 +611,11 @@ pub const Connection = struct {
     /// idle timeout expires (the production msft-graph --workers 16
     /// reproducer that surfaced this bug).
     pending_hs_send: bool = false,
-    /// How many times in a row a lasting socket error held back handshake
-    /// output, see `deferHandshakeSend`. 0: none waits for its timer. Written
-    /// under endpoint_rx_serial_mu, read under Connection.mu.
-    hs_send_failures: std.atomic.Value(u32) = .init(0),
+    /// A lasting socket error held back handshake output, which waits for its
+    /// timer. See `deferHandshakeSend`.
+    hs_send_deferred: std.atomic.Value(bool) = .init(false),
+    /// How many of these timers expired since such output last went out.
+    hs_send_timeouts: std.atomic.Value(u32) = .init(0),
     /// The timer for it runs. Guarded by Connection.mu.
     hs_send_timer_armed: bool = false,
     // Temporary demo flag: whether server auto-echo response on stream 0 was sent
@@ -1394,7 +1395,8 @@ pub const Connection = struct {
         self.handshake_done_pn = null;
         self.handshake_done_seen = false;
         self.pending_hs_send = false;
-        self.hs_send_failures = .init(0);
+        self.hs_send_deferred = .init(false);
+        self.hs_send_timeouts = .init(0);
         self.hs_send_timer_armed = false;
         self.last_handshake_error = null;
         self.key_install_error = null;
@@ -2320,6 +2322,8 @@ pub const Connection = struct {
     pub const classifiedSendError = methods_a.classifiedSendError;
     pub const deferHandshakeSend = methods_a.deferHandshakeSend;
     pub const armHandshakeSendTimer = methods_a.armHandshakeSendTimer;
+    pub const handshakeSendTimerExpired = methods_a.handshakeSendTimerExpired;
+    pub const noteHandshakeSent = methods_a.noteHandshakeSent;
     pub const dropHandshakeKeysAfterDone = methods_a.dropHandshakeKeysAfterDone;
     pub const acceptPeerTransportParameters = methods_a.acceptPeerTransportParameters;
     pub const handleInitialCrypto = methods_a.handleInitialCrypto;

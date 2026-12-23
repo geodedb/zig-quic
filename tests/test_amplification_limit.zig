@@ -389,6 +389,25 @@ test "many Initial packets in one datagram draw one ACK" {
     try testing.expectEqual(counted + to_server.items.len, s.bytes_rx_unvalidated);
 }
 
+test "a packet of an unknown version behind another packet draws no Version Negotiation" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(&id, .{});
+    defer r.stop();
+    const s = try r.accept();
+    const c = r.pair.conn;
+    try testing.expectEqual(@as(usize, 8), c.peer_initial_dcid.len);
+    var datagram: std.ArrayList(u8) = .empty;
+    defer datagram.deinit(a);
+    try appendPing(&datagram, c, initialKeys(c, .client), 100, 1200);
+    try appendEmptyPacket(&datagram, 0xc0, 0x0a0a0a0a, std.mem.readInt(u64, c.peer_initial_dcid.bytes[0..8], .big));
+    r.inject(datagram.items);
+    // The connection counted all that went out.
+    try testing.expectEqual(r.server.sent, s.bytes_tx_unvalidated);
+}
+
 test "Version Negotiation packets draw nothing from a server" {
     try support.skipUnsupported();
     const id = try support.Identity.create();

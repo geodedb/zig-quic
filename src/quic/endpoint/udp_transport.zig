@@ -400,13 +400,14 @@ pub const UdpTransport = struct {
             .SUCCESS => rc,
             .AGAIN => error.WouldBlock,
             .NOBUFS, .NOMEM => error.SystemResources,
+            .MSGSIZE => error.MessageTooBig,
             else => error.Unexpected,
         };
     }
 
     // Posix-based send for non-Linux platforms. Maps platform errno to error.WouldBlock
-    // for EAGAIN, a lack of buffers to error.SystemResources, and propagates other
-    // errors as error.Unexpected. ECN/cmsg paths are not
+    // for EAGAIN, a lack of buffers to error.SystemResources, EMSGSIZE to
+    // error.MessageTooBig, and propagates other errors as error.Unexpected. ECN/cmsg paths are not
     // exercised here — ECN extraction is Linux-only via recvmsg ancillary data; non-Linux
     // returns null ECN.
     //
@@ -426,6 +427,7 @@ pub const UdpTransport = struct {
             return switch (std.c.errno(rc)) {
                 .AGAIN => error.WouldBlock,
                 .NOBUFS, .NOMEM => error.SystemResources,
+                .MSGSIZE => error.MessageTooBig,
                 else => error.Unexpected,
             };
         }
