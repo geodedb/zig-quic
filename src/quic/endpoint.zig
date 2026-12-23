@@ -689,6 +689,56 @@ const undelivered_timeout_ms: u64 = 30_000;
 /// A PING frame (RFC 9000 §19.2).
 const ping_frame: u8 = 0x01;
 
+/// Most timers handled in one go while Endpoint.mu is held. The rest follows in
+/// the next poll cycle.
+const max_expired_timers_per_call = 64;
+
+/// The connections that expired timers point to. Such a pointer may be stale,
+/// so it is only compared until `isLive` confirms it.
+const TimerConns = struct {
+    /// Sorted, each once.
+    addresses: [max_expired_timers_per_call]usize = undefined,
+    live: [max_expired_timers_per_call]bool = @splat(false),
+    len: usize = 0,
+
+    fn init(timers: []const Timer) TimerConns {
+        var self: TimerConns = .{};
+        var all: [max_expired_timers_per_call]usize = undefined;
+        var n: usize = 0;
+        for (timers) |t| if (t.conn) |c| {
+            all[n] = @intFromPtr(c);
+            n += 1;
+        };
+        std.mem.sortUnstable(usize, all[0..n], {}, std.sort.asc(usize));
+        for (all[0..n]) |address| {
+            if (self.len > 0 and self.addresses[self.len - 1] == address) continue;
+            self.addresses[self.len] = address;
+            self.len += 1;
+        }
+        return self;
+    }
+
+    fn find(self: *const TimerConns, c: *const conn_mod.Connection) ?usize {
+        return std.sort.binarySearch(usize, self.addresses[0..self.len], @intFromPtr(c), struct {
+            fn order(address: usize, item: usize) std.math.Order {
+                return std.math.order(address, item);
+            }
+        }.order);
+    }
+
+    /// Record that `c` exists. True if it is in the set and was not marked yet.
+    fn mark(self: *TimerConns, c: *const conn_mod.Connection) bool {
+        const i = self.find(c) orelse return false;
+        if (self.live[i]) return false;
+        self.live[i] = true;
+        return true;
+    }
+
+    fn isLive(self: *const TimerConns, c: *const conn_mod.Connection) bool {
+        return self.live[self.find(c) orelse return false];
+    }
+};
+
 pub const Endpoint = struct {
 
     // GAP-0200: Fine-grained locking for concurrent poll + handler throughput.
@@ -796,6 +846,8 @@ pub const Endpoint = struct {
     unowned_retired: usize = 0,
     // `freeUndelivered` has to run in this or the next poll cycle.
     undelivered_due: std.atomic.Value(bool) = .init(false),
+    // How often expired timers searched the connection table. (protected by mu)
+    timer_conn_searches: usize = 0,
     // How often a destroy searched the whole route cache. (protected by mu)
     route_cache_searches: usize = 0,
 
@@ -3326,19 +3378,23 @@ pub const Endpoint = struct {
         return eff;
     }
 
-    /// Returns true if `c` still appears in either the live `conns` map or the
-    /// `retired` list. Used by processExpiredTimers to guard against UAF when a
-    /// Timer-captured *Connection has been freed before its deadline fires.
-    /// Caller must hold mu.
-    fn isConnectionLive(self: *Endpoint, c: *conn_mod.Connection) bool {
-        var it = self.conns.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* == c) return true;
+    /// Look for the connections of `set` in `conns` and `retired`, in one
+    /// search. Half-open connections of clients that nobody authenticated have
+    /// timers too, so a search for each timer would let them slow down all
+    /// workers. Caller holds mu.
+    fn markLive(self: *Endpoint, set: *TimerConns) void {
+        if (set.len == 0) return;
+        self.timer_conn_searches += 1;
+        var missing = set.len;
+        var it = self.conns.valueIterator();
+        while (it.next()) |c| {
+            missing -= @intFromBool(set.mark(c.*));
+            if (missing == 0) return;
         }
-        for (self.retired.items) |rc| {
-            if (rc == c) return true;
+        for (self.retired.items) |c| {
+            missing -= @intFromBool(set.mark(c));
+            if (missing == 0) return;
         }
-        return false;
     }
 
     /// Put paced datagrams a batched send did not take back in the timer
@@ -3364,7 +3420,7 @@ pub const Endpoint = struct {
     /// re-acquires timer_mu before returning.
     fn processExpiredTimers(self: *Endpoint, now_ms: i64) void {
         // Collect expired timers under timer_mu (already held by caller)
-        var expired_buf: [64]Timer = undefined;
+        var expired_buf: [max_expired_timers_per_call]Timer = undefined;
         var expired_count: usize = 0;
 
         // Sub-millisecond timers (paced sends) need ns precision; capture once.
@@ -3390,6 +3446,10 @@ pub const Endpoint = struct {
         // Validate the pointer against the live connection set (`conns`) and
         // the retired-but-not-destroyed list (`retired`) before touching it.
         // Dead connections produce a no-op; live ones still PTO-expire.
+        // The result holds until the end of this function: a connection is
+        // freed only by destroyConnections, which takes mu.
+        var conns = TimerConns.init(expired_buf[0..expired_count]);
+        self.markLive(&conns);
         //
         // #165 + #183 closure: collect paced sends into a sendBatch buffer
         // so a single `sendmmsg` syscall flushes up to UdpBatchCap packets at
@@ -3441,7 +3501,7 @@ pub const Endpoint = struct {
                 .Generic => {
                     if (t.paced) {
                         if (t.conn) |c| {
-                            if (!self.isConnectionLive(c)) {
+                            if (!conns.isLive(c)) {
                                 if (t.payload) |bytes| self.allocator.free(bytes);
                                 continue;
                             }
@@ -3458,7 +3518,7 @@ pub const Endpoint = struct {
                     }
                 },
                 .AppAckDelay => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     // CANARY: REQ=REQ-QUIC-HC-149; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ServerDelayedAppAck; STATUS=IMPL; TEST=server_stream_ack_policy_defers_first_stream_ack_and_acks_second; OWNER=transport; UPDATED=2026-05-29
                     // The receive path defers the first server-side STREAM-only
                     // standalone ACK so request/response workloads can piggyback
@@ -3494,7 +3554,7 @@ pub const Endpoint = struct {
                     };
                 },
                 .PtoInitial => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     // CANARY: REQ=REQ-QUIC-HC-070; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PtoRecoveryMutex; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
                     // PTO expiry touches recovery packet accounting,
                     // retransmission buffers, and packet-number state. Serialize
@@ -3530,7 +3590,7 @@ pub const Endpoint = struct {
                     c.setPtoExpiredInitial();
                 },
                 .PtoHandshake => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                     if (c.closed or !c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
@@ -3555,7 +3615,7 @@ pub const Endpoint = struct {
                     c.setPtoExpiredHandshake();
                 },
                 .PtoApp => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                     if (c.closed or !c.pto_app_active or c.pto_app_id != t.id) continue;
@@ -3570,7 +3630,7 @@ pub const Endpoint = struct {
                     }
                 },
                 .LossTime => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                     if (c.closed or c.loss_timer_id != t.id) continue;
@@ -3586,7 +3646,7 @@ pub const Endpoint = struct {
                     c.onLossTimerExpired(@intCast(@max(nowNsMonotonic(), 0)));
                 },
                 .HandshakeSend => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                     // False: sent in the meantime, for example with an answer.
@@ -3595,10 +3655,10 @@ pub const Endpoint = struct {
                     self.pending_hs_send_due.store(true, .release);
                 },
                 .PathValidation => if (t.conn) |c| {
-                    if (self.isConnectionLive(c)) self.onPathValidationTimer(c, t.id);
+                    if (conns.isLive(c)) self.onPathValidationTimer(c, t.id);
                 },
                 .Pmtud => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     // A PMTUD probe is a 1-RTT packet: under Connection.mu
                     // like the PTO probes above (SONNY-4379, NEWGAP-22).
                     c.lockForEndpoint();

@@ -947,3 +947,73 @@ test "a long poll wakes up to expire connections" {
     try testing.expect(pair.accepted.?.closed);
     try testing.expect(nowMs() - start < 50_000);
 }
+
+test "expired timers search the connection table once" {
+    try support.skipUnsupported();
+    var cfg = serverConfig();
+    var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
+    defer server.deinit();
+    var conns: [40]*Connection = undefined;
+    try makeConns(&server, &conns);
+    for (conns) |c| {
+        c.closed = false;
+        c.pto_app_active = true;
+    }
+    // 64 timers are handled in one go. The connection of the last one is only
+    // in `retired`, and those of the others have one timer or two.
+    const retired = conns[conns.len - 1];
+    var expected: usize = 0;
+    for (0..64) |i| {
+        const c = if (i == 63) retired else conns[i % (conns.len - 1)];
+        try hooks.pushTimer(&server, .{ .deadline_ms = 1, .id = 1000 + i, .kind = .PtoApp, .conn = c });
+        c.pto_app_id = 1000 + i;
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    {
+        server.mu.lockUncancelable(io);
+        defer server.mu.unlock(io);
+        var keys: std.ArrayList(@FieldType(@FieldType(Endpoint, "conns").KV, "key")) = .empty;
+        defer keys.deinit(testing.allocator);
+        var it = server.conns.iterator();
+        while (it.next()) |entry| if (entry.value_ptr.* == retired) try keys.append(testing.allocator, entry.key_ptr.*);
+        for (keys.items) |key| _ = server.conns.remove(key);
+        try server.retired.append(testing.allocator, retired);
+    }
+    const before = server.timer_conn_searches;
+    server.forceExpireAllTimers();
+    try testing.expectEqual(before + 1, server.timer_conn_searches);
+    // Each connection got the timer that it waited for.
+    for (conns) |c| expected += @intFromBool(c.pto_app_count > 0);
+    try testing.expectEqual(conns.len, expected);
+
+    // Without expired timers there is no search.
+    server.forceExpireAllTimers();
+    try testing.expectEqual(before + 1, server.timer_conn_searches);
+}
+
+const Timer = @typeInfo(@TypeOf(hooks.pushTimer)).@"fn".params[1].type.?;
+
+test "a timer whose connection is gone does nothing" {
+    try support.skipUnsupported();
+    var cfg = serverConfig();
+    var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
+    defer server.deinit();
+    var conns: [2]*Connection = undefined;
+    try makeConns(&server, &conns);
+    // Any access to it ends the test.
+    const gone: *Connection = @ptrFromInt(@alignOf(Connection) * 64);
+    server.test_capture_enabled = true;
+    defer _ = dropCaptures(&server);
+    var id: u64 = 1000;
+    for (std.enums.values(@FieldType(Timer, "kind"))) |kind| {
+        for ([_]bool{ false, true }) |paced| {
+            if (paced and kind != .Generic) continue;
+            const payload = if (paced) try testing.allocator.dupe(u8, "late") else null;
+            try hooks.pushTimer(&server, .{ .deadline_ms = 1, .id = id, .kind = kind, .conn = gone, .paced = paced, .payload = payload });
+            id += 1;
+        }
+    }
+    server.forceExpireAllTimers();
+    try testing.expectEqual(@as(usize, 0), server.timers.items.len);
+    try testing.expectEqual(@as(usize, 0), dropCaptures(&server));
+}
