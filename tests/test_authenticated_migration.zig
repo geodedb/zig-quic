@@ -989,6 +989,32 @@ test "an address closes older connections only when it is validated" {
     try testing.expect(older.closed);
 }
 
+test "an older connection that moves to the address of a younger one leaves both open" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    var client = try Endpoint.init(a, "127.0.0.1:0", &s.pair.client_cfg);
+    defer client.deinit();
+    const younger = try s.acceptFrom(&client);
+    try testing.expect(younger.idle.created_ns > s.conn.idle.created_ns);
+
+    _ = try s.deliver(younger.peer, &ping);
+    try s.answerChallenge(younger.peer);
+    try testing.expect(s.at(younger.peer));
+    try testing.expect(s.conn.address_validated);
+    // The younger one has had its sweep; the one of this connection is to come.
+    younger.stale_swept = true;
+    s.conn.stale_swept = false;
+    for (0..2) |_| {
+        s.server.last_sweep_ns.store(0, .release);
+        try s.pair.pollServer();
+    }
+    try testing.expect(s.conn.stale_swept);
+    try testing.expect(!s.conn.closed);
+    try testing.expect(!younger.closed);
+}
+
 test "a packet is processed once" {
     try support.skipUnsupported();
     var s: Setup = undefined;
@@ -1150,4 +1176,102 @@ test "a Handshake packet validates only the address that it came from" {
     // It authenticated.
     try testing.expectEqual(@as(u64, pn), s.conn.pn_handshake.max);
     try testing.expect(!s.conn.address_validated);
+}
+
+/// 2001:db8::`last`, port 4001. The host needs no route to it.
+fn address6(last: u8) SockAddr {
+    var out: SockAddr = .{};
+    const bytes = std.mem.asBytes(&out.storage);
+    @memset(bytes, 0);
+    var sin6: std.posix.sockaddr.in6 = .{
+        .port = std.mem.nativeToBig(u16, 4001),
+        .flowinfo = 0,
+        .addr = .{ 0x20, 0x01, 0x0d, 0xb8 } ++ .{0} ** 11 ++ .{last},
+        .scope_id = 0,
+    };
+    out.len = @intCast(@sizeOf(std.posix.sockaddr.in6));
+    @memcpy(bytes[0..@sizeOf(std.posix.sockaddr.in6)], std.mem.asBytes(&sin6));
+    return out;
+}
+
+/// Stands for a network that takes every datagram.
+fn discard(_: *anyopaque, _: SockAddr, data: []const u8) anyerror!usize {
+    return data.len;
+}
+
+test "a connection moves between IPv6 addresses" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    s.id = try support.Identity.create();
+    defer s.id.deinit();
+    s.anchors = .{s.id.ca};
+    s.pair = .{
+        .server_cfg = .{ .alpn = &support.alpn, .inline_server_cert_der = s.id.cert, .inline_server_priv_p256 = s.id.key, .exempt_localhost = false },
+        .client_cfg = .{ .alpn = &support.alpn, .inline_ca_chain_der = &s.anchors },
+    };
+    s.pair.server = Endpoint.init(a, "[::1]:0", &s.pair.server_cfg) catch return error.SkipZigTest; // a host without IPv6
+    defer s.pair.server.deinit();
+    s.pair.client = try Endpoint.init(a, "[::1]:0", &s.pair.client_cfg);
+    defer s.pair.client.deinit();
+    var buf: [48]u8 = undefined;
+    s.pair.conn = try api.connect(&s.pair.client, try std.fmt.bufPrint(&buf, "[::1]:{d}", .{api.getPort(&s.pair.server)}), support.server_name);
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (!s.pair.conn.handshake_done_seen) {
+        if (support.nowMs() > deadline) return error.HandshakeTimeout;
+        try s.pair.poll();
+    }
+    for (0..10) |_| try s.pair.poll();
+    s.server = &s.pair.server;
+    s.conn = s.pair.accepted orelse return error.NotAccepted;
+    s.home = s.conn.peer;
+    s.server.test_capture_enabled = true;
+    defer s.server.captureClear();
+    s.server.transport.sendFn = discard;
+    s.server.transport.sendBatchFn = null;
+
+    // The addresses differ in the last byte only.
+    for ([_]u8{ 1, 2 }) |last| {
+        const len = try s.deliver(address6(last), &ping);
+        try testing.expect(s.at(address6(last)));
+        try testing.expect(!s.conn.address_validated);
+        try testing.expectEqual(@as(u64, len), s.conn.bytes_rx_unvalidated);
+        try testing.expect(s.takeSentTo(address6(last)) <= 3 * len);
+        try s.answerChallenge(address6(last));
+        try testing.expect(s.conn.address_validated);
+        s.server.captureClear();
+    }
+    try testing.expectEqual(@as(usize, 1), try s.mappedAddresses());
+}
+
+test "acknowledgments, probes and a close count each byte once after a move" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const c = s.conn;
+    var received: u64 = 0;
+    var sent: u64 = 0;
+    // A large packet gives credit for all that follows.
+    var padded = [_]u8{0} ** 1100;
+    padded[0] = ping[0];
+    for ([_][]const u8{ &padded, &ping, &ping, &ping }) |frames| {
+        received += try s.deliver(address(4001), frames);
+        sent += s.takeSentTo(address(4001));
+        try testing.expectEqual(received, c.bytes_rx_unvalidated);
+        try testing.expectEqual(sent, c.bytes_tx_unvalidated);
+    }
+    const acknowledged = sent;
+    s.server.forceExpireAllTimers();
+    _ = try s.server.pollWithStats(0);
+    sent += s.takeSentTo(address(4001));
+    try testing.expect(sent > acknowledged);
+    try testing.expectEqual(sent, c.bytes_tx_unvalidated);
+
+    const before_close = sent;
+    try api.closeConnection(c, 0);
+    sent += s.takeSentTo(address(4001));
+    try testing.expect(sent > before_close);
+    try testing.expect(!c.address_validated);
+    try testing.expectEqual(sent, c.bytes_tx_unvalidated);
+    try testing.expect(sent <= 3 * received);
 }

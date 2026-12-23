@@ -781,3 +781,18 @@ test "a failed handshake closes the connection under its lock" {
     try testing.expect(witness.locked);
     try testing.expect(s.last_handshake_error != null);
 }
+
+test "a refusal counts once for the amplification limit" {
+    try support.skipUnsupported();
+    const certs = try Certs.create();
+    defer certs.deinit();
+    var half: HalfOpen = undefined;
+    try half.start(&certs, spoilAlpn);
+    defer half.stop();
+    // The acknowledgement of the first half.
+    const before = half.conn.bytes_tx_unvalidated;
+    try testing.expect(before > 0);
+    try half.sendRest();
+    const seen = try expectOneClose(&half.server, &half.peer, no_application_protocol);
+    try testing.expectEqual(before + seen.bytes, half.conn.bytes_tx_unvalidated);
+}

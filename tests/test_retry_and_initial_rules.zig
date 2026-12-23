@@ -921,3 +921,30 @@ test "a server that has accepted the ClientHello ignores another source connecti
     try testing.expectEqual(@as(u64, 40), s.pn_initial.max);
     try f.complete();
 }
+
+test "an endpoint whose Retry found no memory is freed" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        errdefer std.debug.print("allocation {d}\n", .{index});
+        var f: Fixture = undefined;
+        try f.start(id, false);
+        // Straight after the packet: no later step cleans up. The testing
+        // allocator reports what leaks or is freed twice.
+        defer f.pair.stop();
+        const c = f.pair.conn;
+        const bytes = try packet.encodeRetry(a, c.version, c.our_scid.bytes[0..c.our_scid.len], &other_cid, c.original_dcid.bytes[0..c.original_dcid.len], "token");
+        defer a.free(bytes);
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = index });
+        f.pair.client.allocator = failing.allocator();
+        f.pair.client.testInject(c.peer, bytes);
+        f.pair.client.allocator = a;
+        if (!failing.has_induced_failure) {
+            try testing.expect(c.retry_received);
+            break;
+        }
+    }
+    try testing.expect(index > 3);
+}

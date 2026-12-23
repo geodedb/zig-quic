@@ -78,3 +78,41 @@ test "Version Negotiation pins the connection and waits for its owner without th
     ep.testInject(c.peer, bytes);
     try std.testing.expectEqual(@as(u32, 0x0a0a0a0a), c.version);
 }
+
+test "several workers take one Version Negotiation packet once" {
+    var alloc = std.testing.allocator;
+    var cfg = api.QuicConfig{ .alpn = &[_][]const u8{"h3"}, .allow_insecure = true, .compatible_vn = true };
+    for (0..20) |_| {
+        const ep = try api.endpointInit(&alloc, "127.0.0.1:0", &cfg);
+        defer api.endpointDeinit(ep);
+        var addr_buf: [64]u8 = undefined;
+        const c = try ep.connectClient(try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{api.getPort(ep)}));
+        c.initial_version = 0x0a0a0a0a;
+        c.version = c.initial_version;
+        const bytes = try pkt.encodeVersionNegotiation(alloc, c.our_scid.bytes[0..c.our_scid.len], c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len], &.{pkt.QUIC_V1});
+        defer alloc.free(bytes);
+
+        // What one packet makes the client send.
+        const sent_before = c.pn_initial_tx;
+        ep.testInject(c.peer, bytes);
+        const one = c.pn_initial_tx - sent_before;
+        try std.testing.expect(one > 0);
+        c.version = c.initial_version;
+        c.version_negotiated = false;
+        const start = c.pn_initial_tx;
+
+        var receivers: [4]VnReceiver = @splat(.{ .ep = ep, .peer = c.peer, .bytes = bytes });
+        var threads: [receivers.len]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads, &receivers) |*thread, *receiver| {
+                thread.* = try std.Thread.spawn(.{}, VnReceiver.run, .{receiver});
+                started += 1;
+            }
+        }
+        try std.testing.expectEqual(pkt.QUIC_V1, c.version);
+        try std.testing.expectEqual(start + one, c.pn_initial_tx);
+        try std.testing.expectEqual(@as(u32, 0), c.endpoint_rx_refs.load(.acquire));
+    }
+}

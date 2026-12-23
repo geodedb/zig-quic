@@ -1061,3 +1061,228 @@ test "an endpoint with a server certificate follows a Retry for a connection tha
     try testing.expect(!accepted.retry_received);
     try testing.expectEqual(@as(usize, 0), both.retry_conn_searches);
 }
+
+test "a first packet with a frame that is not allowed creates no connection" {
+    const pad = [_]u8{0} ** 8;
+    const bad = [_][]const u8{
+        &([_]u8{0x01} ++ pad ++ .{0x08}), // STREAM without its fields
+        &([_]u8{0x01} ++ pad ++ .{ 0x10, 0x01 }), // MAX_DATA
+        &([_]u8{0x01} ++ pad ++ .{0x1e}), // HANDSHAKE_DONE
+        &([_]u8{0x01} ++ pad ++ .{ 0x1d, 0x00, 0x00 }), // the application's CONNECTION_CLOSE
+        &([_]u8{0x01} ++ pad ++ .{ 0x40, 0x7f }), // unknown type
+        // An ACK: the server has sent nothing yet.
+        &([_]u8{0x01} ++ pad ++ .{ 0x02, 0x00, 0x00, 0x00, 0x00 }),
+    };
+    for (accept_modes) |defer_accept| {
+        var s: Server = undefined;
+        try s.start(.{ .alpn = &.{}, .enable_retry = false, .defer_accept_until_stream = defer_accept });
+        defer s.stop();
+        for (bad, 0..) |frames, i| {
+            errdefer std.debug.print("case {d}, deferred accept {}\n", .{ i, defer_accept });
+            try s.injectInitial(@intCast(5000 + i), .{ .frames = frames });
+            try s.expectConnections(0);
+            try testing.expectEqual(@as(u32, 0), s.ep.unvalidated_count.load(.acquire));
+            try testing.expectEqual(@as(u32, 0), s.ep.open_count.load(.acquire));
+            try testing.expectEqual(@as(usize, 0), s.ep.captureLen());
+        }
+        // The address and connection ID are not spoilt for a good packet.
+        try s.injectInitial(5000, .{});
+        try s.expectConnections(1);
+    }
+}
+
+test "clients that vanish leave room for a new client without Retry" {
+    const flood = 512; // max_unvalidated_connections
+    const hooks = @import("quic_endpoint").testing_hooks;
+    for (accept_modes) |defer_accept| {
+        errdefer std.debug.print("deferred accept {}\n", .{defer_accept});
+        var s: Server = undefined;
+        try s.start(.{ .alpn = &.{}, .enable_retry = false, .defer_accept_until_stream = defer_accept });
+        defer s.stop();
+        for (0..flood) |i| {
+            var dcid: [8]u8 = undefined;
+            std.mem.writeInt(u64, &dcid, i, .big);
+            try s.injectInitial(@intCast(5000 + i), .{ .dcid = &dcid });
+        }
+        try s.expectConnections(flood);
+        try testing.expectEqual(@as(u32, flood), s.ep.unvalidated_count.load(.acquire));
+        s.ep.captureClear();
+        try s.injectInitial(6000, .{});
+        a.free((try s.takeRetry()).bytes);
+        try s.expectConnections(flood);
+
+        // Past the handshake limit. One poll frees 64 at most.
+        hooks.sweepConnections(&s.ep, (support.nowMs() + 31_000) * std.time.ns_per_ms);
+        for (0..2 * flood / 64) |_| _ = try s.ep.pollWithStats(0);
+        try s.expectConnections(0);
+        try testing.expectEqual(@as(usize, 0), s.ep.retired.items.len);
+        try testing.expectEqual(@as(usize, 0), s.ep.unowned_retired);
+        for ([_]*std.atomic.Value(u32){ &s.ep.unvalidated_count, &s.ep.open_count, &s.ep.half_open_count }) |count| {
+            try testing.expectEqual(@as(u32, 0), count.load(.acquire));
+        }
+
+        s.ep.captureClear();
+        try s.injectInitial(6001, .{});
+        try s.expectConnections(1);
+        try testing.expect(!(try s.connection()).address_validated);
+    }
+}
+
+/// Sends Initial packets from ever new addresses, like a poll worker that
+/// takes them from the socket, until `stop` is set.
+const Flood = struct {
+    ep: *Endpoint,
+    /// Distinguishes the connection IDs and addresses of the senders.
+    number: u8,
+    stop: *const std.atomic.Value(bool),
+    failure: ?anyerror = null,
+
+    fn run(self: *Flood) void {
+        self.send() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn send(self: *Flood) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var n: u32 = 0;
+        while (!self.stop.load(.acquire)) : (n += 1) {
+            var dcid: [8]u8 = @splat(self.number);
+            std.mem.writeInt(u32, dcid[4..], n, .big);
+            const bytes = try (Initial{ .dcid = &dcid }).datagram();
+            defer a.free(bytes);
+            self.ep.testInject(SockAddr.ipv4(127, 0, 1, self.number, @intCast(5000 + n % 50_000)), bytes);
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+    }
+};
+
+const Worker = struct {
+    ep: *Endpoint,
+    stop: *const std.atomic.Value(bool),
+    failure: ?anyerror = null,
+
+    fn run(self: *Worker) void {
+        while (!self.stop.load(.acquire)) {
+            _ = self.ep.pollWithStats(1) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
+    }
+};
+
+test "clients connect while others flood several workers" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const max_connections = 32;
+    const handshake_ms = 5000;
+    // Until connections expire and one sweep per second has freed them.
+    const patience_ms = 10 * handshake_ms;
+    for (accept_modes) |defer_accept| {
+        errdefer std.debug.print("deferred accept {}\n", .{defer_accept});
+        const server_cfg: support.cfg.QuicConfig = .{
+            .alpn = &support.alpn,
+            .inline_server_cert_der = id.cert,
+            .inline_server_priv_p256 = id.key,
+            .exempt_localhost = false,
+            .enable_retry = false,
+            .defer_accept_until_stream = defer_accept,
+            .max_connections = max_connections,
+            .handshake_timeout_ms = handshake_ms,
+        };
+        var server = try Endpoint.init(a, "127.0.0.1:0", &server_cfg);
+        defer server.deinit();
+        const client_cfg: support.cfg.QuicConfig = .{ .alpn = &support.alpn, .inline_ca_chain_der = &anchors };
+        var client = try Endpoint.init(a, "127.0.0.1:0", &client_cfg);
+        defer client.deinit();
+        var addr_buf: [32]u8 = undefined;
+        const server_addr = try std.fmt.bufPrint(&addr_buf, "127.0.0.1:{d}", .{support.api.getPort(&server)});
+
+        var stop_workers: std.atomic.Value(bool) = .init(false);
+        var stop_flood: std.atomic.Value(bool) = .init(false);
+        var workers: [4]Worker = @splat(.{ .ep = &server, .stop = &stop_workers });
+        var floods: [2]Flood = undefined;
+        for (&floods, 1..) |*flood, n| flood.* = .{ .ep = &server, .number = @intCast(n), .stop = &stop_flood };
+        var threads: [workers.len + floods.len]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer {
+                stop_flood.store(true, .release);
+                stop_workers.store(true, .release);
+                for (threads[0..started]) |thread| thread.join();
+            }
+            for (&workers) |*worker| {
+                threads[started] = try std.Thread.spawn(.{}, Worker.run, .{worker});
+                started += 1;
+            }
+            for (&floods) |*flood| {
+                threads[started] = try std.Thread.spawn(.{}, Flood.run, .{flood});
+                started += 1;
+            }
+
+            const deadline = support.nowMs() + patience_ms;
+            while (server.unvalidated_count.load(.acquire) < max_connections / 2) {
+                if (support.nowMs() > deadline) return error.FloodStalled;
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            var first: std.ArrayList(@FieldType(@FieldType(Endpoint, "conns").KV, "key")) = .empty;
+            defer first.deinit(a);
+            {
+                server.mu.lockUncancelable(io);
+                defer server.mu.unlock(io);
+                var keys = server.conns.keyIterator();
+                while (keys.next()) |key| try first.append(a, key.*);
+            }
+            // One client meets the first of the flood, the other what took
+            // their places.
+            for (0..2) |round| {
+                errdefer std.debug.print("client {d}\n", .{round});
+                const conn = try support.api.connect(&client, server_addr, support.server_name);
+                while (!conn.handshake_done_seen) {
+                    if (support.nowMs() > deadline) return error.HandshakeStalled;
+                    _ = try client.pollWithStats(1);
+                    try expectBounded(&server, max_connections);
+                }
+                // Later a sweep may free places before the client's first packet.
+                if (round == 0) try testing.expect(conn.retry_received);
+                while (round == 0) {
+                    if (support.nowMs() > deadline) return error.FloodNotFreed;
+                    server.mu.lockUncancelable(io);
+                    const left = for (first.items) |key| {
+                        if (server.conns.get(key)) |c| if (!c.address_validated) break true;
+                    } else false;
+                    server.mu.unlock(io);
+                    if (!left and server.unvalidated_count.load(.acquire) == max_connections / 2) break;
+                    try expectBounded(&server, max_connections);
+                    _ = try client.pollWithStats(1);
+                }
+            }
+
+            stop_flood.store(true, .release);
+            while (server.unvalidated_count.load(.acquire) > 0 or server.half_open_count.load(.acquire) > 0) {
+                if (support.nowMs() > deadline) return error.FloodNotFreed;
+                _ = try client.pollWithStats(1);
+            }
+        }
+        for (workers) |worker| if (worker.failure) |err| return err;
+        for (floods) |flood| if (flood.failure) |err| return err;
+        try testing.expectEqual(@as(u32, 2), server.open_count.load(.acquire));
+        for (0..4) |_| _ = try server.pollWithStats(0);
+        try testing.expectEqual(@as(usize, 0), server.unowned_retired);
+        try testing.expectEqual(@as(usize, 2), try countConnections(&server));
+    }
+}
+
+/// The connections that hold memory: open ones, and those not freed yet.
+fn expectBounded(ep: *Endpoint, max_connections: usize) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    ep.mu.lockUncancelable(io);
+    defer ep.mu.unlock(io);
+    try testing.expect(try countConnections(ep) <= max_connections);
+    try testing.expect(ep.unowned_retired <= max_connections);
+    try testing.expect(ep.unvalidated_count.load(.acquire) <= max_connections / 2);
+}

@@ -678,3 +678,30 @@ test "an Initial packet in a small datagram draws no Retry behind another packet
     s.inject(datagram.items);
     try testing.expectEqual(@as(usize, 0), s.meter.datagrams);
 }
+
+test "a flight and its probes count each byte once" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(&id, .{});
+    defer r.stop();
+    const s = try r.accept();
+    // Credit for the probe.
+    var pings: std.ArrayList(u8) = .empty;
+    defer pings.deinit(a);
+    try appendPing(&pings, r.pair.conn, initialKeys(s, .client), 100, 1200);
+    r.inject(pings.items);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const before = r.server.sent;
+    {
+        s.endpoint_rx_serial_mu.lockUncancelable(io);
+        defer s.endpoint_rx_serial_mu.unlock(io);
+        try r.pair.server.sendPtoProbe(s, .PtoHandshake);
+    }
+    try testing.expect(r.server.sent > before);
+    try testing.expect(!s.address_validated);
+    try testing.expectEqual(r.server.sent, s.bytes_tx_unvalidated);
+    try testing.expectEqual(r.server.received, s.bytes_rx_unvalidated);
+    try testing.expectEqual(@as(usize, 0), r.server.excess);
+}
