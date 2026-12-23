@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A server with `enable_retry = false` answers new clients with a Retry while 512 of its connections, or half of `max_connections` if that is less, have a client whose address is not validated. Such a client needs one more round trip.
+- `popAccepted` and `waitForAccepted` return connections in the order of their arrival.
+
+### Fixed
+
+- A server creates a connection only for an Initial packet that it can decrypt and whose destination connection ID has at least 8 bytes.
+- A client takes the server's connection ID only from a packet that it can decrypt.
+- A server takes at most 16 KiB of CRYPTO data from a client in Initial packets.
+
 ## [0.1.60] - 2026-12-21
 
 ### Changed
