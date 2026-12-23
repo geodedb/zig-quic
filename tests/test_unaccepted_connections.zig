@@ -129,6 +129,12 @@ fn endOne(setup: *const Setup, server: *Endpoint, ending: Ending) !void {
 const warm_up_rounds = 4;
 const measured_rounds = 12;
 
+/// Room in the endpoint's timer list for more timers than one connection
+/// sets. The list keeps its largest capacity, and how many timers are
+/// pending at once depends on how fast the host is: without this room the
+/// list could grow, once, in a measured round.
+const reserved_timers = 32;
+
 fn expectFreed(ending: Ending) !void {
     try support.skipUnsupported();
     var setup: Setup = undefined;
@@ -137,6 +143,8 @@ fn expectFreed(ending: Ending) !void {
     var counter = testing.FailingAllocator.init(a, .{});
     var server = try Endpoint.init(counter.allocator(), "127.0.0.1:0", &setup.server_config);
     defer server.deinit();
+    try server.timers.ensureTotalCapacity(server.allocator, reserved_timers);
+    try server.timer_index.ensureTotalCapacity(reserved_timers);
     var before: usize = 0;
     for (0..warm_up_rounds + measured_rounds) |round| {
         if (round == warm_up_rounds) before = counter.allocated_bytes - counter.freed_bytes;
