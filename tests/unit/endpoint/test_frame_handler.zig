@@ -155,9 +155,10 @@ fn mockSendFn(peer: conn_mod.SockAddr, data: []const u8) !usize {
 
 // Test helper: Create test FrameContext
 /// The peer may send frames for a stream of ours only once we opened it.
-fn openStreamZero(conn: *conn_mod.Connection) void {
+fn openStreamZero(conn: *conn_mod.Connection) !void {
     conn.opened_bidi = 1;
     conn.peer_max_streams_bidi = 1;
+    _ = try conn.ensureStreamRx(0);
 }
 
 fn createTestContext(conn: *conn_mod.Connection) frame_handler.FrameContext {
@@ -240,7 +241,7 @@ test "RFC 9000 §19.16 - RETIRE_CONNECTION_ID retires CID" {
 test "RFC 9000 §19.8 - STREAM frame is ack-eliciting" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
-    openStreamZero(conn);
+    try openStreamZero(conn);
     var ctx = createTestContext(conn);
 
     const s = frame.Stream{
@@ -259,7 +260,7 @@ test "RFC 9000 §19.8 - STREAM frame is ack-eliciting" {
 test "RFC 9000 §19.8 - STREAM frame with FIN flag" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
-    openStreamZero(conn);
+    try openStreamZero(conn);
     var ctx = createTestContext(conn);
 
     const s = frame.Stream{
@@ -395,7 +396,7 @@ test "RFC 9000 §19.19 - CONNECTION_CLOSE sets saw_close" {
 test "RFC 9000 §19.10 - MAX_STREAM_DATA updates peer limit" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
-    openStreamZero(conn);
+    try openStreamZero(conn);
     var ctx = createTestContext(conn);
 
     const m = frame.MaxStreamData{
@@ -414,7 +415,7 @@ test "RFC 9000 §19.10 - MAX_STREAM_DATA updates peer limit" {
 test "RFC 9000 §19.10 - MAX_STREAM_DATA is ack-eliciting" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
-    openStreamZero(conn);
+    try openStreamZero(conn);
     var ctx = createTestContext(conn);
 
     const m = frame.MaxStreamData{
@@ -516,10 +517,12 @@ test "QC-05 - MAX_STREAM_DATA for a peer-initiated uni stream is STREAM_STATE_ER
 // STREAM_DATA_BLOCKED Frame Tests (RFC 9000 §19.13)
 // =============================================================================
 
-test "RFC 9000 §19.13 - STREAM_DATA_BLOCKED is ack-eliciting and sends nothing for an unknown stream" {
+test "RFC 9000 §19.13 - STREAM_DATA_BLOCKED is ack-eliciting and sends nothing for a released stream" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
-    openStreamZero(conn);
+    // Opened, and no state is left.
+    conn.opened_bidi = 1;
+    conn.peer_max_streams_bidi = 1;
     var ctx = createTestContext(conn);
 
     const sdb = frame.StreamDataBlocked{
@@ -715,7 +718,7 @@ test "RFC 9000 §13.2.1 - Ack-eliciting frames are correctly identified" {
 test "RFC 9000 §4 - Flow control limits are updated correctly" {
     const conn = try createTestConnection();
     defer destroyTestConnection(conn);
-    openStreamZero(conn);
+    try openStreamZero(conn);
     conn.peer_max_data = 1000;
     conn.peer_max_streams_bidi = 10;
     conn.peer_max_streams_uni = 5;
