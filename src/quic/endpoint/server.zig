@@ -85,7 +85,7 @@ pub fn pushAccepted(allocator: std.mem.Allocator, accepted: *std.ArrayList(*conn
 ///   Connection pointer if queue non-empty, null otherwise
 pub fn popAccepted(accepted: *std.ArrayList(*conn_mod.Connection)) ?*conn_mod.Connection {
     if (accepted.items.len == 0) return null;
-    return accepted.swapRemove(0);
+    return accepted.orderedRemove(0);
 }
 
 /// Hash a socket address for connection routing.

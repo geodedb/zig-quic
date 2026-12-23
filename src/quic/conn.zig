@@ -651,6 +651,9 @@ pub const Connection = struct {
     stale_swept: bool = false,
     // Server-side: whether this connection has been enqueued for accept()
     accepted_enqueued: bool = false,
+    /// The endpoint's count of connections with an unvalidated address, while
+    /// this one is counted in it; see `releaseUnvalidatedSlot`.
+    unvalidated_slot: std.atomic.Value(?*std.atomic.Value(u32)) = .init(null),
     // Guard flag to keep deinit idempotent across layered cleanup paths.
     deinit_called: bool = false,
     // Observability span tracking the connection lifetime. When
@@ -1412,6 +1415,7 @@ pub const Connection = struct {
         self.last_rx_ns = 0;
         self.stale_swept = false;
         self.accepted_enqueued = false;
+        self.unvalidated_slot = .init(null);
         self.deinit_called = false;
         self.app_echo_sent = false;
         // Initialize connection ID management
@@ -1532,6 +1536,8 @@ pub const Connection = struct {
     pub fn deinit(self: *Connection) void {
         if (self.deinit_called) return;
         self.deinit_called = true;
+        // Not earlier: until here a closed connection holds its memory.
+        self.releaseUnvalidatedSlot();
 
         // Observability: if a span is still active when the connection is
         // torn down without an explicit close (caller dropped on the
@@ -2154,6 +2160,13 @@ pub const Connection = struct {
         self.close_notify_ctx = ctx;
         self.close_notify_fn = f;
         if (self.closed) self.notifyClosed();
+    }
+
+    /// Stop counting this connection as one with an unvalidated address. Any
+    /// thread, repeatable.
+    pub fn releaseUnvalidatedSlot(self: *Connection) void {
+        const count = self.unvalidated_slot.swap(null, .acq_rel) orelse return;
+        _ = count.fetchSub(1, .acq_rel);
     }
 
     pub fn markClosed(self: *Connection) void {

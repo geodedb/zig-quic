@@ -47,6 +47,8 @@ pub const RxContext = struct {
     endpoint_mu: ?*std.Io.Mutex = null,
     generated_token_secret: *const [32]u8 = undefined,
     max_connections: usize = 10000,
+    /// Endpoint.unvalidated_count, for admission.
+    unvalidated_count: ?*std.atomic.Value(u32) = null,
     short_header_timing: ?*ShortHeaderTimingStats = null,
     // Server-side 0-RTT anti-replay cache (RFC 8446 S8, RFC 9001 S9.2).
     // Shared across all server connections on this endpoint.

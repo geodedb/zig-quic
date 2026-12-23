@@ -237,6 +237,7 @@ fn processHandshakeResolvedWithHeader(
     if (conn.*.role == .Server and !conn.*.address_validated) {
         logger.debugPrint("processHandshake: Validating client address after Handshake packet\n", .{});
         conn.*.address_validated = true;
+        conn.*.releaseUnvalidatedSlot();
         conn.*.bytes_rx_unvalidated = 0;
         conn.*.bytes_tx_unvalidated = 0;
         // Another worker may have recomputed the PTO just now, seen that the

@@ -14,6 +14,13 @@ const logger = @import("quic_logger");
 /// amount for one message, and no certificate chain in use comes near it.
 pub const max_buffered_bytes: usize = 65536;
 
+/// Most CRYPTO data that a server takes from a client in Initial packets, in
+/// order or not. Anyone can send it, so it is less than for the Handshake space.
+/// RFC 9000 §7.5 asks for 4096 bytes. A ClientHello with a post-quantum key share
+/// has about 2 KB with X25519MLKEM768 and 4 KB with several large shares, and a
+/// HelloRetryRequest makes the client send a second one in the same stream.
+pub const max_client_initial_bytes: usize = 16 * 1024;
+
 /// Most fragments held for one CRYPTO stream. It bounds the bookkeeping for a
 /// flood of tiny fragments, and still admits the 4096 bytes of RFC 9000 §7.5
 /// if every fragment holds a single byte.

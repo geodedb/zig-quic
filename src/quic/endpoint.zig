@@ -723,6 +723,10 @@ pub const Endpoint = struct {
     closed_conn_mu: std.Io.Mutex = std.Io.Mutex.init,
     closed_conn_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
+    // Server connections whose client's address is not validated yet; see
+    // unvalidatedLimit in incoming.zig.
+    unvalidated_count: std.atomic.Value(u32) = .init(0),
+
     // Dead-connection reaper throttle (opt-in via cfg.dead_conn_reap_ms > 0).
     // The poll loop runs `reapDeadConnections` at most once per
     // dead_conn_reap_sweep_interval_ms so the per-connection idle scan costs
@@ -1131,11 +1135,11 @@ pub const Endpoint = struct {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         if (self.accepted.items.len == 0) return null;
-        // CANARY: REQ=REQ-QUIC-HC-107; FEATURE="High-Concurrency Connection Admission"; ASPECT=AcceptedQueueO1Pop; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-27
-        // Accept order is not a protocol contract. Avoid O(n) front removal
-        // under the endpoint mutex when hundreds of completed handshakes enter
-        // the accepted queue at once.
-        return self.accepted.swapRemove(0);
+        // CANARY: REQ=REQ-QUIC-HC-107; FEATURE="High-Concurrency Connection Admission"; ASPECT=AcceptedQueueArrivalOrder; STATUS=TESTED; TEST=test_connection_admission; OWNER=transport; UPDATED=2026-12-23
+        // In arrival order: taking the last one next would keep an early
+        // client waiting for as long as new ones arrive. Moving the rest of
+        // the queue copies 8 bytes for each connection in it.
+        return self.accepted.orderedRemove(0);
     }
 
     /// Block until a connection is available or timeout expires.
@@ -1152,7 +1156,7 @@ pub const Endpoint = struct {
         while (true) {
             self.mu.lockUncancelable(io);
             if (self.accepted.items.len > 0) {
-                const conn = self.accepted.swapRemove(0);
+                const conn = self.accepted.orderedRemove(0);
                 self.mu.unlock(io);
                 return conn;
             }
@@ -1294,6 +1298,7 @@ pub const Endpoint = struct {
             .endpoint_ctx = self,
             .more_initials = more_initials,
             .datagram_credit = datagram_credit,
+            .unvalidated_count = &self.unvalidated_count,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
             .anti_replay_cache = self.anti_replay_cache,
@@ -1636,17 +1641,15 @@ pub const Endpoint = struct {
     }
 
     /// Drop every `endpoint_destroying` member from a connection list in one
-    /// pass. Order is not significant for `accepted`/`retired`, so `swapRemove`
-    /// keeps it O(list-len).
+    /// pass. Keeps the order: `accepted` is a queue.
     fn dropDestroyingFromConnList(list: *std.ArrayList(*conn_mod.Connection)) void {
-        var i: usize = 0;
-        while (i < list.items.len) {
-            if (list.items[i].endpoint_destroying.load(.acquire)) {
-                _ = list.swapRemove(i);
-            } else {
-                i += 1;
-            }
+        var kept: usize = 0;
+        for (list.items) |c| {
+            if (c.endpoint_destroying.load(.acquire)) continue;
+            list.items[kept] = c;
+            kept += 1;
         }
+        list.shrinkRetainingCapacity(kept);
     }
 
     // CANARY: REQ=REQ-QUIC-HC-052; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ShortHeaderRxLifetimeGuard; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26

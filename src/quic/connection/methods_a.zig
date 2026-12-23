@@ -7,6 +7,7 @@ const recovery = @import("quic_recovery");
 const ks = @import("quic_tls");
 const logger = @import("quic_logger");
 const handshake_order = @import("../endpoint/handshake_order.zig");
+const max_client_initial_bytes = @import("crypto_buffer.zig").max_client_initial_bytes;
 
 pub fn bind(comptime Connection: type) type {
     return struct {
@@ -804,6 +805,8 @@ pub fn bind(comptime Connection: type) type {
             offset: u64,
             data: []const u8,
         ) !bool {
+            if (space == .Initial and self.role == .Server and
+                offset +| data.len > max_client_initial_bytes) return error.BufferFull;
             const expected = cryptoRxOffset(self, space).*;
             if (offset > expected) {
                 const buffer = switch (space) {

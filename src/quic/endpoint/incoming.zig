@@ -405,6 +405,32 @@ pub const InitialPrepareResult = union(enum) {
 /// uses the server's ID, which has 8 bytes as well.
 const min_initial_dcid_len: usize = 8;
 
+/// Most connections of clients that have not shown yet that they receive at
+/// their address (RFC 9000 §8.1). A sender that builds valid Initial packets
+/// can fill this from forged addresses.
+///
+/// When it is full, a new client gets a Retry. An honest one answers it from
+/// its address and is then admitted without counting here, one round trip
+/// later. So this limit locks nobody out, and only clients that receive at
+/// their address can use up the rest of `max_connections`.
+///
+/// At 512, these connections hold at most 8 MB of buffered Initial data
+/// (`max_client_initial_bytes` each).
+const max_unvalidated_connections: usize = 512;
+
+/// At most half of all connections, so that some are left for the clients that
+/// answer a Retry.
+fn unvalidatedLimit(max_connections: usize) usize {
+    if (max_connections == 0) return max_unvalidated_connections;
+    return @max(1, @min(max_unvalidated_connections, max_connections / 2));
+}
+
+fn needsRetry(ctx: *const RxContext) bool {
+    if (ctx.cfg.enable_retry) return true;
+    const count = ctx.unvalidated_count orelse return false;
+    return count.load(.acquire) >= unvalidatedLimit(ctx.max_connections);
+}
+
 // CANARY: REQ=REQ-QUIC-HC-082; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ConnectionLimitMapEntryBudget; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
 //
 // Server connections are registered in the endpoint map under both the
@@ -424,7 +450,9 @@ fn maxConnectionMapEntries(max_connections: usize) usize {
 // A connection is created only when `authenticated` says that the packet was
 // decrypted. That stops garbage and damaged packets, which would otherwise
 // hold a connection each. It does not identify the sender: anyone can compute
-// Initial keys from the packet (RFC 9001 §5.2).
+// Initial keys from the packet (RFC 9001 §5.2). A sender that builds valid
+// packets is bounded by unvalidatedLimit, and by max_connections if it receives
+// at its address.
 pub fn prepareInitialConnection(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -490,12 +518,13 @@ pub fn prepareInitialConnection(
         const now_ns: i128 = compat.nanoTimestamp();
         const now_ms: u64 = @intCast(if (now_ns > 0) @as(u128, @intCast(now_ns)) / std.time.ns_per_ms else 0);
         var retry_odcid_buf: [20]u8 = undefined;
-        const retry_odcid = if (ctx.cfg.enable_retry and token_bytes.len > 0)
+        // Also without enable_retry: a Retry may have gone out at the limit.
+        const retry_odcid = if (token_bytes.len > 0)
             token_mod.verifyAndExtractDcid(token_bytes, client_ip_bytes, secret, now_ms, &retry_odcid_buf)
         else
             null;
 
-        if (ctx.cfg.enable_retry and retry_odcid == null) {
+        if (retry_odcid == null and needsRetry(ctx)) {
             if (client_ip_bytes.len == 0) return .consumed;
 
             var retry_scid: [8]u8 = undefined;
@@ -650,6 +679,10 @@ pub fn prepareInitialConnection(
             c_new.accepted_enqueued = true;
         }
 
+        if (!c_new.address_validated) if (ctx.unvalidated_count) |count| {
+            _ = count.fetchAdd(1, .acq_rel);
+            c_new.unvalidated_slot.store(count, .release);
+        };
         break :blk c_new;
     };
 
@@ -734,6 +767,7 @@ pub fn processInitialResolved(
     if (conn.role == .Server and !conn.address_validated and is_localhost and !ctx.cfg.enable_retry and ctx.cfg.exempt_localhost) {
         logger.debugPrint("[LOCALHOST] Auto-validating localhost address - bypassing amplification limits\n", .{});
         conn.address_validated = true;
+        conn.releaseUnvalidatedSlot();
         conn.bytes_rx_unvalidated = 0;
         conn.bytes_tx_unvalidated = 0;
     }
@@ -859,6 +893,7 @@ pub fn processInitialResolved(
 
     if (token_valid) {
         conn.address_validated = true;
+        conn.releaseUnvalidatedSlot();
         conn.new_token_pending = true;
     }
 
