@@ -2408,6 +2408,7 @@ pub const Connection = struct {
     pub const onAckCrypto = methods_crypto.onAckCrypto;
     pub const pollTlsCrypto = methods_crypto.pollTlsCrypto;
     pub const resendLostCrypto = methods_crypto.resendLostCrypto;
+    pub const sendInitialFlight = methods_crypto.sendInitialFlight;
     pub const resetCryptoRecovery = methods_crypto.resetCryptoRecovery;
     pub const retainFlight = methods_crypto.retainFlight;
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;

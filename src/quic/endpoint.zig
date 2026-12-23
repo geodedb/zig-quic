@@ -2691,7 +2691,10 @@ pub const Endpoint = struct {
             c.retry_reject_integrity +%= 1;
             return;
         }
-        if (c.handshake_done_seen) {
+        // RFC 9000 §17.2.5.2: once the client has processed a packet from the
+        // server, it discards every Retry. crypto_rx_off_initial also covers a
+        // packet that was dropped after TLS had accepted a part of it.
+        if (c.handshake_done_seen or c.pn_initial.have_any or c.crypto_rx_off_initial > 0 or c.hs_rx_keys != null) {
             c.retry_reject_post_handshake +%= 1;
             return;
         }
@@ -2702,14 +2705,36 @@ pub const Endpoint = struct {
             return;
         }
 
-        // Store token and update version/DCID for next Initial
-        c.initial_token.clearRetainingCapacity();
-        // Token storage is critical for Retry flow -- without it the next Initial
-        // will be rejected by the server. Log and abandon Retry processing on OOM.
-        _ = c.initial_token.appendSlice(self.allocator, token_bytes) catch |err| {
-            logger.debugPrint("[ENDPOINT] Retry token storage failed: {s}\n", .{@errorName(err)});
+        // Everything that can fail comes first: without memory the Retry has
+        // no effect, and the server repeats it when the client probes.
+        var restart = self.prepareRetry(c, token_bytes) catch |err| {
+            logger.warn("Retry not applied: {s}", .{@errorName(err)});
             return;
         };
+        restartWithRetry(c, &restart, version, scid);
+
+        // A send that fails is repeated by the probe timeout.
+        c.sendInitialFlight();
+        c.computeAndMaybeArmPtoInitial(self);
+    }
+
+    fn prepareRetry(self: *Endpoint, c: *conn_mod.Connection, token: []const u8) !client_mod.RetryRestart {
+        if (c.local_transport_params_raw == null) {
+            try handshake_integration.setupClientTransportParams(c, &self.cfg, self.allocator);
+        }
+        return client_mod.prepareRetry(self.allocator, c, &self.cfg, token);
+    }
+
+    /// Take over what prepareRetry built. Nothing here can fail. The caller
+    /// holds endpoint_rx_serial_mu. Application threads read the send keys
+    /// under Connection.mu, so the state changes under it as well.
+    fn restartWithRetry(c: *conn_mod.Connection, restart: *const client_mod.RetryRestart, version: u32, scid: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        c.lockForEndpoint();
+        defer c.mu.unlock(io);
+
+        c.initial_token.deinit(c.allocator.*);
+        c.initial_token = restart.token;
         c.retry_received = true;
         c.retry_apply_count +%= 1;
         c.version = version;
@@ -2720,67 +2745,30 @@ pub const Endpoint = struct {
 
         // RFC 9000 §17.2.5: Client restarts Initial-space handshake state after Retry.
         // Keep transmit PN monotonic for interop trace checkers that enforce non-reset PN.
-        c.pn_initial = .{};
+        // No packet from the server was processed, so there are no other keys.
         c.initial_rx_keys = null;
         c.initial_tx_keys = null;
-        c.hs_rx_keys = null;
-        c.hs_tx_keys = null;
         c.app_rx_keys = null;
         c.app_tx_keys = null;
         c.app_rx_secret = null;
         c.app_tx_secret = null;
-        c.crypto_tx_off_initial = 0;
-        c.crypto_rx_off_initial = 0;
-        c.crypto_retx_initial_off = 0;
-        c.resetCryptoRecovery();
-        if (c.crypto_retx_initial) |retx| {
-            self.allocator.free(retx);
-            c.crypto_retx_initial = null;
-        }
-        c.keylog_handshake_logged = false;
-        c.keylog_app_logged = false;
-        c.keylog_client_traffic_epoch = 0;
-        c.keylog_server_traffic_epoch = 0;
         c.tls_inbox.clearRetainingCapacity();
         c.peer_finished_verified = false;
-        c.server_hello_sent = false;
-        c.handshake_packet_sent = false;
-        c.handshake_done_sent = false;
-        c.handshake_done_seen = false;
 
-        // Recreate client TLS context so a fresh ClientHello is generated for the post-Retry Initial.
-        if (c.tls_context) |tls_ctx| {
-            tls_ctx.deinit();
-            const local_tp: []const u8 = c.local_transport_params_raw orelse &[_]u8{};
-            const fresh_tls = handshake_integration.createTlsContext(
-                self.allocator,
-                .Client,
-                self.cfg.alpn,
-                local_tp,
-                null,
-                null,
-                self.cfg.allow_insecure,
-                false,
-                self.cfg.inline_client_cert_der,
-                self.cfg.inline_client_priv_key,
-                self.cfg.inline_ca_chain_der, // GAP-0838: CA trust anchors (post-Retry rebuild)
-            ) catch return;
-            tls_ctx.* = fresh_tls;
-            // The server starts its CRYPTO stream again as well.
-            c.crypto_buffer_initial.clear(self.allocator);
-            c.resetCryptoOrder();
-            if (c.server_name) |name| {
-                tls_ctx.config.server_name = name;
-            }
-        } else {
-            return;
-        }
+        c.resetCryptoRecovery();
+        if (c.crypto_retx_initial) |old| c.allocator.free(old);
+        c.crypto_retx_initial = restart.client_hello;
+        c.crypto_retx_initial_off = 0;
+        c.crypto_tx_off_initial = restart.client_hello.len;
+        // The server starts its CRYPTO stream again as well.
+        c.crypto_buffer_initial.clear(c.allocator.*);
+        c.resetCryptoOrder();
 
-        // Resend Initial with token -- failure here means the client cannot
-        // complete the handshake after Retry; log for diagnosis.
-        self.clientSendInitialProbeSerialized(c) catch |err| {
-            logger.debugPrint("[ENDPOINT] Initial probe resend after Retry failed: {s}\n", .{@errorName(err)});
-        };
+        c.tls_context_mu.lockUncancelable(io);
+        defer c.tls_context_mu.unlock(io);
+        const tls_ctx = c.tls_context.?; // prepareRetry checked it
+        tls_ctx.deinit();
+        tls_ctx.* = restart.tls;
     }
 
     fn processIncomingDatagram(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, ecn_bits: ?u8) void {

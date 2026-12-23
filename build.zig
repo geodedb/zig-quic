@@ -3211,6 +3211,18 @@ pub fn build(b: *std.Build) void {
     b.step("test-handshake-loss", "Verify that the handshake recovers from lost datagrams").dependOn(&run_handshake_loss.step);
     if (filter == null) test_step.dependOn(&run_handshake_loss.step);
 
+    const retry_initial_tests = addTst(b, testlog_mod, compat_mod, "tests/test_retry_and_initial_rules.zig", target, optimize);
+    retry_initial_tests.root_module.addImport("quic_api", quic_api_mod);
+    retry_initial_tests.root_module.addImport("quic_config", quic_config_mod);
+    retry_initial_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    retry_initial_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    retry_initial_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    retry_initial_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    retry_initial_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_retry_initial = b.addRunArtifact(retry_initial_tests);
+    b.step("test-retry-initial", "Verify which Retry and Initial packets a connection accepts").dependOn(&run_retry_initial.step);
+    if (filter == null) test_step.dependOn(&run_retry_initial.step);
+
     const crypto_retx_tests = addTst(b, testlog_mod, compat_mod, "tests/unit/connection/test_crypto_retx.zig", target, optimize);
     crypto_retx_tests.root_module.addImport("quic_conn", quic_conn_mod);
     const run_crypto_retx = b.addRunArtifact(crypto_retx_tests);

@@ -213,6 +213,11 @@ pub fn bind(comptime Connection: type) type {
             _ = sendMissing(self, space, true, std.math.maxInt(usize));
         }
 
+        /// Client: send the kept ClientHello for the first time after a Retry.
+        pub fn sendInitialFlight(self: *Connection) void {
+            _ = sendMissing(self, .Initial, true, std.math.maxInt(usize));
+        }
+
         /// RFC 9002 §6.2.4: send unacknowledged CRYPTO data, or a PING when
         /// there is none. The data of the other space goes along: otherwise a
         /// lost flight takes one timeout, twice as long each time, per space.

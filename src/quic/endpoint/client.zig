@@ -24,6 +24,7 @@ const conn_mod = @import("quic_conn");
 const packet = @import("quic_packet");
 const frame = @import("quic_frame");
 const ks = @import("quic_tls");
+const tls13 = @import("quic_tls13");
 const types = @import("types");
 const handshake_integration = @import("handshake_integration");
 
@@ -178,7 +179,6 @@ pub fn createClientConnection(
 
     // Initialize TLS Context for modular TLS 1.3 (Phase 21.2)
     // Client doesn't need certificates (server auth only)
-    const tls13 = @import("quic_tls13");
     var ctx_value: ?tls13.Context = handshake_integration.createTlsContext(
         allocator.*,
         .Client,
@@ -399,6 +399,46 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
     const sent = try ctx.send_fn(ctx.sender_ctx, ctx.peer, pkt);
     c.noteCryptoSent(.Initial, pn, crypto_range.offset, crypto_range.len);
     c.onPacketSent(.Initial, pn, sent, true);
+}
+
+/// What a Retry replaces in a connection (RFC 9000 §17.2.5.3).
+pub const RetryRestart = struct {
+    tls: tls13.Context,
+    client_hello: []u8,
+    token: std.ArrayList(u8),
+};
+
+/// Build a TLS context with its ClientHello, and copy the token. The
+/// connection does not change, so its handshake can continue after an error.
+/// The caller holds the connection's endpoint_rx_serial_mu.
+pub fn prepareRetry(allocator: std.mem.Allocator, c: *conn_mod.Connection, cfg: anytype, token: []const u8) !RetryRestart {
+    if (c.tls_context == null) return error.NoTlsContext;
+    var token_copy: std.ArrayList(u8) = .empty;
+    errdefer token_copy.deinit(allocator);
+    try token_copy.appendSlice(allocator, token);
+
+    var fresh = try handshake_integration.createTlsContext(
+        allocator,
+        .Client,
+        cfg.alpn,
+        &.{}, // set below: the context keeps its own copy
+        null,
+        null,
+        cfg.allow_insecure,
+        false,
+        cfg.inline_client_cert_der,
+        cfg.inline_client_priv_key,
+        cfg.inline_ca_chain_der, // GAP-0838: CA trust anchors
+    );
+    errdefer fresh.deinit();
+    if (c.server_name) |name| fresh.config.server_name = name;
+    if (c.local_transport_params_raw) |params| try fresh.setTransportParameters(params);
+    handshake_integration.setCurrentConnection(c);
+    defer handshake_integration.clearCurrentConnection();
+    try fresh.startClientHandshake();
+    // Before the copy of `fresh`, because it empties a buffer in there.
+    const client_hello = try fresh.pollCrypto(allocator, .Initial);
+    return .{ .tls = fresh, .client_hello = client_hello, .token = token_copy };
 }
 
 /// Helper function to hash bytes (for connection lookup).
