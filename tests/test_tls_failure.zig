@@ -140,10 +140,21 @@ fn spoilAlpn(hello: *Hello) !void {
     hello.bytes[at + 7] ^= 0x20;
 }
 
+/// `hello` with an initial_source_connection_id that differs from the one in
+/// the packet header (RFC 9000 §7.3). TLS accepts it, QUIC does not.
+fn spoilSourceConnectionId(hello: *Hello) !void {
+    var parameter: [2 + 20]u8 = undefined;
+    parameter[0..2].* = .{ 0x0f, @intCast(hello.scid_len) };
+    @memcpy(parameter[2..][0..hello.scid_len], hello.scid[0..hello.scid_len]);
+    const at = std.mem.indexOf(u8, hello.bytes, parameter[0 .. 2 + hello.scid_len]) orelse return error.ParameterNotFound;
+    hello.bytes[at + 2] ^= 1;
+}
+
 const Refusal = struct { spoil: *const fn (*Hello) anyerror!void, code: u64 };
 const refusals = [_]Refusal{
     .{ .spoil = spoilAlpn, .code = no_application_protocol },
     .{ .spoil = spoilTransportParameters, .code = transport_parameter_error },
+    .{ .spoil = spoilSourceConnectionId, .code = transport_parameter_error },
 };
 
 test "a server that refuses a ClientHello sends one CONNECTION_CLOSE and discards the connection" {
@@ -230,22 +241,55 @@ test "a refused connection that the application holds stays valid" {
     }
 }
 
-test "a refusal keeps to the amplification limit" {
+/// The bytes that a server sends to refuse a ClientHello while the
+/// amplification limit (RFC 9000 §8.1) lets it send `budget` more.
+fn refusalWithin(certs: *const Certs, budget: usize) !usize {
+    var half: HalfOpen = undefined;
+    try half.start(certs, spoilAlpn);
+    defer half.stop();
+    try half.sendRest();
+    const received = half.conn.bytes_rx_unvalidated + half.peer.last_len;
+    half.conn.bytes_tx_unvalidated = 3 * received - budget;
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and !half.conn.closed) _ = try half.server.pollWithStats(1);
+    try testing.expect(half.conn.closed);
+    try testing.expectEqual(received, half.conn.bytes_rx_unvalidated);
+    var seen = Seen{};
+    try half.peer.drain(&seen);
+    try testing.expectEqual(seen.closes, seen.datagrams);
+    return seen.bytes;
+}
+
+test "a refusal keeps to the amplification limit, to the byte" {
+    try support.skipUnsupported();
+    const certs = try Certs.create();
+    defer certs.deinit();
+    const size = try refusalWithin(&certs, raw.min_datagram);
+    try testing.expect(size > 0);
+    try testing.expectEqual(size, try refusalWithin(&certs, size));
+    try testing.expectEqual(@as(usize, 0), try refusalWithin(&certs, size - 1));
+    try testing.expectEqual(@as(usize, 0), try refusalWithin(&certs, 0));
+}
+
+/// TLS holds an alert at `level`, and pollTlsCrypto does not hand it out.
+fn expectAlertWithheld(conn: *Connection, level: tls13.EncryptionLevel) !void {
+    try testing.expectError(error.NothingToRead, conn.pollTlsCrypto(a, level));
+    // Without an alert the check above would prove nothing.
+    const alert = try conn.tls_context.?.pollCrypto(a, level);
+    defer a.free(alert);
+    try testing.expect(alert.len > 0);
+}
+
+test "an alert that TLS queues at the Initial level never becomes CRYPTO data" {
     try support.skipUnsupported();
     const certs = try Certs.create();
     defer certs.deinit();
     var half: HalfOpen = undefined;
     try half.start(&certs, spoilAlpn);
     defer half.stop();
-    // As if the server had used up its budget, the next datagram included.
-    half.conn.bytes_tx_unvalidated = 3 * (half.conn.bytes_rx_unvalidated + raw.min_datagram + 100);
     try half.sendRest();
-    const deadline = support.nowMs() + support.exchange_timeout_ms;
-    while (support.nowMs() < deadline and !half.conn.closed) _ = try half.server.pollWithStats(1);
-    try testing.expect(half.conn.closed);
-    var seen = Seen{};
-    try half.peer.drain(&seen);
-    try testing.expectEqual(@as(usize, 0), seen.datagrams);
+    _ = try expectOneClose(&half.server, &half.peer, no_application_protocol);
+    try expectAlertWithheld(half.conn, .Initial);
 }
 
 test "a refusal of reordered CRYPTO data ends the connection too" {
@@ -428,7 +472,37 @@ test "a client that refuses ServerHello says why and ends its connect" {
     const code = handshakeCode(err);
     const seen = try expectOneClose(&waiting.client, &waiting.peer, code);
     // RFC 9000 §14.1: a client pads every datagram with an Initial packet.
-    try testing.expect(seen.smallest >= raw.min_datagram);
+    try testing.expectEqual(raw.min_datagram, seen.smallest);
+}
+
+test "the padding of a client's refusal makes room for the token" {
+    try support.skipUnsupported();
+    const certs = try Certs.create();
+    defer certs.deinit();
+    for ([_]usize{ 63, 64, 300 }) |token_len| {
+        var waiting: WaitingClient = undefined;
+        try waiting.start(&certs);
+        defer waiting.stop();
+        try waiting.conn.initial_token.appendNTimes(waiting.client.allocator, 7, token_len);
+        try waiting.peer.sendCrypto(0, &bare_server_hello);
+        const deadline = support.nowMs() + prompt_ms;
+        while (support.nowMs() < deadline and !waiting.conn.closed) _ = try waiting.client.pollWithStats(1);
+        const code = handshakeCode(waiting.conn.last_handshake_error orelse return error.NoReason);
+        const seen = try expectOneClose(&waiting.client, &waiting.peer, code);
+        try testing.expectEqual(raw.min_datagram, seen.bytes);
+    }
+}
+
+test "connect returns the error when TLS cannot start" {
+    try support.skipUnsupported();
+    const certs = try Certs.create();
+    defer certs.deinit();
+    var config = certs.client();
+    config.inline_client_cert_der = certs.id.cert; // without its key
+    var client = try Endpoint.init(a, "127.0.0.1:0", &config);
+    defer client.deinit();
+    try testing.expectError(error.MismatchedCertificateAndKey, support.api.connect(&client, "127.0.0.1:9", support.server_name));
+    try testing.expectEqual(@as(u32, 0), client.conns.count());
 }
 
 fn handshakeCode(err: anyerror) u64 {
@@ -490,6 +564,7 @@ fn expectOnlyClose(pair: *Pair, ep: *Endpoint, conn: *Connection, first: u64, co
     try testing.expectEqual(@as(usize, 1), seen.closes);
     try testing.expectEqual(@as(?u64, code), seen.code);
     try testing.expectEqual(@as(usize, 0), seen.crypto_frames);
+    try expectAlertWithheld(conn, .Handshake);
 }
 
 test "a server sends no CRYPTO frame after TLS refuses the client's flight" {
@@ -593,7 +668,7 @@ const Session = struct {
     }
 };
 
-test "a server that requires a client certificate refuses a session without one" {
+test "a TLS session without a client certificate fails the check of a server that requires one" {
     try support.skipUnsupported();
     const certs = try Certs.create();
     defer certs.deinit();

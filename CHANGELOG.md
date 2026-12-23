@@ -7,13 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Connection.peer_close_code` holds the error code of the CONNECTION_CLOSE with which the peer ended the handshake.
+
 ### Changed
 
+- Require tls v0.1.32.
+- A server with `require_client_cert` also asks TLS to require the certificate. If the client sends none, `last_handshake_error` is now `ClientCertificateRequired` instead of `PeerNotAuthenticated`.
 - **Breaking:** `allow_insecure = true` now fails with `error.InsecureTestingNotEnabled` unless the build sets `-Dtls-insecure-testing=true` (as a dependency: `.@"tls-insecure-testing" = true`). The option is off by default. Set it in test builds only.
 - The default build and `zig build cli` no longer install `qns-endpoint`, an interop test program that can skip peer authentication. Build it with `zig build qns-endpoint`.
 
 ### Fixed
 
+- A handshake that TLS refuses now ends at once, and the peer receives the reason in CONNECTION_CLOSE. Before, both sides could wait for a timeout.
+- The endpoint now frees a server connection whose handshake fails before the application has accepted it. A connection that the application holds stays valid until the application destroys it.
+- `connect` returns the error when TLS cannot start, for example with a client certificate but no key. Before, it returned a connection that could never complete its handshake.
+- After a TLS error, the endpoint sends no more CRYPTO frames.
 - With `defer_accept_until_stream`, a server connection that ended before the application saw it stayed in memory until the endpoint was destroyed. The endpoint now frees it.
 - With several poll workers, a worker could use a connection that another one had just freed. This concerned short header packets behind a long header packet in the same datagram, and Version Negotiation packets. Both now hold a reference to the connection.
 

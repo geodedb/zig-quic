@@ -46,6 +46,8 @@ pub const RawPeer = struct {
     tx: packet.InitialKeys = undefined,
     rx: packet.InitialKeys = undefined,
     pn: u32 = 0,
+    /// Size of the last datagram.
+    last_len: usize = 0,
 
     const config: support.cfg.QuicConfig = .{ .alpn = &support.alpn };
 
@@ -95,6 +97,7 @@ pub const RawPeer = struct {
         const bytes = try packet.encodeInitialProtected(a, quic_v1, self.dcid[0..self.dcid_len], self.scid[0..self.scid_len], "", self.pn, 2, payload.items, self.tx);
         defer a.free(bytes);
         self.pn += 1;
+        self.last_len = bytes.len;
         try testing.expectEqual(bytes.len, try self.ep.transport.send(self.peer, bytes));
     }
 

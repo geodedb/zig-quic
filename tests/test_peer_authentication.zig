@@ -108,7 +108,8 @@ fn runMtls(server: Identity, client_ca: []const u8, client: ?Identity) !MtlsResu
 }
 
 fn expectRefused(result: MtlsResult, reason: anyerror) !void {
-    try testing.expectEqual(@as(?anyerror, null), result.client_error);
+    // The client's own handshake succeeded; the server ended the connection.
+    try testing.expectEqual(@as(?anyerror, error.ConnectionClosedByPeer), result.client_error);
     try testing.expectEqual(@as(?anyerror, reason), result.server_error);
     try testing.expect(!result.server_accepted_peer);
     try testing.expect(!result.client_confirmed);

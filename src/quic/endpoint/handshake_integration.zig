@@ -127,8 +127,10 @@ pub fn failHandshake(ctx: *HandshakeContext, err: anyerror, code: u64) void {
 }
 
 /// The Initial counterpart of failHandshake, for a connection whose peer may
-/// not have Handshake keys yet (RFC 9000 §10.2.3). The peer gets one packet;
-/// if it is lost, the peer sends its message again and gets another.
+/// not have Handshake keys yet (RFC 9000 §10.2.3). The peer gets one packet.
+/// If a server's is lost, the client sends its ClientHello again and gets
+/// another, once the server has forgotten this connection. If a client's is
+/// lost, the server waits until its idle timeout.
 pub fn failInitial(ctx: *HandshakeContext, err: anyerror, code: u64) void {
     const conn = ctx.conn;
     conn.last_handshake_error = err;
@@ -145,16 +147,18 @@ fn sendInitialClose(ctx: *HandshakeContext, code: u64) !void {
     var fbs = @import("compat").fixedBufWriter(&payload);
     _ = try (frame.Frame{ .connection_close = .{ .error_code = code } }).write(fbs.writer());
     const client = conn.role == .Client;
-    // A client pads; its headers make the datagram exceed the minimum.
-    const len = if (client) payload.len else fbs.getWritten().len;
+    const token: []const u8 = if (client) conn.initial_token.items else "";
+    const written = fbs.getWritten().len;
+    // Only a client pads, and to the minimum: more may exceed the path MTU.
+    const len = if (client) @max(written, payload.len -| initialOverhead(conn, token.len)) else written;
     const pkt = try packet.encodeInitialProtected(
         ctx.allocator.*,
         conn.version,
         conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len],
         conn.our_scid.bytes[0..conn.our_scid.len],
-        if (client) conn.initial_token.items else "",
+        token,
         @as(u32, @truncate(conn.pn_initial_tx)),
-        2,
+        close_pn_len,
         payload[0..len],
         tx_keys,
     );
@@ -165,9 +169,21 @@ fn sendInitialClose(ctx: *HandshakeContext, code: u64) !void {
     conn.pn_initial_tx +%= 1;
 }
 
-/// Whether a server may send `len` more bytes (RFC 9000 §8.1). Exact, unlike
-/// Connection.canSendUnderAmplification, which may exceed the limit by one
-/// datagram.
+/// Packet number bytes in the Initial packet of sendInitialClose.
+const close_pn_len: u8 = 2;
+
+/// Bytes that sendInitialClose adds to its payload (RFC 9000 §17.2.2).
+fn initialOverhead(conn: *const conn_mod.Connection, token_len: usize) usize {
+    const aead_tag_len = 16;
+    const length_len = 2; // for 64 to 16383 bytes
+    const token_length_len: usize = if (token_len < 64) 1 else 2;
+    const connection_ids = @as(usize, conn.peer_initial_scid.len) + conn.our_scid.len;
+    return 1 + 4 + 1 + 1 + connection_ids + token_length_len + token_len + length_len + close_pn_len + aead_tag_len;
+}
+
+/// Whether a server may send `len` more bytes (RFC 9000 §8.1). Compares to the
+/// byte, unlike Connection.canSendUnderAmplification, which may exceed the
+/// limit by one datagram. It knows only what addTxUnvalidated has counted.
 fn fitsAmplificationLimit(conn: *const conn_mod.Connection, len: usize) bool {
     if (conn.role == .Client or conn.address_validated) return true;
     if (conn.exempt_localhost and conn.isLocalhost()) return true;

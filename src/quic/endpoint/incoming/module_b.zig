@@ -319,6 +319,7 @@ fn processHandshakeResolvedWithHeader(
             },
             .connection_close => |close| {
                 conn.*.peer_close_code = close.error_code;
+                conn.*.last_handshake_error = error.ConnectionClosedByPeer;
                 conn.*.markClosed();
                 return;
             },

@@ -3192,7 +3192,7 @@ pub fn build(b: *std.Build) void {
     message_limits_tests.root_module.addImport("quic_tls", quic_tls_mod);
     message_limits_tests.root_module.addImport("quic_build_options", build_options_mod);
     const run_message_limits = b.addRunArtifact(message_limits_tests);
-    b.step("test-message-limits", "Verify that handshake messages with extreme lengths are refused in order").dependOn(&run_message_limits.step);
+    b.step("test-message-limits", "Verify that endpoints survive handshake messages with extreme lengths").dependOn(&run_message_limits.step);
     if (filter == null) test_step.dependOn(&run_message_limits.step);
 
     const unaccepted_tests = addTst(b, testlog_mod, compat_mod, "tests/test_unaccepted_connections.zig", target, optimize);

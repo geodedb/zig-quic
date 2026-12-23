@@ -10,6 +10,7 @@ const std = @import("std");
 const testing = std.testing;
 const support = @import("peer_auth_support.zig");
 const packet = @import("quic_packet");
+const raw = @import("raw_initial_support.zig");
 
 const a = testing.allocator;
 const Endpoint = support.api.QuicEndpoint;
@@ -65,9 +66,24 @@ fn connect(client: *Endpoint, server: *Endpoint) !*Connection {
     return support.api.connect(client, addr, support.server_name);
 }
 
+/// Only stops a hang. A poll that signs a certificate can take over ten
+/// seconds in a Debug build on a busy host.
+const ending_timeout_ms: i64 = 120_000;
+
 fn pollBoth(client: *Endpoint, server: *Endpoint) !void {
     _ = try server.pollWithStats(1);
     _ = try client.pollWithStats(1);
+}
+
+fn printConnection(name: []const u8, c: *const Connection) void {
+    std.debug.print("  {s} {*}: closed {}, error {?}, Handshake keys {}, Finished {}, confirmed {}, CRYPTO read {d}/{d}, packets sent {d}/{d}\n", .{
+        name,                      c,
+        c.closed,                  c.last_handshake_error,
+        c.hs_rx_keys != null,      c.peer_finished_verified,
+        c.handshake_done_seen,     c.crypto_rx_off_initial,
+        c.crypto_rx_off_handshake, c.pn_initial_tx,
+        c.pn_handshake_tx,
+    });
 }
 
 /// One connection of a new client that ends in the way of `ending`.
@@ -81,11 +97,13 @@ fn endOne(setup: *const Setup, server: *Endpoint, ending: Ending) !void {
     fault.hold_handshake = ending.handshakeFrames() != null;
     const conn = try connect(&client, server);
 
-    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    const deadline = support.nowMs() + ending_timeout_ms;
     var seen = false;
     var sent = false;
+    var polls: usize = 0;
     while (support.nowMs() < deadline) {
         try pollBoth(&client, server);
+        polls += 1;
         seen = seen or server.conns.count() > 0;
         if (seen and server.conns.count() == 0) return;
         if (sent) continue;
@@ -101,6 +119,10 @@ fn endOne(setup: *const Setup, server: *Endpoint, ending: Ending) !void {
             sent = true;
         }
     }
+    std.debug.print("{t}: seen {}, sent {}, {d} polls\n", .{ ending, seen, sent, polls });
+    printConnection("client", conn);
+    var it = server.conns.iterator();
+    while (it.next()) |entry| printConnection("server", entry.value_ptr.*);
     return error.ConnectionDidNotEnd;
 }
 
@@ -143,6 +165,36 @@ test "a connection that the peer closes in the handshake is freed" {
 
 test "a connection that the peer closes before its first stream is freed" {
     try expectFreed(.close_before_stream);
+}
+
+test "first Initial packets without a ClientHello leave no closed connection" {
+    try support.skipUnsupported();
+    var setup: Setup = undefined;
+    try setup.init(false);
+    defer setup.deinit();
+    setup.server_config.enable_retry = false; // the hand-made client answers none
+    setup.server_config.max_connections = 2;
+    var hello = try raw.Hello.create();
+    defer hello.deinit();
+    for ([_]bool{ true, false }) |deferred| {
+        setup.server_config.defer_accept_until_stream = deferred;
+        var server = try Endpoint.init(a, "127.0.0.1:0", &setup.server_config);
+        defer server.deinit();
+        var peer = try raw.RawPeer.initClient(&server, &hello);
+        defer peer.deinit();
+        for (0..10) |_| {
+            try peer.newConnectionId();
+            try peer.sendFrames(&.{0x21}); // no such frame type
+            var processed: usize = 0;
+            const deadline = support.nowMs() + support.exchange_timeout_ms;
+            while (support.nowMs() < deadline and processed == 0) processed = (try server.pollWithStats(1)).packets_processed;
+            try testing.expectEqual(@as(usize, 1), processed);
+            // The timers of a poll run after its packets, or in the next one.
+            _ = try server.pollWithStats(1);
+            try testing.expectEqual(@as(usize, 0), server.retired.items.len);
+        }
+        for (server.accepted.items) |conn| try testing.expect(!conn.closed);
+    }
 }
 
 /// Complete a handshake, send one byte on a stream, and close.

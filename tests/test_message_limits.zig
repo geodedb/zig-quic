@@ -190,7 +190,7 @@ const Target = struct {
     }
 };
 
-test "every ClientHello length field at its limits" {
+test "a server survives every ClientHello length field at its limits" {
     try support.skipUnsupported();
     var hello = try Hello.create();
     defer hello.deinit();
@@ -215,7 +215,7 @@ test "every ClientHello length field at its limits" {
     try target.expectAlive();
 }
 
-test "a ClientHello cut at every byte" {
+test "a server survives a ClientHello cut at every byte" {
     try support.skipUnsupported();
     var hello = try Hello.create();
     defer hello.deinit();
@@ -281,37 +281,37 @@ fn expectExtensionHandled(kind: u16, data: []const u8) !void {
 // TLS v0.1.32 reads a server_name with a wrong name length as no server_name,
 // and an ALPN with a wrong list length in EncryptedExtensions as no ALPN. Both
 // may become a decode_error (RFC 8446 §6.2); these tests accept either.
-test "server_name with name length fffb" {
+test "a server survives server_name with name length fffb" {
     try expectExtensionHandled(ext.server_name, &.{ 0, 3, 0, 0xff, 0xfb });
 }
-test "server_name with name length fffc" {
+test "a server survives server_name with name length fffc" {
     try expectExtensionHandled(ext.server_name, &.{ 0, 3, 0, 0xff, 0xfc });
 }
-test "server_name with name length fffd" {
+test "a server survives server_name with name length fffd" {
     try expectExtensionHandled(ext.server_name, &.{ 0, 3, 0, 0xff, 0xfd });
 }
-test "server_name with name length fffe" {
+test "a server survives server_name with name length fffe" {
     try expectExtensionHandled(ext.server_name, &.{ 0, 3, 0, 0xff, 0xfe });
 }
-test "server_name with name length ffff" {
+test "a server survives server_name with name length ffff" {
     try expectExtensionHandled(ext.server_name, &.{ 0, 3, 0, 0xff, 0xff });
 }
-test "signature_algorithms with list length fffe" {
+test "a server survives signature_algorithms with list length fffe" {
     try expectExtensionHandled(ext.signature_algorithms, &.{ 0xff, 0xfe });
 }
-test "signature_algorithms with list length ffff" {
+test "a server survives signature_algorithms with list length ffff" {
     try expectExtensionHandled(ext.signature_algorithms, &.{ 0xff, 0xff });
 }
-test "ALPN with list length fffe" {
+test "a server survives ALPN with list length fffe" {
     try expectExtensionHandled(ext.alpn, &.{ 0xff, 0xfe });
 }
-test "ALPN with list length ffff" {
+test "a server survives ALPN with list length ffff" {
     try expectExtensionHandled(ext.alpn, &.{ 0xff, 0xff });
 }
-test "pre_shared_key with identities length fffe" {
+test "a server survives pre_shared_key with identities length fffe" {
     try expectExtensionHandled(ext.pre_shared_key, &.{ 0xff, 0xfe });
 }
-test "pre_shared_key with identities length ffff" {
+test "a server survives pre_shared_key with identities length ffff" {
     try expectExtensionHandled(ext.pre_shared_key, &.{ 0xff, 0xff });
 }
 
@@ -448,7 +448,10 @@ test "HelloRetryRequest with a cookie of 65400 bytes" {
 
 const Flight = enum { encrypted_extensions, certificate, certificate_verify };
 
-/// The server's flight with the message `kind` changed by `change`.
+/// The server's flight with the message `kind` changed by `change`. The client
+/// must end the connection. This does not show that it does so because of the
+/// changed field: the variants of EncryptedExtensions that hold one extension
+/// alone lack the transport parameters as well.
 fn expectFlightRefused(kind: Flight, comptime change: fn (*Bytes) anyerror!void) !void {
     try support.skipUnsupported();
     const id = try support.Identity.create();
@@ -548,21 +551,21 @@ fn changes(comptime value: u16) type {
     };
 }
 
-test "EncryptedExtensions: ALPN list length fffe" {
+test "a client survives EncryptedExtensions: ALPN list length fffe" {
     try expectFlightRefused(.encrypted_extensions, changes(0xfffe).alpnList);
 }
-test "EncryptedExtensions: ALPN list length ffff" {
+test "a client survives EncryptedExtensions: ALPN list length ffff" {
     try expectFlightRefused(.encrypted_extensions, changes(0xffff).alpnList);
 }
-test "EncryptedExtensions: extension length fffc and ffff" {
+test "a client survives EncryptedExtensions: extension length fffc and ffff" {
     try expectFlightRefused(.encrypted_extensions, changes(0xfffc).extensionLength);
     try expectFlightRefused(.encrypted_extensions, changes(0xffff).extensionLength);
 }
-test "EncryptedExtensions: extensions length fffe and ffff" {
+test "a client survives EncryptedExtensions: extensions length fffe and ffff" {
     try expectFlightRefused(.encrypted_extensions, changes(0xfffe).extensionsLength);
     try expectFlightRefused(.encrypted_extensions, changes(0xffff).extensionsLength);
 }
-test "EncryptedExtensions: supported_groups length fffe and ffff" {
+test "a client survives EncryptedExtensions: supported_groups length fffe and ffff" {
     try expectFlightRefused(.encrypted_extensions, changes(0xfffe).groups);
     try expectFlightRefused(.encrypted_extensions, changes(0xffff).groups);
 }

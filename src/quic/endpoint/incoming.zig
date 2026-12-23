@@ -911,7 +911,9 @@ pub fn processInitialResolved(
             .connection_close => |close| if (conn.role == .Client and conn.hs_rx_keys == null) {
                 // The server refused our ClientHello and has no other keys to
                 // say so (RFC 9000 §10.2.3). Once there are Handshake keys, it
-                // uses those, and this packet may be forged.
+                // uses those, and this packet may be forged. A server ignores
+                // it: a client that refused ServerHello has no other keys
+                // either, but the idle timeout ends such a connection.
                 conn.peer_close_code = close.error_code;
                 conn.last_handshake_error = error.ConnectionClosedByPeer;
                 conn.markClosed();

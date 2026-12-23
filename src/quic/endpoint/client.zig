@@ -297,10 +297,9 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
             try tls_ctx.setTransportParameters(tp_bytes);
         }
 
-        // Start client handshake (generates ClientHello).
-        tls_ctx.startClientHandshake() catch |err| {
-            logger.debugPrint("sendInitialProbe: Context startClientHandshake error: {}\n", .{err});
-        };
+        // Start client handshake (generates ClientHello). No effect once it
+        // has started; an error is final, so a later probe cannot succeed.
+        try tls_ctx.startClientHandshake();
 
         // Poll for the generated ClientHello.
         break :blk c.pollTlsCrypto(ctx.allocator.*, .Initial) catch |err| err_blk: {
