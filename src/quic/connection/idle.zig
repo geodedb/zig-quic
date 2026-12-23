@@ -7,9 +7,19 @@
 
 const std = @import("std");
 
-/// RFC 9000 §10.1: the idle timeout is at least three times the PTO, so that
-/// several probes can be lost before the connection ends.
-pub const min_ptos: u64 = 3;
+/// Longest wait of `threePtosNs`. RFC 9000 names no upper limit, but the PTO
+/// follows the RTT, and the peer decides when it sends the ACK that the RTT is
+/// measured with: one that waits ten minutes would keep its connection for an
+/// hour and a half. 30 s is the default idle timeout. It is reached at a PTO of
+/// 10 s, which is far beyond any network path.
+const max_pto_wait_ns: u64 = 30 * std.time.ns_per_s;
+
+/// Three PTOs, so that several probes can be lost: the least idle timeout (RFC
+/// 9000 §10.1) and the draining period (§10.2), up to `max_pto_wait_ns`. A
+/// longer idle timeout that the endpoints agreed on is not shortened by this.
+pub fn threePtosNs(pto_ns: u64) u64 {
+    return @min(3 *| pto_ns, max_pto_wait_ns);
+}
 
 /// The clock of all times here. Monotonic: a step of the wall clock must not
 /// expire every connection at once.

@@ -15,6 +15,13 @@ test "the smaller non-zero timeout of both endpoints applies" {
     try testing.expectEqual(@as(u64, 0), idle.effectiveTimeoutMs(0, 0));
 }
 
+test "three PTOs have an upper limit" {
+    const s = std.time.ns_per_s;
+    try testing.expectEqual(@as(u64, 3 * s), idle.threePtosNs(s));
+    try testing.expectEqual(@as(u64, 30 * s), idle.threePtosNs(600 * s));
+    try testing.expectEqual(@as(u64, 30 * s), idle.threePtosNs(std.math.maxInt(u64)));
+}
+
 test "a limit is exceeded only strictly after it, and never without a start" {
     try testing.expect(!idle.exceeded(100, 150, 50));
     try testing.expect(idle.exceeded(100, 151, 50));

@@ -734,6 +734,8 @@ pub const Endpoint = struct {
     half_open_count: std.atomic.Value(u32) = .init(0),
     // Members of `retired` that the application never got. (protected by mu)
     unowned_retired: usize = 0,
+    // `freeUndelivered` has something to free that waits for no time to pass.
+    undelivered_due: std.atomic.Value(bool) = .init(false),
 
     // Next timer identifier for scheduleTimer (protected by timer_mu)
     next_timer_id: u64 = 1,
@@ -2417,6 +2419,7 @@ pub const Endpoint = struct {
             {
                 self.sweepConnections(sweep_ns);
             }
+            if (self.undelivered_due.swap(false, .acq_rel)) self.freeUndelivered(sweep_ns);
         }
 
         // CANARY: REQ=REQ-QUIC-HC-035; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PtoDirtyDestroySerialization; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -3427,6 +3430,7 @@ pub const Endpoint = struct {
 
     /// Wake a poll that would sleep past the next connection sweep.
     fn capTimeoutForSweep(self: *Endpoint, timeout_ms: i32) i32 {
+        if (self.undelivered_due.load(.acquire)) return 0;
         if (!self.sweep_needed.load(.acquire)) return timeout_ms;
         const since_ms = @divFloor(conn_mod.idle_mod.nowNs() - self.last_sweep_ns.load(.acquire), std.time.ns_per_ms);
         const due_ms: i32 = @intCast(std.math.clamp(conn_sweep_interval_ms - since_ms, 1, conn_sweep_interval_ms));
@@ -3435,22 +3439,21 @@ pub const Endpoint = struct {
 
     fn sweepConnections(self: *Endpoint, now_ns: i64) void {
         self.reapDeadConnections(now_ns);
-        // More than one batch: sweep again in the next poll cycle.
-        if (self.freeUndelivered(now_ns)) self.last_sweep_ns.store(0, .release);
+        self.freeUndelivered(now_ns);
     }
 
-    /// Free closed connections that the application never got. They stay for
-    /// three PTOs (the draining period, RFC 9000 §10.2), in which the
-    /// application can still accept them and read what they received. Returns
-    /// whether more are due.
-    fn freeUndelivered(self: *Endpoint, now_ns: i64) bool {
+    /// Free closed connections that the application never got. One whose peer
+    /// completed the handshake stays for the draining period (RFC 9000 §10.2),
+    /// in which the application can still accept it and read what it received.
+    /// The others go at once: anyone can start a handshake that fails.
+    fn freeUndelivered(self: *Endpoint, now_ns: i64) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         // The order of api.destroy's callers; no RX ref is held here.
         self.pto_lifetime_mu.lockUncancelable(io);
         defer self.pto_lifetime_mu.unlock(io);
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (self.unowned_retired == 0) return false;
+        if (self.unowned_retired == 0) return;
 
         var batch: [max_undelivered_frees_per_poll_cycle]*conn_mod.Connection = undefined;
         var n: usize = 0;
@@ -3459,14 +3462,16 @@ pub const Endpoint = struct {
             // `endpoint_destroying`: another thread is freeing it already.
             if (c.app_owned or c.endpoint_destroying.load(.acquire)) continue;
             c.lockForEndpoint();
-            const drain_ns = conn_mod.idle_mod.min_ptos *| c.rec.rtt.computePtoNs();
+            const finished = c.peer_finished_verified;
+            const drain_ns = conn_mod.idle_mod.threePtosNs(c.rec.rtt.computePtoNs());
             c.mu.unlock(io);
-            if (!conn_mod.idle_mod.exceeded(c.idle.closed_ns.load(.acquire), now_ns, drain_ns)) continue;
+            if (finished and !conn_mod.idle_mod.exceeded(c.idle.closed_ns.load(.acquire), now_ns, drain_ns)) continue;
             batch[n] = c;
             n += 1;
         }
         self.destroyConnections(batch[0..n]);
-        return n == batch.len;
+        // The rest in the next poll cycle.
+        if (n == batch.len) self.undelivered_due.store(true, .release);
     }
 
     /// Closes connections past one of their limits (`lifecycle.expiryOf`) and
@@ -3557,6 +3562,7 @@ pub const Endpoint = struct {
         conn.retired = true;
         if (!conn.app_owned) {
             self.unowned_retired += 1;
+            if (!conn.peer_finished_verified) self.undelivered_due.store(true, .release);
         } else {
             // Its memory is the application's concern now.
             conn.releaseHalfOpenSlot();

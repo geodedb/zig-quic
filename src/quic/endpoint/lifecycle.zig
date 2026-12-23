@@ -164,7 +164,7 @@ pub fn expiryOf(c: *const conn_mod.Connection, limits: Limits, pto_ns: u64, now_
     const start_ns = t.start_ns.load(.monotonic);
     const timeout_ns = idle_mod.effectiveTimeoutMs(limits.idle_timeout_ms, t.peer_timeout_ms.load(.monotonic)) *| ms;
     if (timeout_ns != 0 and
-        idle_mod.exceeded(start_ns, now_ns, @max(timeout_ns, idle_mod.min_ptos *| pto_ns))) return .idle_timeout;
+        idle_mod.exceeded(start_ns, now_ns, @max(timeout_ns, idle_mod.threePtosNs(pto_ns)))) return .idle_timeout;
 
     // One PING per receive: a peer that does not answer is not kept alive.
     if (!established or limits.keep_alive_interval_ms == 0 or t.sent_since_rx.load(.acquire)) return .keep;

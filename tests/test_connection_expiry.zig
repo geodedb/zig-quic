@@ -159,8 +159,8 @@ test "a client that stops after its first Initial is closed and freed at the dea
         try sweepAtAge(&server, conn, 9_000);
         try testing.expectEqual(@as(usize, 2), server.conns.count());
         try sweepAtAge(&server, conn, 11_000);
-        try testing.expectEqual(@as(usize, 0), server.conns.count());
-        try sweepAfter(&server, 60_000);
+        // At once: it holds no data that the application could still read.
+        _ = try server.pollWithStats(0);
         try expectEmpty(&server);
     }
 }
@@ -185,7 +185,10 @@ test "both roles apply the smaller non-zero idle timeout and at least three PTOs
         .{ .server = 0, .client = 20_000, .expect = 20_000 },
         .{ .server = 20_000, .client = 0, .expect = 20_000 },
         .{ .server = 0, .client = 0, .expect = null },
-        .{ .server = 20_000, .client = 20_000, .expect = 60_000, .rtt_ms = 20_000 },
+        .{ .server = 10_000, .client = 10_000, .expect = 24_000, .rtt_ms = 8_000 },
+        // The peer decides when it sends an ACK, and so what RTT is measured.
+        .{ .server = 20_000, .client = 20_000, .expect = 30_000, .rtt_ms = 600_000 },
+        .{ .server = 60_000, .client = 60_000, .expect = 60_000, .rtt_ms = 600_000 },
     }) |case| {
         var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
         pair.server_cfg.max_idle_timeout_ms = case.server;
@@ -380,8 +383,7 @@ test "a CONNECTION_CLOSE in an Initial packet is ignored, and the deadline frees
     try sweepAtAge(&server, conn, 9_000);
     try testing.expect(!conn.closed);
     try sweepAtAge(&server, conn, 11_000);
-    try testing.expect(conn.closed);
-    try sweepAfter(&server, 60_000);
+    _ = try server.pollWithStats(0);
     try expectEmpty(&server);
 }
 
@@ -397,6 +399,12 @@ test "closed connections count towards max_connections until they are freed" {
         const initial = try malformedInitial(i);
         defer testing.allocator.free(initial);
         server.testInject(peer, initial);
+        // As if the handshake had completed; otherwise poll frees it at once.
+        var it = server.conns.valueIterator();
+        while (it.next()) |c| {
+            c.*.peer_finished_verified = true;
+            pinRtt(c.*, 8_000);
+        }
         _ = try server.pollWithStats(0);
         try testing.expect(server.conns.count() / 2 + server.retired.items.len <= 4);
     }
@@ -497,6 +505,31 @@ test "an established connection is freed whether or not the application accepted
         }
         try expectEmpty(&pair.server);
     };
+}
+
+test "a peer that delays its ACKs cannot keep a closed connection in memory" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    pair.server_cfg.defer_accept_until_stream = true; // so nothing is accepted
+    try pair.start();
+    defer pair.stop();
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (!pair.conn.handshake_done_seen) {
+        if (nowMs() > deadline) return error.HandshakeTimeout;
+        try pair.poll();
+    }
+    const conn = onlyConn(&pair.server);
+    try api.close(pair.conn, 0, "");
+    while (pair.server.retired.items.len == 0) {
+        if (nowMs() > deadline) return error.NotClosed;
+        pinRtt(conn, 600_000);
+        _ = try pair.server.pollWithStats(1);
+    }
+    pinRtt(conn, 600_000);
+    try sweepAfter(&pair.server, 5_000);
+    try testing.expectEqual(@as(usize, 1), pair.server.retired.items.len);
+    try sweepAfter(&pair.server, 31_000);
+    try expectEmpty(&pair.server);
 }
 
 test "a client whose server is gone stops probing and reports a handshake timeout" {

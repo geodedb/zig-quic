@@ -55,9 +55,10 @@ pub const QuicConfig = struct {
     initial_congestion_window_packets: u16 = 10,
     /// Idle timeout that this endpoint advertises and enforces (RFC 9000
     /// §10.1); 0 advertises none. The smaller non-zero value of both peers
-    /// applies, but at least three PTOs. A connection without a packet from
-    /// the peer for that long closes silently. To keep a quiet connection,
-    /// raise this on both sides or set `keep_alive_interval_ms` on one.
+    /// applies, but at least three PTOs (30 s at most). A connection without a
+    /// packet from the peer for that long closes silently. To keep a quiet
+    /// connection, raise this on both sides or set `keep_alive_interval_ms` on
+    /// one.
     max_idle_timeout_ms: u32 = 30000,
     /// Send a PING when an established connection was quiet for this long
     /// (RFC 9000 §10.1.2), at most half of the idle timeout. 0 = never. Only
@@ -65,10 +66,11 @@ pub const QuicConfig = struct {
     /// and the idle timeout ends the connection. Resolution: one second.
     keep_alive_interval_ms: u32 = 0,
     /// Close a connection whose handshake is not complete after this time.
-    /// 0 = no deadline. It bounds what an unauthenticated peer can hold, also
-    /// one that sent CONNECTION_CLOSE in an Initial packet: that is ignored,
-    /// because anyone who sees the first packet can forge it. The
-    /// probes of a lost flight go out after about 1, 3 and 7 s, so 10 s covers
+    /// 0 = no deadline: then only the idle timeout ends a handshake, and each
+    /// packet of the peer extends that one. The deadline bounds what an
+    /// unauthenticated peer can hold, also one that sent CONNECTION_CLOSE in
+    /// an Initial packet: that is ignored, because anyone who sees the first
+    /// packet can forge it. The probes of a lost flight go out after about 1, 3 and 7 s, so 10 s covers
     /// three losses in a row; for a path that loses more, set a longer time.
     handshake_timeout_ms: u32 = 10000,
     /// Server: how many connections may be in the handshake at once. Further
