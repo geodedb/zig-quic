@@ -351,6 +351,10 @@ fn nowMs() i64 {
 ///
 /// `error.H3UnsuccessfulStatus` if the status is not 2xx; `h3GetResponse`
 /// returns the status itself and takes limits.
+///
+/// There is no limit for the total time: a server that sends a byte now and
+/// then can hold the caller for very long. To set one, call `h3GetResponse`
+/// with `.{ .total_timeout_ms = 60_000 }`, for example.
 pub fn h3Get(ep: *api.QuicEndpoint, conn: *api.QuicConnection, host: []const u8, path: []const u8, out: []u8) !usize {
     const response = try h3GetResponse(ep, conn, host, path, out, .{});
     if (!response.isSuccess()) return error.H3UnsuccessfulStatus;
@@ -365,9 +369,13 @@ pub fn h3Get(ep: *api.QuicEndpoint, conn: *api.QuicConnection, host: []const u8,
 /// others before the first call, and do not make the first call from two
 /// threads at once.
 ///
+/// The total time is not limited unless `options.total_timeout_ms` is set. The
+/// limit starts when the request has been sent.
+///
 /// After an error the response stream stays open and unread, so the server can
 /// send no more than its flow control credit. Close the connection if the
-/// server is not trusted.
+/// server is not trusted, and always after `error.H3FrameUnexpected` and
+/// `error.QpackDecompressionFailed`, which are connection errors.
 pub fn h3GetResponse(
     ep: *api.QuicEndpoint,
     conn: *api.QuicConnection,

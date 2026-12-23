@@ -855,6 +855,86 @@ test "links and special files do not lead out of the root" {
     }
 }
 
+test "which paths are below a root" {
+    const below = H3Server.isPathBelow;
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "/www", "/www/f", true },
+        .{ "/www", "/www2/f", false },
+        .{ "/www", "/www", false },
+        .{ "/www", "/etc/passwd", false },
+        .{ "/", "/f", true },
+        // A backslash is part of a name here, so this is a sibling.
+        .{ "/www", "/www\\f", false },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+        try testing.expectEqual(case[2], below(.posix, case[0], case[1]));
+    }
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "C:\\www", "C:\\www\\f", true },
+        .{ "C:\\www", "C:\\www\\dir\\f", true },
+        .{ "C:\\www", "C:\\www/f", true },
+        .{ "C:\\www", "C:\\www2\\f", false },
+        .{ "C:\\", "C:\\f", true },
+        .{ "C:\\", "D:\\f", false },
+        .{ "\\\\host\\share", "\\\\host\\share\\f", true },
+        .{ "\\\\host\\share", "\\\\host\\other\\f", false },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+        try testing.expectEqual(case[2], below(.windows, case[0], case[1]));
+    }
+}
+
+test "a file whose place cannot be checked is not served, and not silently" {
+    try skipUnsupported();
+    const io = testing.io;
+    var root: Root = undefined;
+    try root.init();
+    defer root.tmp.cleanup();
+    // The root and the request path are short enough to be opened, but the
+    // system cannot tell the path of the file, as it is too long. Without
+    // /proc it cannot tell any.
+    const max = std.Io.Dir.max_path_bytes;
+    var deep_buf: [max]u8 = undefined;
+    @memset(&deep_buf, 'd');
+    for (deep_buf[0..], 0..) |*c, i| if (i % 200 == 0) {
+        c.* = '/';
+    };
+    @memcpy(deep_buf[0..root.path.len], root.path);
+    deep_buf[root.path.len] = '/';
+    // End inside a name.
+    const deep = deep_buf[0 .. (max - 300) / 200 * 200 + 100];
+    try root.tmp.dir.createDirPath(io, std.mem.trimStart(u8, deep[root.path.len..], "/"));
+    var dir = try std.Io.Dir.cwd().openDir(io, deep, .{});
+    defer dir.close(io);
+    const below = ("e" ** 200 ++ "/") ** 4;
+    try dir.createDirPath(io, below);
+    try dir.writeFile(io, .{ .sub_path = below ++ "f", .data = "unchecked" });
+
+    var log: StderrLog = undefined;
+    try log.start();
+    defer log.deinit();
+    {
+        defer log.stop();
+        var loop = Loop{};
+        loop.server.document_root = deep;
+        try loop.serve();
+        defer loop.stop();
+        const id = blk: {
+            var frame: std.ArrayList(u8) = .empty;
+            defer frame.deinit(testing.allocator);
+            try getFrame(&frame, "/" ++ below ++ "f");
+            break :blk try loop.request(frame.items, true);
+        };
+        var out: [16]u8 = undefined;
+        const r = try loop.response(id, &out);
+        try testing.expectEqual(@as(u16, 500), r.status);
+        try testing.expectEqual(@as(usize, 0), r.body.len);
+    }
+    var buf: [64 * 1024]u8 = undefined;
+    const text = try log.read(&buf);
+    try testing.expect(std.mem.indexOf(u8, text, "cannot check") != null);
+}
+
 test "an empty document root serves nothing" {
     try skipUnsupported();
     var loop = Loop{};
@@ -1161,10 +1241,13 @@ test "a request that the client gives up does not affect the others" {
     var frame: std.ArrayList(u8) = .empty;
     defer frame.deinit(testing.allocator);
     try getFrame(&frame, "/huge");
-    // One response is stopped, one is never read, one request is cut off.
+    // One response is stopped, one is never read, one request ends before its
+    // header section, one is reset in the middle of a frame.
     const stopped = try loop.request(frame.items, true);
     _ = try loop.request(frame.items, true);
-    _ = try loop.request(frame.items[0 .. frame.items.len - 1], true);
+    _ = try loop.request(&.{ 0x21, 0x01, 'x' }, true);
+    const reset = try loop.request(frame.items[0 .. frame.items.len - 1], false);
+    try loop.pair.conn.resetStream(reset, 0x10c);
     try testing.expectEqualStrings("fine", (try loop.get("/f", &out)).body);
     try limits.sendFrames(loop.pair.conn, &.{.{ .stop_sending = .{ .stream_id = stopped, .error_code = 0x10c } }});
     for (0..3) |_| try testing.expectEqualStrings("fine", (try loop.get("/f", &out)).body);
@@ -1183,6 +1266,11 @@ test "protocol errors close the connection" {
         .{ &(get_root ++ .{ 0x04, 0x00 }), error.H3FrameUnexpected },
         .{ &(get_root ++ .{ 0x00, 0x01, 'x', 0x01, 0x02, 0x00, 0x00, 0x00, 0x01, 'x' }), error.H3FrameUnexpected },
         .{ &.{ 0x01, 0x03, 0x00, 0x00, 0x80 }, error.QpackDecompressionFailed },
+        // The stream ends inside a frame: its header, the header section,
+        // content behind a complete request.
+        .{ &.{0x01}, error.H3FrameError },
+        .{ get_root[0..4], error.H3FrameError },
+        .{ &(get_root ++ .{ 0x00, 0x02, 'x' }), error.H3FrameError },
         // A cookie with invalid padding.
         .{ &([_]u8{ 0x01, 0x08 } ++ get_root[2..].* ++ [_]u8{ 0x55, 0x81, 0x18 }), error.QpackDecompressionFailed },
         // The value that aborted the process: a TAB, then more bytes.
@@ -1191,7 +1279,7 @@ test "protocol errors close the connection" {
         var loop = Loop{};
         try loop.serve();
         defer loop.stop();
-        _ = try loop.request(case[0], false);
+        _ = try loop.request(case[0], case[1] == error.H3FrameError);
         try testing.expectError(case[1], try loop.awaitDone());
         const deadline = nowMs() + support.exchange_timeout_ms;
         while (!loop.pair.conn.closed and nowMs() < deadline) try loop.pair.pollClient();
@@ -1272,21 +1360,49 @@ test "the server survives failed allocations" {
     }
 }
 
+/// Sends the log, from level info on, to a file instead of stderr.
+const StderrLog = struct {
+    tmp: testing.TmpDir,
+    file: std.Io.File,
+    saved: i32,
+    level: @TypeOf(logger.getLevel()),
+
+    const linux = std.os.linux;
+
+    fn start(self: *StderrLog) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.file = try self.tmp.dir.createFile(testing.io, "log", .{ .read = true });
+        self.saved = @intCast(linux.dup(2));
+        _ = linux.dup2(self.file.handle, 2);
+        self.level = logger.getLevel();
+        logger.setLevel(.info);
+    }
+
+    fn stop(self: *StderrLog) void {
+        logger.setLevel(self.level);
+        _ = linux.dup2(self.saved, 2);
+        _ = linux.close(self.saved);
+    }
+
+    /// What was logged between `start` and `stop`.
+    fn read(self: *StderrLog, buf: []u8) ![]const u8 {
+        return buf[0..try self.file.readPositionalAll(testing.io, buf, 0)];
+    }
+
+    fn deinit(self: *StderrLog) void {
+        self.file.close(testing.io);
+        self.tmp.cleanup();
+    }
+};
+
 test "control bytes in a request path do not reach the log" {
     try skipUnsupported();
-    const linux = std.os.linux;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(testing.io, "log", .{ .read = true });
-    defer file.close(testing.io);
+    var log: StderrLog = undefined;
+    try log.start();
+    defer log.deinit();
     {
-        const saved: i32 = @intCast(linux.dup(2));
-        defer _ = linux.close(saved);
-        _ = linux.dup2(file.handle, 2);
-        defer _ = linux.dup2(saved, 2);
-        const level = logger.getLevel();
-        logger.setLevel(.info);
-        defer logger.setLevel(level);
+        defer log.stop();
         var loop = Loop{};
         try loop.serve();
         defer loop.stop();
@@ -1296,7 +1412,7 @@ test "control bytes in a request path do not reach the log" {
         }
     }
     var buf: [64 * 1024]u8 = undefined;
-    const text = buf[0..try file.readPositionalAll(testing.io, &buf, 0)];
+    const text = try log.read(&buf);
     try testing.expect(std.mem.indexOf(u8, text, "path=\"/\\x1b[31m\\r\\nfake\"") != null);
     try testing.expect(std.mem.indexOf(u8, text, "path=\"/\\x1b\\x1b") != null);
     for (text) |c| try testing.expect(c == '\n' or std.ascii.isPrint(c));

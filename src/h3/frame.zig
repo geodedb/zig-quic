@@ -20,6 +20,7 @@ pub const frame_type = struct {
 pub const error_code = struct {
     pub const internal: u64 = 0x0102;
     pub const frame_unexpected: u64 = 0x0105;
+    pub const frame_error: u64 = 0x0106;
     pub const request_rejected: u64 = 0x010b;
     pub const request_incomplete: u64 = 0x010d;
     pub const qpack_decompression_failed: u64 = 0x0200;

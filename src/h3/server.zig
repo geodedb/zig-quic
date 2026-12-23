@@ -44,6 +44,8 @@ pub const H3Server = struct {
     allocator: std.mem.Allocator,
     /// The directory that request paths refer to. Symbolic links are followed
     /// only if they lead to a file below it. If it is empty, nothing is served.
+    /// The system must be able to tell the path of an open file, for which Linux
+    /// needs /proc; otherwise every file is answered with 500.
     document_root: []const u8 = "/www",
     /// `serveConnection` returns `error.H3IdleTimeout` when no stream moved for
     /// this long; null waits until the connection closes. The endpoint does not
@@ -149,7 +151,7 @@ pub const H3Server = struct {
     };
 
     /// A failure to be reported with CONNECTION_CLOSE and returned.
-    const ProtocolError = error{ H3FrameUnexpected, QpackDecompressionFailed };
+    const ProtocolError = error{ H3FrameError, H3FrameUnexpected, QpackDecompressionFailed };
 
     /// The state of one `serveConnection` call.
     const Session = struct {
@@ -247,10 +249,24 @@ pub const H3Server = struct {
                     continue;
                 }
                 s.recv_done = true;
+                if (isRequest(s.id) and !s.parser.atBoundary() and self.endedWithFin(s.id)) return error.H3FrameError;
                 // RFC 9114 §4.1.
                 if (s.phase == .receiving) self.reset(s, error_code.request_incomplete);
             }
             return true;
+        }
+
+        /// Whether stream `id`, which `readStream` reported as ended, ended with
+        /// a FIN. Only then a cut-off frame is an error (RFC 9114 §7.1): a client
+        /// may reset a request anywhere. False too if the connection has
+        /// forgotten the stream, which it does once the response is complete and
+        /// acknowledged.
+        fn endedWithFin(self: *Session, id: u64) bool {
+            const io = fileIo();
+            self.conn.mu.lockUncancelable(io);
+            defer self.conn.mu.unlock(io);
+            const rx = self.conn.streams_rx.getPtr(id) orelse return false;
+            return rx.state != .ResetRead;
         }
 
         /// Read the request. After its header section only the order of the
@@ -494,6 +510,7 @@ pub const H3Server = struct {
     /// (RFC 9114 §8). Other failures are local and left to the caller.
     fn closeWithProtocolError(ep: *api.QuicEndpoint, conn: *api.QuicConnection, err: anyerror) void {
         const code = switch (err) {
+            error.H3FrameError => error_code.frame_error,
             error.H3FrameUnexpected => error_code.frame_unexpected,
             error.QpackDecompressionFailed => error_code.qpack_decompression_failed,
             else => return,
@@ -538,10 +555,24 @@ pub const H3Server = struct {
     fn isBelow(root: std.Io.Dir, file: std.Io.File) !bool {
         var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var file_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const root_path = std.mem.trimEnd(u8, root_buf[0..try root.realPath(fileIo(), &root_buf)], "/");
-        const file_path = file_buf[0..try file.realPath(fileIo(), &file_buf)];
-        return std.mem.startsWith(u8, file_path, root_path) and
-            file_path.len > root_path.len and file_path[root_path.len] == '/';
+        const root_path = root_buf[0 .. root.realPath(fileIo(), &root_buf) catch |err| return cannotCheck(err)];
+        const file_path = file_buf[0 .. file.realPath(fileIo(), &file_buf) catch |err| return cannotCheck(err)];
+        return isPathBelow(if (@import("builtin").os.tag == .windows) .windows else .posix, root_path, file_path);
+    }
+
+    /// An error of its own: `err` may be FileNotFound, which would look like a
+    /// missing file.
+    fn cannotCheck(err: anyerror) error{CannotCheckPath} {
+        logger.warn("[h3] cannot check that a file is below the document root: {s}", .{@errorName(err)});
+        return error.CannotCheckPath;
+    }
+
+    /// Whether the real path `file` is inside the directory with the real path
+    /// `root`.
+    pub fn isPathBelow(comptime path_type: std.fs.path.PathType, root: []const u8, file: []const u8) bool {
+        var dir = root;
+        while (dir.len > 0 and path_type.isSep(u8, dir[dir.len - 1])) dir.len -= 1;
+        return std.mem.startsWith(u8, file, dir) and file.len > dir.len and path_type.isSep(u8, file[dir.len]);
     }
 
     /// Prepare HEADERS with `status` and `content_length` and, if content
