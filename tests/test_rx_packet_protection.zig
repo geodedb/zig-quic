@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
+const linux = std.os.linux;
 const testlog = @import("testlog");
 const api = @import("quic_api");
 const cfg = @import("quic_config");
@@ -122,6 +123,88 @@ fn connectThroughRelay(client_ep: *endpoint_mod.Endpoint, relay: *Relay, server:
 
 fn clientPollThread(ep: *endpoint_mod.Endpoint, done: *std.atomic.Value(bool)) void {
     while (!done.load(.acquire)) _ = ep.pollWithStats(1) catch {};
+}
+
+// ---------------------------------------------------------------------------
+// Datagrams from other processes on the host.
+// ---------------------------------------------------------------------------
+
+/// A process that keeps sending 21-byte short header packets with an unknown
+/// connection ID to both sockets of the relay from its own socket, as seen
+/// on a host where an ephemeral port was reused.
+const StraySender = struct {
+    fd: i32,
+    relay: *Relay,
+    done: std.atomic.Value(bool) = .init(false),
+    /// Datagrams the relay sent here: the server's, meant for the client.
+    stolen: u32 = 0,
+
+    const packet = [_]u8{0x41} ++ [_]u8{0xa5} ** 20;
+
+    fn run(self: *StraySender) void {
+        var buf: [2048]u8 = undefined;
+        while (!self.done.load(.acquire)) {
+            for ([_]u16{ self.relay.front_port, self.relay.back_port }) |port| {
+                var to = relay_mod.loopback(port);
+                _ = linux.sendto(self.fd, &packet, packet.len, 0, @ptrCast(&to), @sizeOf(linux.sockaddr.in));
+            }
+            while (linux.errno(linux.recvfrom(self.fd, &buf, buf.len, 0, null, null)) == .SUCCESS) self.stolen += 1;
+            sleepUs(200);
+        }
+    }
+};
+
+test "the relay ignores datagrams from other processes before and during the handshake" {
+    // The relay took the source of every datagram for the client's address,
+    // so after a stray one the server's replies went to its sender.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (skip_under_fips) return error.SkipZigTest;
+    var server: Server = undefined;
+    server = .{ .ep = undefined, .config = undefined };
+    try server.start();
+    defer server.stop();
+    var relay = try Relay.init(api.getPort(&server.ep));
+    defer relay.deinit();
+    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer {
+        relay.done.store(true, .release);
+        relay_thread.join();
+    }
+
+    var stray: StraySender = .{ .fd = try relay_mod.udpSocket(0), .relay = &relay };
+    defer _ = linux.close(stray.fd);
+    const stray_thread = try std.Thread.spawn(.{}, StraySender.run, .{&stray});
+    const connected = connectAmongStrays(&relay, &server);
+    stray.done.store(true, .release);
+    stray_thread.join();
+    testlog.print("\n  strays dropped: client side={d} server side={d}; server datagrams sent to the stray sender={d}\n", .{ relay.strays_front.load(.acquire), relay.strays_back.load(.acquire), stray.stolen });
+    try testing.expectEqual(@as(u32, 0), stray.stolen);
+    try connected;
+}
+
+/// Waits for strays on both sockets of the relay, then connects through it
+/// while they keep coming. Strays that do reach the server, on the client's
+/// path, match no connection and do not count as failed packets.
+fn connectAmongStrays(relay: *Relay, server: *Server) !void {
+    const deadline = nowMs() + 30_000;
+    while (nowMs() < deadline and (relay.strays_front.load(.acquire) == 0 or relay.strays_back.load(.acquire) == 0)) sleepUs(1_000);
+    try testing.expect(relay.strays_front.load(.acquire) > 0 and relay.strays_back.load(.acquire) > 0);
+
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
+    defer client_ep.deinit();
+    const conn = try connectThroughRelay(&client_ep, relay, server);
+    const sc = server.conn.load(.acquire).?;
+
+    for (0..64) |_| relay.sendToServer(&StraySender.packet);
+    // The server reads its socket in order: once it answered this stream, it
+    // has processed the strays.
+    const sid = try api.openStream(conn, true);
+    _ = try api.writeStream(conn, sid, "ping", true);
+    const finish_deadline = nowMs() + 30_000;
+    while (nowMs() < finish_deadline and !server.finished.load(.acquire)) _ = client_ep.pollWithStats(1) catch {};
+    try testing.expect(server.finished.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic));
 }
 
 // ---------------------------------------------------------------------------

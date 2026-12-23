@@ -33,6 +33,17 @@ pub fn loopback(port: u16) linux.sockaddr.in {
     return .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
 }
 
+fn sameAddress(a: linux.sockaddr.in, b: linux.sockaddr.in) bool {
+    return a.port == b.port and a.addr == b.addr;
+}
+
+fn boundPort(fd: i32) !u16 {
+    var bound: linux.sockaddr.in = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&bound), &len)) != .SUCCESS) return error.GetSockNameFailed;
+    return std.mem.bigToNative(u16, bound.port);
+}
+
 pub fn udpSocket(port: u16) !i32 {
     const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
@@ -329,13 +340,23 @@ pub const Link = struct {
 /// sends to `front_port`; the relay forwards to the server from its own
 /// socket and relays the server's datagrams back. `up` (client to server)
 /// and `down` (server to client) decide which 1-RTT datagrams get through.
+///
+/// Other processes on the host may send to the relay's ports, for example to
+/// an earlier owner of an ephemeral port. The client is the first sender of a
+/// long header packet, which a client's first packet always is (RFC 9000
+/// §17.2); datagrams from any other address are dropped, and so are those
+/// that reach the server-side socket from any address but the server's.
 pub const Relay = struct {
     front: i32,
     back: i32,
     front_port: u16,
+    back_port: u16,
     server: linux.sockaddr.in,
     client: linux.sockaddr.in = undefined,
     have_client: bool = false,
+    /// Datagrams dropped because of their source address, per socket.
+    strays_front: std.atomic.Value(u32) = .init(0),
+    strays_back: std.atomic.Value(u32) = .init(0),
     done: std.atomic.Value(bool) = .init(false),
     up: Link = .{},
     down: Link = .{},
@@ -343,11 +364,9 @@ pub const Relay = struct {
     pub fn init(server_port: u16) !Relay {
         const front = try udpSocket(0);
         errdefer _ = linux.close(front);
-        var bound: linux.sockaddr.in = undefined;
-        var bound_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-        if (linux.errno(linux.getsockname(front, @ptrCast(&bound), &bound_len)) != .SUCCESS) return error.GetSockNameFailed;
         const back = try udpSocket(0);
-        return .{ .front = front, .back = back, .front_port = std.mem.bigToNative(u16, bound.port), .server = loopback(server_port) };
+        errdefer _ = linux.close(back);
+        return .{ .front = front, .back = back, .front_port = try boundPort(front), .back_port = try boundPort(back), .server = loopback(server_port) };
     }
 
     /// Datagrams the kernel dropped at the relay's client-facing socket
@@ -369,6 +388,24 @@ pub const Relay = struct {
         _ = linux.sendto(self.back, bytes.ptr, bytes.len, 0, @ptrCast(&self.server), @sizeOf(linux.sockaddr.in));
     }
 
+    /// Whether a datagram on the client-facing socket is the client's.
+    fn fromClient(self: *Relay, from: linux.sockaddr.in, pkt: []const u8) bool {
+        if (!self.have_client and pkt.len > 0 and (pkt[0] & 0x80) != 0) {
+            self.client = from;
+            self.have_client = true;
+        }
+        if (self.have_client and sameAddress(from, self.client)) return true;
+        _ = self.strays_front.fetchAdd(1, .monotonic);
+        return false;
+    }
+
+    /// Whether a datagram on the server-side socket is the server's.
+    fn fromServer(self: *Relay, from: linux.sockaddr.in) bool {
+        if (sameAddress(from, self.server)) return true;
+        _ = self.strays_back.fetchAdd(1, .monotonic);
+        return false;
+    }
+
     pub fn run(self: *Relay) void {
         var buf: [65536]u8 = undefined;
         var fds = [_]linux.pollfd{
@@ -382,16 +419,18 @@ pub const Relay = struct {
                 var from_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
                 const rc = linux.recvfrom(self.front, &buf, buf.len, 0, @ptrCast(&from), &from_len);
                 if (linux.errno(rc) != .SUCCESS) break;
-                self.client = from;
-                self.have_client = true;
+                if (!self.fromClient(from, buf[0..rc])) continue;
                 if (!self.up.forward(buf[0..rc])) continue;
                 _ = linux.sendto(self.back, &buf, rc, 0, @ptrCast(&self.server), @sizeOf(linux.sockaddr.in));
             }
             const due = self.up.takeDue();
             for (0..due) |i| _ = linux.sendto(self.back, &self.up.held[i], self.up.held_len[i], 0, @ptrCast(&self.server), @sizeOf(linux.sockaddr.in));
             while (true) {
-                const rc = linux.recvfrom(self.back, &buf, buf.len, 0, null, null);
+                var from: linux.sockaddr.in = undefined;
+                var from_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+                const rc = linux.recvfrom(self.back, &buf, buf.len, 0, @ptrCast(&from), &from_len);
                 if (linux.errno(rc) != .SUCCESS) break;
+                if (!self.fromServer(from)) continue;
                 if (!self.have_client) continue;
                 if (!self.down.forward(buf[0..rc])) continue;
                 _ = linux.sendto(self.front, &buf, rc, 0, @ptrCast(&self.client), @sizeOf(linux.sockaddr.in));
