@@ -42,21 +42,24 @@
 #   TESTCASE=transfer scripts/interop_control_test.sh
 
 set -euo pipefail
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zig-quic-interop.XXXXXX")"
 
 SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${SCRIPT_DIR}/.."
 cd "$ROOT"
+# shellcheck source=scripts/interop_images.sh
+. "${SCRIPT_DIR}/interop_images.sh"
 
 TESTCASE="${TESTCASE:-handshake}"
 export COMPOSE_PROJECT_NAME="interop_control_$$"
 
-QUIC_GO_IMAGE="${QUIC_GO_IMAGE:-martenseemann/quic-go-interop:latest}"
+QUIC_GO_IMAGE="${QUIC_GO_IMAGE:-$(interop_image quic-go)}"
 export SERVER_IMAGE="${QUIC_GO_IMAGE}"
 export CLIENT_IMAGE="${QUIC_GO_IMAGE}"
 export TESTCASE
 export SCENARIO="${SCENARIO:-simple-p2p --delay=10ms --bandwidth=10Mbps --queue=25}"
 
-LOG="/tmp/interop_control_test_${TESTCASE}.log"
+LOG="${LOG_DIR}/interop_control_test_${TESTCASE}.log"
 COMPOSE=(docker compose -f examples/interop/docker-compose.full.yml --profile generic)
 
 # shellcheck disable=SC2317 # invoked by the EXIT trap.

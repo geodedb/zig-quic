@@ -183,7 +183,7 @@ services:
 
   # ngtcp2 implementation
   ngtcp2-server:
-    image: ghcr.io/ngtcp2/ngtcp2-interop:latest
+    image: ghcr.io/ngtcp2/ngtcp2-interop@sha256:734bc5067b877033e300d091d0b42d093226558ef4354d0cfccd17fa49fb84bf
     container_name: ngtcp2-server
     hostname: server
     stdin_open: true
@@ -215,7 +215,7 @@ services:
     - ngtcp2
 
   ngtcp2-client:
-    image: ghcr.io/ngtcp2/ngtcp2-interop:latest
+    image: ghcr.io/ngtcp2/ngtcp2-interop@sha256:734bc5067b877033e300d091d0b42d093226558ef4354d0cfccd17fa49fb84bf
     container_name: ngtcp2-client
     hostname: client
     stdin_open: true
@@ -251,7 +251,7 @@ services:
 
   # quiche implementation
   quiche-server:
-    image: cloudflare/quiche-qns:latest
+    image: cloudflare/quiche-qns@sha256:6bc7ff18111401af5a4207eeb1c009ae68a66066e50d395ed86cb1059674f923
     container_name: quiche-server
     hostname: server
     stdin_open: true
@@ -280,7 +280,7 @@ services:
     - quiche
 
   quiche-client:
-    image: cloudflare/quiche-qns:latest
+    image: cloudflare/quiche-qns@sha256:6bc7ff18111401af5a4207eeb1c009ae68a66066e50d395ed86cb1059674f923
     container_name: quiche-client
     hostname: client
     stdin_open: true
@@ -312,7 +312,7 @@ services:
 
   # picoquic implementation
   picoquic-server:
-    image: privateoctopus/picoquic:latest
+    image: privateoctopus/picoquic@sha256:4d1da8e8557cbe526fda8ea7741ff9278aafb7f7c37d3f96a3e38441cfd9ccce
     container_name: picoquic-server
     hostname: server
     stdin_open: true
@@ -341,7 +341,7 @@ services:
     - picoquic
 
   picoquic-client:
-    image: privateoctopus/picoquic:latest
+    image: privateoctopus/picoquic@sha256:4d1da8e8557cbe526fda8ea7741ff9278aafb7f7c37d3f96a3e38441cfd9ccce
     container_name: picoquic-client
     hostname: client
     stdin_open: true
@@ -373,7 +373,7 @@ services:
 
   # aioquic implementation
   aioquic-server:
-    image: aiortc/aioquic-qns:latest
+    image: aiortc/aioquic-qns@sha256:f33791e9588c1d19ec5aec6dcd29c268444692c48dfb88ec948a80da6e118908
     container_name: aioquic-server
     hostname: server
     stdin_open: true
@@ -402,7 +402,7 @@ services:
     - aioquic
 
   aioquic-client:
-    image: aiortc/aioquic-qns:latest
+    image: aiortc/aioquic-qns@sha256:f33791e9588c1d19ec5aec6dcd29c268444692c48dfb88ec948a80da6e118908
     container_name: aioquic-client
     hostname: client
     stdin_open: true
@@ -434,7 +434,7 @@ services:
 
   # msquic implementation
   msquic-server:
-    image: ghcr.io/microsoft/msquic/qns:main
+    image: ghcr.io/microsoft/msquic/qns@sha256:8a74d45df192c3ec43361c1c32bfddf9f3405c3412e4071c72e49eaa80a0998c
     container_name: msquic-server
     hostname: server
     stdin_open: true
@@ -463,7 +463,7 @@ services:
     - msquic
 
   msquic-client:
-    image: ghcr.io/microsoft/msquic/qns:main
+    image: ghcr.io/microsoft/msquic/qns@sha256:8a74d45df192c3ec43361c1c32bfddf9f3405c3412e4071c72e49eaa80a0998c
     container_name: msquic-client
     hostname: client
     stdin_open: true
@@ -495,7 +495,7 @@ services:
 
   # nginx server-only implementation
   nginx-server:
-    image: ghcr.io/nginx/nginx-quic-qns:latest
+    image: ghcr.io/nginx/nginx-quic-qns@sha256:834b72250f10fca76288dbed38848f28f05056ea66e6aca85a8248d35b749048
     container_name: nginx-server
     hostname: server
     stdin_open: true

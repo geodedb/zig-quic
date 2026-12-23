@@ -4,6 +4,9 @@ set -euo pipefail
 # QUIC Interoperability Test Runner - Docker Workaround Version
 # Works around Docker Compose network management issues
 
+# shellcheck source=scripts/interop_images.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/interop_images.sh"
+
 SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${SCRIPT_DIR}/.."
 cd "$ROOT"
@@ -46,7 +49,7 @@ docker run -d \
     --name qns-sim \
     --network qns-net-left \
     --cap-add NET_ADMIN \
-    martenseemann/quic-network-simulator \
+    "$(interop_image sim)" \
     /bin/sh -c "sleep 3600"
 
 # Wait for container to be ready
@@ -60,27 +63,23 @@ run_test() {
     local server_impl=$1
     local client_impl=$2
     local testcase=$3
-    
+
     echo -e "\n${YELLOW}Testing: ${server_impl} (server) <-> ${client_impl} (client) - ${testcase}${NC}"
-    
+
     # Determine images
     local server_image
     local client_image
-    
+
     case $server_impl in
         zig) server_image="zig-qns:local" ;;
-        quic-go) server_image="martenseemann/quic-go-interop:latest" ;;
-        ngtcp2) server_image="ghcr.io/ngtcp2/ngtcp2-interop:latest" ;;
-        *) echo "Unknown server: $server_impl"; return 1 ;;
+        *) server_image="$(interop_image "$server_impl")" || { echo "Unknown or unpinned server: $server_impl"; return 1; } ;;
     esac
-    
+
     case $client_impl in
         zig) client_image="zig-qns:local" ;;
-        quic-go) client_image="martenseemann/quic-go-interop:latest" ;;
-        ngtcp2) client_image="ghcr.io/ngtcp2/ngtcp2-interop:latest" ;;
-        *) echo "Unknown client: $client_impl"; return 1 ;;
+        *) client_image="$(interop_image "$client_impl")" || { echo "Unknown or unpinned client: $client_impl"; return 1; } ;;
     esac
-    
+
     # Start server
     docker run -d \
         --name qns-server \
@@ -93,10 +92,10 @@ run_test() {
         -e TESTCASE="$testcase" \
         --add-host "client4:193.167.0.100" \
         "$server_image" >/dev/null 2>&1
-    
+
     # Wait for server to start
     sleep 2
-    
+
     # Start client
     docker run -d \
         --name qns-client \
@@ -110,7 +109,7 @@ run_test() {
         -e REQUESTS="https://server4/index.html" \
         --add-host "server4:193.167.100.100" \
         "$client_image" >/dev/null 2>&1
-    
+
     # Wait for test to complete
     local timeout=30
     local elapsed=0
@@ -121,7 +120,7 @@ run_test() {
         sleep 1
         ((elapsed++))
     done
-    
+
     # Check results
     # Check for successful download
     local success=false
@@ -130,7 +129,7 @@ run_test() {
             success=true
         fi
     fi
-    
+
     # For handshake test, just check if connection was established
     if [[ "$testcase" == "handshake" ]]; then
         if docker logs qns-server 2>&1 | grep -q "accepted connection\|handshake complete"; then
@@ -139,7 +138,7 @@ run_test() {
             success=true
         fi
     fi
-    
+
     if [[ "$success" == "true" ]]; then
         echo -e "${GREEN}✓ PASSED${NC}"
         return 0
@@ -152,7 +151,7 @@ run_test() {
         docker logs qns-client 2>&1 | tail -10 || true
         return 1
     fi
-    
+
     # Cleanup containers for next test
     docker rm -f qns-server qns-client 2>/dev/null || true
 }

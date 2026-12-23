@@ -34,7 +34,7 @@ fi
 if command -v vault >/dev/null 2>&1; then
   export VAULT_ADDR="${VAULT_ADDR:-https://pki.devnw.com}"
   if [[ -n "${GITHUB_TOKEN:-}" ]] && ! vault token lookup -no-print >/dev/null 2>&1; then
-    vault login -no-print -method=github token="$GITHUB_TOKEN" >/dev/null 2>&1 || warn "Vault login failed"
+    printf '%s' "$GITHUB_TOKEN" | vault login -no-print -method=github token=- >/dev/null 2>&1 || warn "Vault login failed"
   fi
 
   OPENAI_API_KEY="$(vault kv get -mount=secret -field=token /dev/openai/actions-primary 2>/dev/null || true)"
@@ -50,7 +50,7 @@ if command -v vault >/dev/null 2>&1; then
     note "CACHIX_AUTH_TOKEN loaded into environment"
     warn_secret_env
     if command -v cachix >/dev/null 2>&1; then
-      cachix authtoken "$CACHIX_AUTH_TOKEN" >/dev/null 2>&1 || warn "cachix authtoken failed"
+      printf '%s' "$CACHIX_AUTH_TOKEN" | cachix authtoken --stdin >/dev/null 2>&1 || warn "cachix authtoken failed"
       cachix use spyder >/dev/null 2>&1 || warn "cachix use spyder failed"
     fi
   fi

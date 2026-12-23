@@ -11,6 +11,18 @@ PREFIX="${OPENSSL_PREFIX:-/usr/local/ssl}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 WORK="${WORK:-$(mktemp -d)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# A checksum fetched from the download origin proves nothing about who made the
+# tarball, so the signature is required unless a caller opts out with 0.
+REQUIRE_GPG="${REQUIRE_GPG:-1}"
+
+# SHA-256 of release tarballs, checked in addition to the signature. Each value
+# was confirmed with the release's .asc against a pinned key below. Add the
+# version CI builds when it changes.
+pinned_sha256() {
+  case "$1" in
+    3.6.3) echo "243a86649cf6f23eeb6a2ff2456e09e5d77dd9018a54d3d96b0c6bdd6ba6c7f1" ;;
+  esac
+}
 
 log() { printf '\033[0;34m==>\033[0m %s\n' "$*"; }
 
@@ -113,6 +125,19 @@ OPENSSL_RELEASE_KEY_PREVIOUS="BA5473A2B0587B07FB27CF2D216094DFD0CB81EF"
 SHA256_VERIFIED=no
 GPG_VERIFIED=no
 
+PINNED_HASH="$(pinned_sha256 "${VER}")"
+if [ -n "${PINNED_HASH}" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_HASH="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+  else
+    ACTUAL_HASH="$(shasum -a 256 "${TARBALL}" | awk '{print $1}')"
+  fi
+  if [ "${ACTUAL_HASH}" != "${PINNED_HASH}" ]; then
+    log "ERROR: ${TARBALL} does not match the pinned SHA-256"
+    exit 1
+  fi
+fi
+
 # --- SHA-256 verification ---------------------------------------------------
 if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
   if wget -q "${BASE_URL}/${TARBALL}.sha256" -O "${TARBALL}.sha256"; then
@@ -169,7 +194,7 @@ if command -v gpg >/dev/null 2>&1; then
     fi
   else
     log "WARNING: could not download ${TARBALL}.asc — GPG check skipped"
-    if [ "${REQUIRE_GPG:-}" = "1" ]; then
+    if [ "${REQUIRE_GPG}" = "1" ]; then
       log "ERROR: REQUIRE_GPG=1 is set — refusing to continue without GPG authenticity check"
       exit 1
     fi
@@ -183,7 +208,7 @@ else
   printf '\033[0;31m!!!\033[0m \033[1;33m         SHA-256 guards integrity only; the tarball has NOT been\033[0m\n'
   printf '\033[0;31m!!!\033[0m \033[1;33m         authenticated against the OpenSSL release signing key.\033[0m\n'
   printf '\033[0;31m!!!\033[0m \033[1;33m         Install gnupg (apt-get install -y gnupg) to enable full verification.\033[0m\n'
-  if [ "${REQUIRE_GPG:-}" = "1" ]; then
+  if [ "${REQUIRE_GPG}" = "1" ]; then
     log "ERROR: REQUIRE_GPG=1 is set — refusing to continue without GPG authenticity check"
     exit 1
   fi

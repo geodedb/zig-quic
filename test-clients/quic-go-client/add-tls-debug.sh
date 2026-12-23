@@ -9,6 +9,8 @@
 set -e
 
 VENDOR_DIR="vendor/quic-go"
+DEBUG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zig-quic-tls-debug.XXXXXX")"
+RUN_DEBUG="${DEBUG_DIR}/run_debug_client.sh"
 
 echo "Adding TLS debugging to quic-go..."
 
@@ -25,7 +27,7 @@ sed -i '/case tls.QUICEncryptionLevelHandshake:/,/h.handshakeSealer = newLongHea
 }' "$VENDOR_DIR/internal/handshake/crypto_setup.go"
 
 # 3. Add AEAD creation logging
-cat > /tmp/aead_debug.patch <<'EOF'
+cat > "${DEBUG_DIR}/aead_debug.patch" <<'EOF'
 --- a/internal/handshake/aead.go
 +++ b/internal/handshake/aead.go
 @@ -1,6 +1,7 @@
@@ -92,16 +94,19 @@ if [ -f "$VENDOR_DIR/internal/handshake/long_header_opener.go" ]; then
 fi
 
 # 6. Enable Go crypto/tls debug output via GODEBUG
-cat > /tmp/run_debug_client.sh <<'EOF'
+cat > "${RUN_DEBUG}" <<'EOF'
 #!/bin/bash
 # Run with maximum debugging
 export QUIC_GO_LOG_LEVEL=debug
 export GODEBUG=tlskyber=0
-export SSLKEYLOGFILE=/tmp/sslkeylog.txt
-./quic-go-test-client "$@" 2>&1 | tee /tmp/quic-go-client-debug.log
+# Key material and the log stay next to this script, in its private directory.
+DEBUG_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+export SSLKEYLOGFILE="${DEBUG_DIR}/sslkeylog.txt"
+./quic-go-test-client "$@" 2>&1 | tee "${DEBUG_DIR}/quic-go-client-debug.log"
 EOF
 
-chmod +x /tmp/run_debug_client.sh
+chmod +x "${RUN_DEBUG}"
+echo "Debug runner: ${RUN_DEBUG}"
 
 echo "TLS debugging added successfully!"
 echo "Now rebuild the client: go build -o quic-go-test-client main.go"

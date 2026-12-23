@@ -8,6 +8,7 @@
 # user input to the test execution functions.
 
 set -e
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zig-quic-clients.XXXXXX")"
 
 # Colors for output
 RED='\033[0;31m'
@@ -57,7 +58,7 @@ run_test() {
 
     # Execute command directly with all remaining arguments
     # This is safer than eval as it doesn't interpret shell metacharacters
-    if "$@" 2>&1 | tee "/tmp/test-${TESTS_RUN}.log"; then
+    if "$@" 2>&1 | tee "${LOG_DIR}/test-${TESTS_RUN}.log"; then
         echo -e "${GREEN}✓ PASS${NC}: ${test_name}"
         TESTS_PASSED=$((TESTS_PASSED + 1))
         return 0
@@ -73,11 +74,11 @@ echo "Starting Zig QUIC server..."
 if [ -f "$CERT_PATH" ] && [ -f "$KEY_PATH" ]; then
     "$SERVER_BINARY" --bind "${SERVER_HOST}:${SERVER_PORT}" \
         --cert "$CERT_PATH" --key "$KEY_PATH" \
-        > /tmp/zig-server-test.log 2>&1 &
+        > "${LOG_DIR}/zig-server-test.log" 2>&1 &
 else
     # Try without explicit cert paths (server may have defaults)
     "$SERVER_BINARY" --bind "${SERVER_HOST}:${SERVER_PORT}" \
-        > /tmp/zig-server-test.log 2>&1 &
+        > "${LOG_DIR}/zig-server-test.log" 2>&1 &
 fi
 
 SERVER_PID=$!
@@ -90,7 +91,7 @@ sleep 2
 if ! kill -0 $SERVER_PID 2>/dev/null; then
     echo -e "${RED}ERROR: Server failed to start${NC}"
     echo "Server log:"
-    cat /tmp/zig-server-test.log
+    cat "${LOG_DIR}/zig-server-test.log"
     exit 1
 fi
 
@@ -135,6 +136,6 @@ if [ $TESTS_FAILED -eq 0 ]; then
     echo -e "${GREEN}All tests passed!${NC}"
     exit 0
 else
-    echo -e "${RED}Some tests failed. Check logs in /tmp/test-*.log${NC}"
+    echo -e "${RED}Some tests failed. Check logs in ${LOG_DIR}/test-*.log${NC}"
     exit 1
 fi

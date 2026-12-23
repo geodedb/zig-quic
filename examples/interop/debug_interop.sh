@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -e
+# shellcheck source=scripts/interop_images.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/../../scripts/interop_images.sh"
+QUIC_GO_IMAGE="$(interop_image quic-go)"
+ALPINE_IMAGE="$(interop_image alpine)"
 
 PROJECT="interop_debug_$$"
 COMPOSE_FILE="docker-compose.full.yml"
@@ -11,7 +15,7 @@ COMPOSE_PROJECT_NAME=$PROJECT \
 TESTCASE=handshake \
 REQUESTS="https://server4:443/index.html" \
 SERVER_IMAGE=zig-qns:local \
-CLIENT_IMAGE=martenseemann/quic-go-interop:latest \
+CLIENT_IMAGE="$QUIC_GO_IMAGE" \
 docker compose -f $COMPOSE_FILE up -d --wait sim
 
 echo "Simulator started, starting server..."
@@ -20,7 +24,7 @@ COMPOSE_PROJECT_NAME=$PROJECT \
 TESTCASE=handshake \
 REQUESTS="https://server4:443/index.html" \
 SERVER_IMAGE=zig-qns:local \
-CLIENT_IMAGE=martenseemann/quic-go-interop:latest \
+CLIENT_IMAGE="$QUIC_GO_IMAGE" \
 docker compose -f $COMPOSE_FILE --profile zig up -d server
 
 sleep 2
@@ -31,12 +35,12 @@ COMPOSE_PROJECT_NAME=$PROJECT \
 TESTCASE=handshake \
 REQUESTS="https://server4:443/index.html" \
 SERVER_IMAGE=zig-qns:local \
-CLIENT_IMAGE=martenseemann/quic-go-interop:latest \
+CLIENT_IMAGE="$QUIC_GO_IMAGE" \
 docker compose -f $COMPOSE_FILE --profile quic-go create client
 
 echo "Client created. Now let's check DNS resolution:"
-docker run --rm --network ${PROJECT}_leftnet alpine nslookup server4 || echo "nslookup failed"
-docker run --rm --network ${PROJECT}_leftnet alpine ping -c 2 193.167.100.100 || echo "ping failed"
+docker run --rm --network ${PROJECT}_leftnet "$ALPINE_IMAGE" nslookup server4 || echo "nslookup failed"
+docker run --rm --network ${PROJECT}_leftnet "$ALPINE_IMAGE" ping -c 2 193.167.100.100 || echo "ping failed"
 
 echo ""
 echo "Starting client and monitoring traffic..."
@@ -50,7 +54,7 @@ COMPOSE_PROJECT_NAME=$PROJECT \
 TESTCASE=handshake \
 REQUESTS="https://server4:443/index.html" \
 SERVER_IMAGE=zig-qns:local \
-CLIENT_IMAGE=martenseemann/quic-go-interop:latest \
+CLIENT_IMAGE="$QUIC_GO_IMAGE" \
 docker compose -f $COMPOSE_FILE --profile quic-go up client 2>&1 | head -50
 
 # Stop tcpdump

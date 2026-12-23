@@ -6,7 +6,9 @@ ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 RUN_URL="https://interop.seemann.io/?run=2026-02-16T09:04"
 RUNNER_DIR="${ROOT}/interop/quic-interop-runner"
-RUNNER_REF="${QUIC_INTEROP_RUNNER_REF:-master}"
+# Same commit as scripts/interop_local_bootstrap.sh. The runner is executed, and
+# scripts/interop-runner-requirements.lock matches this revision.
+RUNNER_REF="${QUIC_INTEROP_RUNNER_REF:-93303cc97699d0b71651265b066fedbf6a84d4ec}"
 IMAGE_TAG="${INTEROP_IMAGE_TAG:-zig-quic:interop}"
 DOCKER_PLATFORM="${INTEROP_DOCKER_PLATFORM:-linux/amd64}"
 LOG_DIR=""
@@ -25,7 +27,7 @@ Usage: scripts/interop_runner_replay.sh [options]
 Options:
   --run-url URL_OR_TIMESTAMP    Interop run URL or timestamp (default: 2026-02-16T09:04)
   --runner-dir PATH             quic-interop-runner checkout dir
-  --runner-ref REF              Runner git ref (default: master)
+  --runner-ref REF              Runner git ref (default: pinned commit)
   --image-tag TAG               Local docker tag for zig endpoint image
   --docker-platform PLATFORM    Docker build platform (default: linux/amd64)
   --log-dir PATH                Runner log dir (default: interop/logs_<run>-zig)
@@ -110,13 +112,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for cmd in git curl jq docker python3; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "Missing required command: $cmd" >&2
-    exit 1
-  fi
-done
-
 extract_run_id() {
   local input="$1"
   if [[ "$input" == *"run="* ]]; then
@@ -126,8 +121,33 @@ extract_run_id() {
   echo "$input"
 }
 
+# The id ends up in URLs and paths, so accept only the runner's timestamp form.
 RUN_ID="$(extract_run_id "$RUN_URL")"
-RUN_JSON="/tmp/interop-run-${RUN_ID}.json"
+if [[ ! "$RUN_ID" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$ ]]; then
+  echo "Invalid run id (expected YYYY-MM-DDTHH:MM): ${RUN_ID}" >&2
+  exit 2
+fi
+
+# shellcheck source=scripts/interop_images.sh
+. "${SCRIPT_DIR}/interop_images.sh"
+
+for cmd in git curl jq docker python3; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Missing required command: $cmd" >&2
+    exit 1
+  fi
+done
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/interop-replay.XXXXXX")"
+RUN_JSON="${WORK_DIR}/result.json"
+BACKUP_IMPL_JSON=""
+cleanup() {
+  if [[ -n "$BACKUP_IMPL_JSON" && -f "$BACKUP_IMPL_JSON" ]]; then
+    mv "$BACKUP_IMPL_JSON" "$RUNNER_DIR/implementations.json"
+  fi
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
 RUN_RESULT_URL="https://interop.seemann.io/logs/${RUN_ID}/result.json"
 
 if ! curl -fsSL "$RUN_RESULT_URL" -o "$RUN_JSON"; then
@@ -167,7 +187,8 @@ fi
 if [[ ! -d "$RUNNER_DIR/.venv" ]]; then
   python3 -m venv "$RUNNER_DIR/.venv"
 fi
-"$RUNNER_DIR/.venv/bin/pip" install -q -r "$RUNNER_DIR/requirements.txt"
+"$RUNNER_DIR/.venv/bin/pip" install -q --require-hashes \
+  -r "${SCRIPT_DIR}/interop-runner-requirements.lock"
 
 if [[ "$NO_BUILD" -eq 0 ]]; then
   (cd "$ROOT" && zig build -Doptimize=ReleaseSafe cli)
@@ -175,16 +196,13 @@ if [[ "$NO_BUILD" -eq 0 ]]; then
 fi
 
 LOCAL_IMPL_JSON="$RUNNER_DIR/implementations.local.json"
-jq -s '.[0] * .[1]' "$RUNNER_DIR/implementations.json" "$ROOT/interop/implementations.json" >"$LOCAL_IMPL_JSON"
+# Run only digest-pinned images: an implementation without a pin is dropped.
+jq -s --argjson pins "$(interop_pins_json)" \
+  '(.[0] | with_entries(select($pins[.key]) | .value.image = $pins[.key])) * .[1]' \
+  "$RUNNER_DIR/implementations.json" "$ROOT/interop/implementations.json" >"$LOCAL_IMPL_JSON"
 
 BACKUP_IMPL_JSON="$RUNNER_DIR/implementations.json.bak"
 cp "$RUNNER_DIR/implementations.json" "$BACKUP_IMPL_JSON"
-restore_impl_json() {
-  if [[ -f "$BACKUP_IMPL_JSON" ]]; then
-    mv "$BACKUP_IMPL_JSON" "$RUNNER_DIR/implementations.json"
-  fi
-}
-trap restore_impl_json EXIT
 cp "$LOCAL_IMPL_JSON" "$RUNNER_DIR/implementations.json"
 
 build_runner_cmd() {

@@ -188,6 +188,13 @@ repos:
     files: ^(scripts/(hook-env\.sh|test_hook_env\.py)|\.pre-commit-config\.yaml)$
     pass_filenames: false
     stages: [pre-commit, pre-push]
+  - id: supply-chain-regression
+    name: pinned download and credential handling regressions
+    entry: bash scripts/hook-env.sh python3 scripts/test_supply_chain.py
+    language: system
+    files: ^(scripts/|tools/high_parallel/|examples/interop/.*\.(sh|yml)$|interop/.*\.sh$|test-clients/.*\.sh$|Makefile$|flake\.lock$)
+    pass_filenames: false
+    stages: [pre-commit, pre-push]
 ci:
   autofix_prs: true
   autofix_commit_msg: |

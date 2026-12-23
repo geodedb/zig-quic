@@ -3,24 +3,28 @@
 # - Avoids sudo if it's broken or unavailable
 # - Multi-user Nix only when systemd+sudo are healthy
 #
-# SECURITY WARNING:
-# This script downloads and executes code from the internet (nixos.org).
-# Before running this script, you should:
-# 1. Verify you trust the Nix project (https://nixos.org)
-# 2. Review the installer manually: curl https://nixos.org/nix/install | less
-# 3. Consider using your OS package manager instead if available
+# The installer is pinned to one Nix release and checked against a committed
+# SHA-256 before it runs. The installer in turn carries the hashes of the
+# binary tarballs it downloads.
 #
 # Usage: ./install_pkgs.sh
 # Env:
 #   FORCE_SINGLE_USER=1  # Force single-user install of Nix
 #   NO_SUDO=1            # Never attempt to use sudo
 #   NONINTERACTIVE=1     # Auto-accept prompts where supported
-#   SKIP_VERIFY=1        # Skip installer verification (not recommended)
 #
 # Re-run safe.
 
 set -euo pipefail
 umask 022
+
+# Bump both together. The hash is published at
+# https://releases.nixos.org/nix/nix-<version>/install.sha256
+NIX_VERSION="2.36.1"
+NIX_INSTALLER_SHA256="70747cfedea7aa9306e0aed7344736d95602c7c85578a2d4b5f23e9a3f1bcd36"
+
+# The nixpkgs revision that flake.lock pins, with its content hash.
+NIXPKGS_REF="github:NixOS/nixpkgs/48f4c982de68d966421d2b6f1ddbeb6227cc5ceb?narHash=sha256-axUoWcm4cNQ36jOlnkD9D40LTfSQgk8ExfHSRm3rTtg%3D"
 
 # ---------- utils ----------
 log()  { printf "\033[1;32m[+]\033[0m %s\n" "$*"; }
@@ -119,36 +123,39 @@ source_nix_env() {
 }
 
 # ---------- Nix install ----------
+file_sha256() {
+  if have sha256sum; then
+    sha256sum "$1" | awk '{print $1}'
+  elif have shasum; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    die "sha256sum or shasum is required to verify the installer."
+  fi
+}
+
+fetch_installer() {
+  # fetch_installer <destination>
+  log "Downloading Nix ${NIX_VERSION} installer..."
+  curl -fsSL "https://releases.nixos.org/nix/nix-${NIX_VERSION}/install" -o "$1"
+  [[ "$(file_sha256 "$1")" == "$NIX_INSTALLER_SHA256" ]] ||
+    die "Nix installer does not match the pinned SHA-256. Aborting."
+  log "Installer SHA-256 verified"
+}
+
 install_nix() {
   if have nix; then
     log "Nix already present: $(nix --version)"
     return 0
   fi
 
-  warn "SECURITY: About to download installer from nixos.org"
-  warn "Review the source at: https://github.com/NixOS/nix/blob/master/scripts/install-nix-from-closure.sh"
+  local workdir
+  workdir="$(mktemp -d)"
+  # shellcheck disable=SC2064 # expand now: workdir is local.
+  trap "rm -rf '$workdir'" EXIT
+  local installer="$workdir/install"
+  fetch_installer "$installer"
 
-  local installer="/tmp/nix-install.$$"
-
-  # Download the installer
-  log "Downloading Nix installer..."
-  curl -fsSL https://nixos.org/nix/install -o "$installer"
-  trap 'rm -f "$installer"' EXIT
-
-  # Basic sanity check: verify it looks like a shell script
-  if ! head -1 "$installer" | grep -q "^#!"; then
-    die "Downloaded file does not appear to be a shell script. Aborting for safety."
-  fi
-
-  # Verify it contains expected Nix installer markers
-  if ! grep -q "nix-store" "$installer" || ! grep -q "NIX_" "$installer"; then
-    die "Downloaded file does not appear to be the Nix installer. Aborting for safety."
-  fi
-
-  log "Basic installer verification passed"
-
-  # Optional: Skip interactive confirmation in non-interactive mode
-  if [[ "${NONINTERACTIVE:-0}" != "1" ]] && [[ "${SKIP_VERIFY:-0}" != "1" ]]; then
+  if [[ "${NONINTERACTIVE:-0}" != "1" ]]; then
     warn "You can review the installer at: $installer"
     warn "Press Enter to continue or Ctrl+C to abort..."
     read -r
@@ -199,15 +206,8 @@ persist_nix_in_shells() {
 # ---------- direnv (+ nix-direnv) ----------
 install_direnv() {
   log "Installing direnv + nix-direnv via Nix…"
-  if nix profile install nixpkgs#direnv nixpkgs#nix-direnv; then
-    :
-  else
-    warn "nix profile failed; trying channel + nix-env fallback."
-    have nix-channel || die "nix-channel not available; update Nix or use flakes."
-    nix-channel --add https://nixos.org/channels/nixpkgs-unstable nixpkgs || true
-    nix-channel --update
-    nix-env -iA nixpkgs.direnv nixpkgs.nix-direnv
-  fi
+  nix --extra-experimental-features "nix-command flakes" profile install \
+    "${NIXPKGS_REF}#direnv" "${NIXPKGS_REF}#nix-direnv"
   log "direnv: $(~/.nix-profile/bin/direnv version 2>/dev/null || direnv version 2>/dev/null || echo installed)"
 }
 

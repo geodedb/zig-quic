@@ -4,6 +4,10 @@ ZIG ?= zig
 ZIG_FLAGS ?=
 RELEASE_FLAGS = -Drelease-safe=true
 
+# Logs and scratch JSON stay inside the checkout: fixed names in a shared
+# temporary directory can be pre-created by another user.
+LOG_DIR ?= $(CURDIR)/.zig-cache/make-logs
+
 # Cross-compilation targets
 TARGETS = \
 	x86_64-linux-gnu \
@@ -89,8 +93,8 @@ bench-baseline:
 
 bench-compare:
 	@echo "Running benchmark suite and comparing against baseline..."
-	@$(ZIG) build bench $(ZIG_FLAGS) -- --suite=all --output=/tmp/quic-current-bench.json
-	@$(ZIG) build bench-compare $(ZIG_FLAGS) -- --baseline=benchmarks/results/baseline.json --current=/tmp/quic-current-bench.json
+	@$(ZIG) build bench $(ZIG_FLAGS) -- --suite=all --output=$(LOG_DIR)/quic-current-bench.json
+	@$(ZIG) build bench-compare $(ZIG_FLAGS) -- --baseline=benchmarks/results/baseline.json --current=$(LOG_DIR)/quic-current-bench.json
 
 # Unified perf gate (Phase 7 Task 7.1). Captures current-HEAD bench JSON
 # and compares against benchmarks/results/baseline.json via
@@ -98,7 +102,7 @@ bench-compare:
 # scripts/perf_gate.sh (varint/pacing/hp/alloc) and the batch/single ratio
 # gate from the retired scripts/perf_udp_batch_gate.sh.
 perf-gate:
-	@scripts/perf-gate.sh --baseline=benchmarks/results/baseline.json --current=/tmp/quic-perf-gate-current.json
+	@scripts/perf-gate.sh --baseline=benchmarks/results/baseline.json --current=$(LOG_DIR)/quic-perf-gate-current.json
 
 tools:
 	$(ZIG) build tools $(ZIG_FLAGS)
@@ -260,7 +264,7 @@ interop-quic-go: build
 	@echo "Test 1: Zig server with quic-go client (expected to fail currently)"
 	@echo "Starting Zig server..."
 	@killall -9 quic-server 2>/dev/null || true
-	@timeout 15 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure 2>&1 | grep -v "^DEBUG: poll\|^DEBUG: Using backend\|^DEBUG: Socket fd\|^DEBUG: About to call\|^DEBUG: epoll_wait\|^DEBUG: drainReadable" > /tmp/zig-server.log &
+	@timeout 15 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure 2>&1 | grep -v "^DEBUG: poll\|^DEBUG: Using backend\|^DEBUG: Socket fd\|^DEBUG: About to call\|^DEBUG: epoll_wait\|^DEBUG: drainReadable" > $(LOG_DIR)/zig-server.log &
 	@sleep 2
 	@echo "Testing connection with quic-go client..."
 	@timeout 5 ./test-clients/quic-test-legacy/quicgo-client -connect 127.0.0.1:4433 -insecure 2>&1 | head -3 && echo "✓ quic-go client connected successfully" || echo "✗ quic-go client failed (expected - TLS incompatibility)"
@@ -268,17 +272,17 @@ interop-quic-go: build
 	@echo ""
 	@echo "Test 2: Server packet reception test"
 	@echo "Checking if server receives packets from quic-go client..."
-	@timeout 10 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure 2>&1 | grep -E "recvfrom got|processIncomingDatagram" > /tmp/server-rx.log &
+	@timeout 10 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure 2>&1 | grep -E "recvfrom got|processIncomingDatagram" > $(LOG_DIR)/server-rx.log &
 	@sleep 2
 	@timeout 3 ./test-clients/quic-test-legacy/quicgo-client -connect 127.0.0.1:4433 -insecure > /dev/null 2>&1 || true
 	@killall -9 quic-server 2>/dev/null || true
-	@if [ -s /tmp/server-rx.log ]; then \
+	@if [ -s $(LOG_DIR)/server-rx.log ]; then \
 		echo "✓ Server receives packets from quic-go client"; \
-		cat /tmp/server-rx.log | head -3; \
+		cat $(LOG_DIR)/server-rx.log | head -3; \
 	else \
 		echo "✗ Server not receiving packets from quic-go client"; \
 	fi
-	@rm -f /tmp/server-rx.log
+	@rm -f $(LOG_DIR)/server-rx.log
 	@echo ""
 	@echo "✓ quic-go interop tests completed (failures expected until TLS issues resolved)"
 
@@ -288,14 +292,14 @@ interop-zig: build
 	@echo ""
 	@echo "Test 1: Basic client-server connection"
 	@killall -9 quic-server quic-client 2>/dev/null || true
-	@./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure > /tmp/zig-server.log 2>&1 &
+	@./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure > $(LOG_DIR)/zig-server.log 2>&1 &
 	@sleep 1
 	@echo "Connecting Zig client to Zig server..."
 	@timeout 5 ./zig-out/bin/quic-client --connect 127.0.0.1:4433 --alpn hq-interop --insecure && echo "✓ Zig client connected successfully" || echo "✗ Zig client failed"
 	@killall -9 quic-server quic-client 2>/dev/null || true
 	@echo ""
 	@echo "Test 2: Multiple Zig clients"
-	@./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure > /tmp/zig-server.log 2>&1 &
+	@./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure > $(LOG_DIR)/zig-server.log 2>&1 &
 	@sleep 1
 	@for i in 1 2 3; do \
 		timeout 5 ./zig-out/bin/quic-client --connect 127.0.0.1:4433 --alpn hq-interop --insecure > /dev/null 2>&1 && echo "✓ Zig client $$i connected" || echo "✗ Zig client $$i failed"; \
@@ -374,7 +378,7 @@ interop-clean:
 	@docker network prune -f
 	@rm -rf interop/quic-interop-runner
 	@rm -rf interop/logs interop/logs_*
-	@rm -f /tmp/interop_*.log
+	@rm -rf "$${TMPDIR:-/tmp}"/zig-quic-interop.*
 	@killall -9 quic-server quic-client 2>/dev/null || true
 	@echo "✓ Interop artifacts cleaned"
 
@@ -419,13 +423,13 @@ e2e-test-go: build
 	@echo "========== E2E Test: Go Client (quic-go) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > /tmp/e2e-go.log 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > $(LOG_DIR)/e2e-go.log 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
 		echo "Running Go client..."; \
 		if [ -f test-clients/quic-go-client/quic-go-test-client ]; then \
-			cd test-clients/quic-go-client && timeout 10 ./quic-go-test-client -addr 127.0.0.1:4433 -verbose -insecure 2>&1 | tee /tmp/e2e-go-client.log || true; \
+			cd test-clients/quic-go-client && timeout 10 ./quic-go-test-client -addr 127.0.0.1:4433 -verbose -insecure 2>&1 | tee $(LOG_DIR)/e2e-go-client.log || true; \
 		else \
 			echo "Go client not found, skipping..."; \
 		fi; \
@@ -433,10 +437,10 @@ e2e-test-go: build
 		sleep 1; \
 		echo ""; \
 		echo "=== Server Log Analysis ==="; \
-		if grep -q "processIncomingDatagram" /tmp/e2e-go.log; then \
-			COUNT=$$(grep -c "processIncomingDatagram" /tmp/e2e-go.log); \
+		if grep -q "processIncomingDatagram" $(LOG_DIR)/e2e-go.log; then \
+			COUNT=$$(grep -c "processIncomingDatagram" $(LOG_DIR)/e2e-go.log); \
 			echo "✅ Server received $$COUNT packets from Go client"; \
-			grep "processIncomingDatagram" /tmp/e2e-go.log | head -5 || true; \
+			grep "processIncomingDatagram" $(LOG_DIR)/e2e-go.log | head -5 || true; \
 		else \
 			echo "❌ Server did not receive packets from Go client"; \
 		fi'
@@ -446,20 +450,20 @@ e2e-test-go-comprehensive: build
 	@echo "========== E2E Comprehensive Test: Go Client (quic-go) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server with TLS..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > /tmp/e2e-go-comprehensive.log 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > $(LOG_DIR)/e2e-go-comprehensive.log 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
 		echo "Running comprehensive Go test suite..."; \
-		cd test-clients/quic-test-legacy && timeout 60 ./test-client-comprehensive -connect 127.0.0.1:4433 -insecure 2>&1 | tee /tmp/e2e-go-comprehensive-client.log || true; \
+		cd test-clients/quic-test-legacy && timeout 60 ./test-client-comprehensive -connect 127.0.0.1:4433 -insecure 2>&1 | tee $(LOG_DIR)/e2e-go-comprehensive-client.log || true; \
 		kill $$SERVER_PID 2>/dev/null || true; \
 		sleep 1; \
 		echo ""; \
-		if grep -q "✅ All tests passed" /tmp/e2e-go-comprehensive-client.log; then \
+		if grep -q "✅ All tests passed" $(LOG_DIR)/e2e-go-comprehensive-client.log; then \
 			echo "✅ Go comprehensive test suite PASSED"; \
 		else \
 			echo "⚠️  Go comprehensive test suite completed with warnings/failures"; \
-			tail -20 /tmp/e2e-go-comprehensive-client.log; \
+			tail -20 $(LOG_DIR)/e2e-go-comprehensive-client.log; \
 		fi'
 
 # E2E test with Python client
@@ -467,25 +471,25 @@ e2e-test-python: build
 	@echo "========== E2E Test: Python Client (aioquic) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > /tmp/e2e-python.log 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > $(LOG_DIR)/e2e-python.log 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
 		CLIENT_DIR=$$(pwd)/test-clients/aioquic-client; \
 		VENV_DIR=$$CLIENT_DIR/.venv; \
 		echo "Ensuring aioquic venv at $$VENV_DIR..."; \
-		python3 -m venv $$VENV_DIR >/tmp/e2e-python-pip.log 2>&1 || true; \
-		$$VENV_DIR/bin/pip install -r $$CLIENT_DIR/requirements.txt >>/tmp/e2e-python-pip.log 2>&1 || true; \
+		python3 -m venv $$VENV_DIR >$(LOG_DIR)/e2e-python-pip.log 2>&1 || true; \
+		$$VENV_DIR/bin/pip install -r $$CLIENT_DIR/requirements.txt >>$(LOG_DIR)/e2e-python-pip.log 2>&1 || true; \
 		echo "Running Python client..."; \
-		cd $$CLIENT_DIR && timeout 10 $$VENV_DIR/bin/python test_client.py --host 127.0.0.1 --port 4433 --insecure 2>&1 | tee /tmp/e2e-python-client.log || true; \
+		cd $$CLIENT_DIR && timeout 10 $$VENV_DIR/bin/python test_client.py --host 127.0.0.1 --port 4433 --insecure 2>&1 | tee $(LOG_DIR)/e2e-python-client.log || true; \
 		kill $$SERVER_PID 2>/dev/null || true; \
 		sleep 1; \
 		echo ""; \
 		echo "=== Server Log Analysis ==="; \
-		if grep -q "processIncomingDatagram" /tmp/e2e-python.log; then \
-			COUNT=$$(grep -c "processIncomingDatagram" /tmp/e2e-python.log); \
+		if grep -q "processIncomingDatagram" $(LOG_DIR)/e2e-python.log; then \
+			COUNT=$$(grep -c "processIncomingDatagram" $(LOG_DIR)/e2e-python.log); \
 			echo "✅ Server received $$COUNT packets from Python client"; \
-			grep "processIncomingDatagram" /tmp/e2e-python.log | head -5 || true; \
+			grep "processIncomingDatagram" $(LOG_DIR)/e2e-python.log | head -5 || true; \
 		else \
 			echo "❌ Server did not receive packets from Python client"; \
 		fi'
@@ -495,7 +499,7 @@ e2e-test-rust: build
 	@echo "========== E2E Test: Rust Client (quinn) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > /tmp/e2e-rust.log 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > $(LOG_DIR)/e2e-rust.log 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
@@ -503,15 +507,15 @@ e2e-test-rust: build
 		echo "Building quinn test client..."; \
 		cd $$CLIENT_DIR && cargo build --release --bin quinn-test-client 2>&1 | grep -E "Compiling|Finished" || true; \
 		echo "Running Rust client..."; \
-		cd $$CLIENT_DIR && RUST_LOG=info timeout 10 ./target/release/quinn-test-client --addr 127.0.0.1:4433 --server-name test.local 2>&1 | tee /tmp/e2e-rust-client.log || true; \
+		cd $$CLIENT_DIR && RUST_LOG=info timeout 10 ./target/release/quinn-test-client --addr 127.0.0.1:4433 --server-name test.local 2>&1 | tee $(LOG_DIR)/e2e-rust-client.log || true; \
 		kill $$SERVER_PID 2>/dev/null || true; \
 		sleep 1; \
 		echo ""; \
 		echo "=== Server Log Analysis ==="; \
-		if grep -q "processIncomingDatagram" /tmp/e2e-rust.log; then \
-			COUNT=$$(grep -c "processIncomingDatagram" /tmp/e2e-rust.log); \
+		if grep -q "processIncomingDatagram" $(LOG_DIR)/e2e-rust.log; then \
+			COUNT=$$(grep -c "processIncomingDatagram" $(LOG_DIR)/e2e-rust.log); \
 			echo "✅ Server received $$COUNT packets from Rust client"; \
-			grep "processIncomingDatagram" /tmp/e2e-rust.log | head -5 || true; \
+			grep "processIncomingDatagram" $(LOG_DIR)/e2e-rust.log | head -5 || true; \
 		else \
 			echo "❌ Server did not receive packets from Rust client"; \
 		fi'
@@ -521,20 +525,20 @@ e2e-test-zig: build
 	@echo "========== E2E Test: Zig Client =========="
 	@bash -c 'killall quic-server quic-client 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > /tmp/e2e-zig.log 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > $(LOG_DIR)/e2e-zig.log 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
 		echo "Running Zig client..."; \
-		timeout 10 ./zig-out/bin/quic-client --connect 127.0.0.1:4433 --insecure 2>&1 | tee /tmp/e2e-zig-client.log; \
+		timeout 10 ./zig-out/bin/quic-client --connect 127.0.0.1:4433 --insecure 2>&1 | tee $(LOG_DIR)/e2e-zig-client.log; \
 		CLIENT_EXIT=$$?; \
 		kill $$SERVER_PID 2>/dev/null || true; \
 		sleep 1; \
 		echo ""; \
 		echo "=== Server Log (last 20 lines) ==="; \
-		tail -20 /tmp/e2e-zig.log; \
+		tail -20 $(LOG_DIR)/e2e-zig.log; \
 		echo ""; \
-		if grep -q "Connection established" /tmp/e2e-zig-client.log || grep -q "accepted connection" /tmp/e2e-zig.log; then \
+		if grep -q "Connection established" $(LOG_DIR)/e2e-zig-client.log || grep -q "accepted connection" $(LOG_DIR)/e2e-zig.log; then \
 			echo "✅ Zig client test PASSED"; \
 			exit 0; \
 		else \
@@ -547,22 +551,22 @@ e2e-test-zig-comprehensive: build
 	@echo "========== E2E Comprehensive Test: Zig Client =========="
 	@bash -c 'killall quic-server quic-client quic-client-comprehensive 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server with TLS..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > /tmp/e2e-zig-comprehensive.log 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > $(LOG_DIR)/e2e-zig-comprehensive.log 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
 		echo "Running comprehensive Zig test suite..."; \
-		timeout 180 ./zig-out/bin/quic-client-comprehensive --connect 127.0.0.1:4433 --insecure 2>&1 | tee /tmp/e2e-zig-comprehensive-client.log; \
+		timeout 180 ./zig-out/bin/quic-client-comprehensive --connect 127.0.0.1:4433 --insecure 2>&1 | tee $(LOG_DIR)/e2e-zig-comprehensive-client.log; \
 		CLIENT_EXIT=$$?; \
 		kill $$SERVER_PID 2>/dev/null || true; \
 		sleep 1; \
 		echo ""; \
-		if grep -q "✅ All tests passed" /tmp/e2e-zig-comprehensive-client.log; then \
+		if grep -q "✅ All tests passed" $(LOG_DIR)/e2e-zig-comprehensive-client.log; then \
 			echo "✅ Zig comprehensive test suite PASSED"; \
 			exit 0; \
 		else \
 			echo "⚠️  Zig comprehensive test suite completed with warnings/failures"; \
-			tail -30 /tmp/e2e-zig-comprehensive-client.log; \
+			tail -30 $(LOG_DIR)/e2e-zig-comprehensive-client.log; \
 			exit 0; \
 		fi'
 
@@ -571,25 +575,25 @@ e2e-test-python-comprehensive: build
 	@echo "========== E2E Comprehensive Test: Python Client (aioquic) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server with TLS..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > /tmp/e2e-python-comprehensive.log 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > $(LOG_DIR)/e2e-python-comprehensive.log 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
 		CLIENT_DIR=$$(pwd)/test-clients/aioquic-client; \
 		VENV_DIR=$$CLIENT_DIR/.venv; \
 		echo "Ensuring aioquic venv at $$VENV_DIR..."; \
-		python3 -m venv $$VENV_DIR >/tmp/e2e-python-pip.log 2>&1 || true; \
-		$$VENV_DIR/bin/pip install -r $$CLIENT_DIR/requirements.txt >>/tmp/e2e-python-pip.log 2>&1 || true; \
+		python3 -m venv $$VENV_DIR >$(LOG_DIR)/e2e-python-pip.log 2>&1 || true; \
+		$$VENV_DIR/bin/pip install -r $$CLIENT_DIR/requirements.txt >>$(LOG_DIR)/e2e-python-pip.log 2>&1 || true; \
 		echo "Running comprehensive Python test suite..."; \
-		cd $$CLIENT_DIR && timeout 60 $$VENV_DIR/bin/python test_client_comprehensive.py --host 127.0.0.1 --port 4433 --insecure 2>&1 | tee /tmp/e2e-python-comprehensive-client.log || true; \
+		cd $$CLIENT_DIR && timeout 60 $$VENV_DIR/bin/python test_client_comprehensive.py --host 127.0.0.1 --port 4433 --insecure 2>&1 | tee $(LOG_DIR)/e2e-python-comprehensive-client.log || true; \
 		kill $$SERVER_PID 2>/dev/null || true; \
 		sleep 1; \
 		echo ""; \
-		if grep -q "✅ All tests passed" /tmp/e2e-python-comprehensive-client.log; then \
+		if grep -q "✅ All tests passed" $(LOG_DIR)/e2e-python-comprehensive-client.log; then \
 			echo "✅ Python comprehensive test suite PASSED"; \
 		else \
 			echo "⚠️  Python comprehensive test suite completed with warnings/failures"; \
-			tail -20 /tmp/e2e-python-comprehensive-client.log; \
+			tail -20 $(LOG_DIR)/e2e-python-comprehensive-client.log; \
 		fi'
 
 # Comprehensive E2E test with Rust client (quinn)
@@ -597,7 +601,7 @@ e2e-test-rust-comprehensive: build
 	@echo "========== E2E Comprehensive Test: Rust Client (Quinn) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server with TLS..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > /tmp/e2e-rust-comprehensive.log 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > $(LOG_DIR)/e2e-rust-comprehensive.log 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
@@ -605,15 +609,15 @@ e2e-test-rust-comprehensive: build
 		echo "Building quinn comprehensive test client..."; \
 		cd $$CLIENT_DIR && cargo build --release --bin quinn-test-client-comprehensive 2>&1 | grep -E "Compiling|Finished" || true; \
 		echo "Running comprehensive Rust test suite..."; \
-		cd $$CLIENT_DIR && timeout 60 ./target/release/quinn-test-client-comprehensive --addr 127.0.0.1:4433 --server-name test.local 2>&1 | tee /tmp/e2e-rust-comprehensive-client.log || true; \
+		cd $$CLIENT_DIR && timeout 60 ./target/release/quinn-test-client-comprehensive --addr 127.0.0.1:4433 --server-name test.local 2>&1 | tee $(LOG_DIR)/e2e-rust-comprehensive-client.log || true; \
 		kill $$SERVER_PID 2>/dev/null || true; \
 		sleep 1; \
 		echo ""; \
-		if grep -q "✅ All tests passed" /tmp/e2e-rust-comprehensive-client.log; then \
+		if grep -q "✅ All tests passed" $(LOG_DIR)/e2e-rust-comprehensive-client.log; then \
 			echo "✅ Rust comprehensive test suite PASSED"; \
 		else \
 			echo "⚠️  Rust comprehensive test suite completed with warnings/failures"; \
-			tail -20 /tmp/e2e-rust-comprehensive-client.log; \
+			tail -20 $(LOG_DIR)/e2e-rust-comprehensive-client.log; \
 		fi'
 
 # Run all e2e tests sequentially
@@ -672,16 +676,16 @@ test-all-clients: build build-clients
 	@echo "=========================================="
 	@echo ""
 	@FAILED=0; PASSED=0; SKIPPED=0; TOTAL=4; \
-	if $(MAKE) e2e-test-go 2>&1 | tee /tmp/test-go.log | grep -q "PASSED"; then \
+	if $(MAKE) e2e-test-go 2>&1 | tee $(LOG_DIR)/test-go.log | grep -q "PASSED"; then \
 		echo "✅ Go (quic-go)"; PASSED=$$((PASSED+1)); \
-	elif grep -q "SKIPPED" /tmp/test-go.log; then \
+	elif grep -q "SKIPPED" $(LOG_DIR)/test-go.log; then \
 		echo "⚠️ Go (quic-go) - SKIPPED"; SKIPPED=$$((SKIPPED+1)); \
 	else \
 		echo "❌ Go (quic-go)"; FAILED=$$((FAILED+1)); \
 	fi; \
 	echo ""; \
-	if $(MAKE) e2e-test-python 2>&1 | tee /tmp/test-python.log | grep -q "PASSED\|SKIPPED"; then \
-		if grep -q "SKIPPED" /tmp/test-python.log; then \
+	if $(MAKE) e2e-test-python 2>&1 | tee $(LOG_DIR)/test-python.log | grep -q "PASSED\|SKIPPED"; then \
+		if grep -q "SKIPPED" $(LOG_DIR)/test-python.log; then \
 			echo "⚠️ Python (aioquic) - SKIPPED"; SKIPPED=$$((SKIPPED+1)); \
 		else \
 			echo "✅ Python (aioquic)"; PASSED=$$((PASSED+1)); \
@@ -690,17 +694,17 @@ test-all-clients: build build-clients
 		echo "❌ Python (aioquic)"; FAILED=$$((FAILED+1)); \
 	fi; \
 	echo ""; \
-	if $(MAKE) e2e-test-rust 2>&1 | tee /tmp/test-rust.log | grep -q "PASSED"; then \
+	if $(MAKE) e2e-test-rust 2>&1 | tee $(LOG_DIR)/test-rust.log | grep -q "PASSED"; then \
 		echo "✅ Rust (quinn)"; PASSED=$$((PASSED+1)); \
-	elif grep -q "SKIPPED" /tmp/test-rust.log; then \
+	elif grep -q "SKIPPED" $(LOG_DIR)/test-rust.log; then \
 		echo "⚠️ Rust (quinn) - SKIPPED"; SKIPPED=$$((SKIPPED+1)); \
 	else \
 		echo "❌ Rust (quinn)"; FAILED=$$((FAILED+1)); \
 	fi; \
 	echo ""; \
-	if $(MAKE) e2e-test-zig 2>&1 | tee /tmp/test-zig.log | grep -q "PASSED"; then \
+	if $(MAKE) e2e-test-zig 2>&1 | tee $(LOG_DIR)/test-zig.log | grep -q "PASSED"; then \
 		echo "✅ Zig"; PASSED=$$((PASSED+1)); \
-	elif grep -q "SKIPPED" /tmp/test-zig.log; then \
+	elif grep -q "SKIPPED" $(LOG_DIR)/test-zig.log; then \
 		echo "⚠️ Zig - SKIPPED"; SKIPPED=$$((SKIPPED+1)); \
 	else \
 		echo "❌ Zig"; FAILED=$$((FAILED+1)); \
@@ -779,3 +783,8 @@ help:
 	@echo "Other:"
 	@echo "  make clean        - Remove build artifacts"
 	@echo "  make help         - Show this help message"
+
+bench-compare perf-gate interop-quic-go interop-zig e2e-test-go e2e-test-go-comprehensive e2e-test-python e2e-test-rust e2e-test-zig e2e-test-zig-comprehensive e2e-test-python-comprehensive e2e-test-rust-comprehensive test-all-clients: | $(LOG_DIR)
+
+$(LOG_DIR):
+	@mkdir -p $@

@@ -21,6 +21,10 @@ set -euo pipefail
 #   SKIP_QNS_NET_PRUNE=1 - Skip pruning conflicting Docker networks
 #   INTEROP_FORCE_RUN_SKIPS=1 - Force execution of policy-skipped cases (diagnostic)
 
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zig-quic-interop.XXXXXX")"
+# shellcheck source=scripts/interop_images.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/interop_images.sh"
+
 # Fix DOCKER_HOST if it's set incorrectly (should be unix:// or unset for local socket)
 if [[ "${DOCKER_HOST:-}" == "/var/run/docker.sock" ]]; then
     unset DOCKER_HOST
@@ -262,6 +266,14 @@ skip_reason_for_case() {
     local server_impl="$1"
     local client_impl="$2"
     local testcase="$3"
+    local impl
+    # Not overridable by INTEROP_FORCE_RUN_SKIPS: there is no image to run.
+    for impl in "$server_impl" "$client_impl"; do
+        if [[ "$impl" != "zig" ]] && ! interop_image "$impl" >/dev/null; then
+            echo "no confirmed image digest for ${impl}"
+            return 0
+        fi
+    done
     if [[ "${INTEROP_FORCE_RUN_SKIPS:-0}" == "1" ]]; then
         return 1
     fi
@@ -392,7 +404,7 @@ run_test() {
     local client=$2
     local testcase=$3
     local key="${server}_${client}_${testcase}"
-    local log_path="/tmp/interop_${key}.log"
+    local log_path="${LOG_DIR}/interop_${key}.log"
 
     if reason=$(skip_reason_for_case "$server" "$client" "$testcase"); then
         echo -e "\n${YELLOW}Testing: ${server} (server) <-> ${client} (client) - ${testcase}${NC}"
@@ -504,7 +516,7 @@ run_generic_test() {
     local client_impl=$2
     local testcase=$3
     local key="${server_impl}_${client_impl}_${testcase}"
-    local log_path="/tmp/interop_${key}.log"
+    local log_path="${LOG_DIR}/interop_${key}.log"
 
     if reason=$(skip_reason_for_case "$server_impl" "$client_impl" "$testcase"); then
         echo -e "\n${YELLOW}Testing: ${server_impl} (server) <-> ${client_impl} (client) - ${testcase}${NC}"
@@ -523,43 +535,12 @@ run_generic_test() {
 
     case $server_impl in
         zig) server_image="zig-qns:local" ;;
-        quic-go) server_image="martenseemann/quic-go-interop:latest" ;;
-        ngtcp2) server_image="ghcr.io/ngtcp2/ngtcp2-interop:latest" ;;
-        quiche) server_image="cloudflare/quiche-qns:latest" ;;
-        picoquic) server_image="privateoctopus/picoquic:latest" ;;
-        aioquic) server_image="aiortc/aioquic-qns:latest" ;;
-        msquic) server_image="ghcr.io/microsoft/msquic/qns:main" ;;
-        nginx) server_image="ghcr.io/nginx/nginx-quic-qns:latest" ;;
-        mvfst) server_image="ghcr.io/facebook/proxygen/mvfst-interop:latest" ;;
-        kwik) server_image="peterdoornbosch/kwik_n_flupke-interop" ;;
-        neqo) server_image="ghcr.io/mozilla/neqo-qns:latest" ;;
-        xquic) server_image="ghcr.io/alibaba/xquic/xquic-interop:latest" ;;
-        lsquic) server_image="litespeedtech/lsquic-qir:latest" ;;
-        haproxy) server_image="haproxytech/haproxy-qns:latest" ;;
-        quinn) server_image="stammw/quinn-interop:latest" ;;
-        s2n-quic) server_image="ghcr.io/aws/s2n-quic/s2n-quic-qns:latest" ;;
-        go-x-net) server_image="us-central1-docker.pkg.dev/golang-interop-testing/quic/go-x-net:latest" ;;
-        *) echo "Unknown server implementation: $server_impl"; return 1 ;;
+        *) server_image="$(interop_image "$server_impl")" || { echo "Unknown or unpinned server: $server_impl"; return 1; } ;;
     esac
 
     case $client_impl in
         zig) client_image="zig-qns:local" ;;
-        quic-go) client_image="martenseemann/quic-go-interop:latest" ;;
-        ngtcp2) client_image="ghcr.io/ngtcp2/ngtcp2-interop:latest" ;;
-        quiche) client_image="cloudflare/quiche-qns:latest" ;;
-        picoquic) client_image="privateoctopus/picoquic:latest" ;;
-        aioquic) client_image="aiortc/aioquic-qns:latest" ;;
-        msquic) client_image="ghcr.io/microsoft/msquic/qns:main" ;;
-        chrome) client_image="martenseemann/chrome-quic-interop-runner" ;;
-        mvfst) client_image="ghcr.io/facebook/proxygen/mvfst-interop:latest" ;;
-        kwik) client_image="peterdoornbosch/kwik_n_flupke-interop" ;;
-        neqo) client_image="ghcr.io/mozilla/neqo-qns:latest" ;;
-        xquic) client_image="ghcr.io/alibaba/xquic/xquic-interop:latest" ;;
-        lsquic) client_image="litespeedtech/lsquic-qir:latest" ;;
-        quinn) client_image="stammw/quinn-interop:latest" ;;
-        s2n-quic) client_image="ghcr.io/aws/s2n-quic/s2n-quic-qns:latest" ;;
-        go-x-net) client_image="us-central1-docker.pkg.dev/golang-interop-testing/quic/go-x-net:latest" ;;
-        *) echo "Unknown client implementation: $client_impl"; return 1 ;;
+        *) client_image="$(interop_image "$client_impl")" || { echo "Unknown or unpinned client: $client_impl"; return 1; } ;;
     esac
 
     # Set up environment variables
@@ -737,7 +718,7 @@ done | sort
 
 # Exit with appropriate code
 if [[ $FAILED -gt 0 ]]; then
-    echo -e "\n${RED}Some tests failed. Check /tmp/interop_*.log for details.${NC}"
+    echo -e "\n${RED}Some tests failed. Check ${LOG_DIR}/interop_*.log for details.${NC}"
     exit 1
 else
     echo -e "\n${GREEN}All tests passed!${NC}"

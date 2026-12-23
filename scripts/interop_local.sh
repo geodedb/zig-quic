@@ -10,6 +10,7 @@ set -euo pipefail
 #   TESTS=handshake,transfer IMPL=quiche scripts/interop_local.sh
 
 ROOT=$(dirname "$0")/..
+LOCK="$(cd -- "$(dirname "$0")" && pwd)/interop-runner-requirements.lock"
 pushd "$ROOT" >/dev/null
 
 IMAGE_TAG=zig-qns:local
@@ -24,8 +25,7 @@ if [[ ! -d .venv ]]; then
 	python3 -m venv .venv
 fi
 source .venv/bin/activate
-pip install --upgrade pip >/dev/null 2>&1 || true
-pip install -r requirements.txt >/dev/null 2>&1 || {
+pip install --require-hashes -r "$LOCK" >/dev/null 2>&1 || {
 	echo "[interop] ERROR: failed to install Python requirements" >&2
 	deactivate || true
 	exit 1
@@ -40,11 +40,10 @@ TESTS=${TESTS:-handshake,transfer}
 IMPL=${IMPL:-quic-go}
 
 echo "[interop] Running tests $TESTS against $IMPL"
-# Forward retry token secret if provided so retry testcase can validate token MACs.
-EXTRA_ENV=()
+# The retry testcase reads this from the environment. Never put it in arguments:
+# other users can read the process list.
 if [[ -n "${RETRY_TOKEN_SECRET:-}" ]]; then
-	echo "[interop] Propagating RETRY_TOKEN_SECRET to container"
-	EXTRA_ENV+=("-e" "RETRY_TOKEN_SECRET=$RETRY_TOKEN_SECRET")
+	export RETRY_TOKEN_SECRET
 fi
 
 # Prepare a local logs directory for this invocation (mirrors runner output layout)
@@ -88,9 +87,9 @@ print(','.join([k for k in IMPLEMENTATIONS.keys() if k!='zig']))
 EOF
 )
 	fi
-	ZIG_VERBOSE=1 python run.py -t $TESTS -c zig -s "$ALL_SERVERS" -r zig=$IMAGE_TAG --no-auto-unsupported zig "${EXTRA_ENV[@]}" || true
+	ZIG_VERBOSE=1 python run.py -t $TESTS -c zig -s "$ALL_SERVERS" -r zig=$IMAGE_TAG --no-auto-unsupported zig || true
 else
-	ZIG_VERBOSE=1 python run.py -t $TESTS -c zig -s $IMPL -r zig=$IMAGE_TAG --no-auto-unsupported zig,$IMPL "${EXTRA_ENV[@]}" || true
+	ZIG_VERBOSE=1 python run.py -t $TESTS -c zig -s $IMPL -r zig=$IMAGE_TAG --no-auto-unsupported zig,$IMPL || true
 fi
 
 # No restore needed; modification is idempotent and minimal.

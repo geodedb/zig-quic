@@ -4,6 +4,10 @@ set -euo pipefail
 # Simple interoperability test to verify the setup works
 # This tests a single handshake between zig and quic-go
 
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zig-quic-interop.XXXXXX")"
+# shellcheck source=scripts/interop_images.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/interop_images.sh"
+
 # Fix DOCKER_HOST if it's set incorrectly (should be unix:// or unset for local socket)
 if [[ "${DOCKER_HOST:-}" == "/var/run/docker.sock" ]]; then
     unset DOCKER_HOST
@@ -43,7 +47,8 @@ sleep 1
 echo -e "\n${YELLOW}Testing: zig (server) <-> quic-go (client) - handshake${NC}"
 export COMPOSE_PROJECT_NAME="interop_test_$$"
 export SERVER_IMAGE="zig-qns:local"
-export CLIENT_IMAGE="martenseemann/quic-go-interop:latest"
+CLIENT_IMAGE="$(interop_image quic-go)"
+export CLIENT_IMAGE
 export TESTCASE="handshake"
 export SCENARIO="simple-p2p --delay=10ms --bandwidth=10Mbps --queue=25"
 
@@ -69,12 +74,12 @@ docker exec ${COMPOSE_PROJECT_NAME}_sim iptables -L FORWARD -n -v
 
 # Run the test
 echo -e "${YELLOW}Running handshake test...${NC}"
-if COMPOSE_HTTP_TIMEOUT=120 timeout 120 docker compose -f examples/interop/docker-compose.full.yml --profile generic up --abort-on-container-exit --timeout 5 2>&1 | tee "/tmp/interop_test.log"; then
+if COMPOSE_HTTP_TIMEOUT=120 timeout 120 docker compose -f examples/interop/docker-compose.full.yml --profile generic up --abort-on-container-exit --timeout 5 2>&1 | tee "${LOG_DIR}/interop_test.log"; then
     echo -e "${GREEN}✓ Test PASSED${NC}"
     RESULT=0
 else
     echo -e "${RED}✗ Test FAILED${NC}"
-    echo -e "${RED}Check /tmp/interop_test.log for details${NC}"
+    echo -e "${RED}Check ${LOG_DIR}/interop_test.log for details${NC}"
     RESULT=1
 fi
 

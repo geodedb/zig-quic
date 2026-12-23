@@ -4,6 +4,10 @@ set -euo pipefail
 # Comprehensive interoperability verification script
 # Tests the Zig QUIC implementation against multiple implementations
 
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zig-quic-interop.XXXXXX")"
+# shellcheck source=scripts/interop_images.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/interop_images.sh"
+
 # Fix DOCKER_HOST if it's set incorrectly (should be unix:// or unset for local socket)
 if [[ "${DOCKER_HOST:-}" == "/var/run/docker.sock" ]]; then
     unset DOCKER_HOST
@@ -114,18 +118,12 @@ run_single_test() {
 
     case $server in
         zig) server_image="zig-qns:local" ;;
-        quic-go) server_image="martenseemann/quic-go-interop:latest" ;;
-        ngtcp2) server_image="ghcr.io/ngtcp2/ngtcp2-interop:latest" ;;
-        quiche) server_image="cloudflare/quiche-qns:latest" ;;
-        *) echo -e "${RED}Unknown server: $server${NC}"; return 1 ;;
+        *) server_image="$(interop_image "$server")" || { echo -e "${RED}Unknown or unpinned server: $server${NC}"; return 1; } ;;
     esac
 
     case $client in
         zig) client_image="zig-qns:local" ;;
-        quic-go) client_image="martenseemann/quic-go-interop:latest" ;;
-        ngtcp2) client_image="ghcr.io/ngtcp2/ngtcp2-interop:latest" ;;
-        quiche) client_image="cloudflare/quiche-qns:latest" ;;
-        *) echo -e "${RED}Unknown client: $client${NC}"; return 1 ;;
+        *) client_image="$(interop_image "$client")" || { echo -e "${RED}Unknown or unpinned client: $client${NC}"; return 1; } ;;
     esac
 
     export SERVER_IMAGE="$server_image"
@@ -147,7 +145,7 @@ run_single_test() {
     docker exec ${COMPOSE_PROJECT_NAME}_sim iptables -D FORWARD -i eth1 -o eth0 -j DROP 2>/dev/null || true
 
     # Run the test
-    local log_file="/tmp/interop_verify_${test_name}.log"
+    local log_file="${LOG_DIR}/interop_verify_${test_name}.log"
     if COMPOSE_HTTP_TIMEOUT=120 timeout 120 docker compose -f examples/interop/docker-compose.full.yml --profile generic up --abort-on-container-exit --timeout 5 &> "$log_file"; then
         echo -e "${GREEN}✓ PASSED${NC}"
         TEST_RESULTS[$test_name]="PASSED"
@@ -211,7 +209,7 @@ done | sort
 
 # Exit code
 if [[ $FAILED_TESTS -gt 0 ]]; then
-    echo -e "\n${RED}Some tests failed. Check /tmp/interop_verify_*.log for details.${NC}"
+    echo -e "\n${RED}Some tests failed. Check ${LOG_DIR}/interop_verify_*.log for details.${NC}"
     exit 1
 else
     echo -e "\n${GREEN}All tests passed!${NC}"

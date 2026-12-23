@@ -2,6 +2,8 @@
 # Helper script to diagnose and fix Docker network issues
 
 set -e
+# shellcheck source=scripts/interop_images.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/../scripts/interop_images.sh"
 
 echo "=== Docker Network Diagnostics ==="
 
@@ -17,7 +19,7 @@ echo "✓ Docker is running"
 # Check DNS configuration
 echo ""
 echo "=== Checking Docker DNS configuration ==="
-docker run --rm alpine nslookup google.com && echo "✓ DNS resolution works" || {
+docker run --rm "$(interop_image alpine)" nslookup google.com && echo "✓ DNS resolution works" || {
     echo "✗ DNS resolution failed"
     echo ""
     echo "Suggested fixes:"
@@ -35,7 +37,7 @@ docker run --rm alpine nslookup google.com && echo "✓ DNS resolution works" ||
 # Check if apt repositories are reachable
 echo ""
 echo "=== Checking Ubuntu repository access ==="
-docker run --rm ubuntu:latest bash -c "apt-get update -qq && echo '✓ apt-get update works'" || {
+docker run --rm "$(interop_image ubuntu)" bash -c "apt-get update -qq && echo '✓ apt-get update works'" || {
     echo "✗ apt-get update failed"
     echo ""
     echo "This could be due to:"
@@ -47,7 +49,7 @@ docker run --rm ubuntu:latest bash -c "apt-get update -qq && echo '✓ apt-get u
 # Check if we can download from ziglang.org
 echo ""
 echo "=== Checking Zig download site ==="
-docker run --rm alpine sh -c "wget -q --spider https://ziglang.org && echo '✓ Can reach ziglang.org'" || {
+docker run --rm "$(interop_image alpine)" sh -c "wget -q --spider https://ziglang.org && echo '✓ Can reach ziglang.org'" || {
     echo "✗ Cannot reach ziglang.org"
 }
 

@@ -3,6 +3,8 @@ set -euo pipefail
 
 # Comprehensive QUIC Implementation Test Suite
 
+LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zig-quic-suite.XXXXXX")"
+
 SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${SCRIPT_DIR}/.."
 cd "$ROOT"
@@ -26,9 +28,9 @@ run_test() {
     local name=$1
     local cmd=$2
     local expected=$3
-    
+
     echo -ne "${YELLOW}Testing: ${name}...${NC} "
-    
+
     if eval "$cmd" 2>&1 | grep -q "$expected"; then
         echo -e "${GREEN}✓ PASSED${NC}"
         ((PASSED++))
@@ -64,7 +66,7 @@ fi
 echo -e "\n${BLUE}=== Local Connectivity Tests ===${NC}"
 
 # Start server in background
-./zig-out/bin/quic-server >/tmp/quic-server.log 2>&1 &
+./zig-out/bin/quic-server >"${LOG_DIR}/quic-server.log" 2>&1 &
 SERVER_PID=$!
 sleep 1
 
@@ -75,17 +77,17 @@ run_test "Basic handshake" \
 
 # Test 2: Server accepts connection
 run_test "Server accepts connection" \
-    "cat /tmp/quic-server.log" \
+    "cat ${LOG_DIR}/quic-server.log" \
     "accepted connection"
 
 # Test 3: TLS negotiation
 run_test "TLS 1.3 negotiation" \
-    "cat /tmp/quic-server.log" \
+    "cat ${LOG_DIR}/quic-server.log" \
     "Derived handshake secrets"
 
 # Test 4: Application keys derived
 run_test "Application keys derived" \
-    "cat /tmp/quic-server.log" \
+    "cat ${LOG_DIR}/quic-server.log" \
     "Deriving application secrets"
 
 # Kill server
@@ -114,7 +116,7 @@ fi
 echo -e "\n${BLUE}=== Protocol Features ===${NC}"
 
 # Start server again for feature tests
-./zig-out/bin/quic-server >/tmp/quic-server2.log 2>&1 &
+./zig-out/bin/quic-server >"${LOG_DIR}/quic-server2.log" 2>&1 &
 SERVER_PID=$!
 sleep 1
 
