@@ -580,12 +580,13 @@ test "an address change waits for a sender that holds the connection" {
     const s = m.s;
     const old = s.peer;
     const io = std.Io.Threaded.global_single_threaded.io();
+    var other: ?std.Thread = null;
+    defer if (other) |t| t.join();
     {
         s.mu.lockUncancelable(io);
         defer s.mu.unlock(io);
         const waiting = s.mu_endpoint_waiters.load(.acquire);
-        const other = try std.Thread.spawn(.{}, Moved.inject, .{ &m, @as([]const u8, datagram) });
-        defer other.detach();
+        other = try std.Thread.spawn(.{}, Moved.inject, .{ &m, @as([]const u8, datagram) });
         const deadline = support.nowMs() + support.exchange_timeout_ms;
         while (s.mu_endpoint_waiters.load(.acquire) == waiting) {
             try testing.expect(support.nowMs() < deadline);
@@ -595,13 +596,10 @@ test "an address change waits for a sender that holds the connection" {
         try testing.expect(SockAddr.eq(&old, &s.peer));
         try testing.expect(s.address_validated);
     }
-    const deadline = support.nowMs() + support.exchange_timeout_ms;
-    while (true) {
-        try testing.expect(support.nowMs() < deadline);
-        s.mu.lockUncancelable(io);
-        defer s.mu.unlock(io);
-        if (s.bytes_rx_unvalidated == datagram.len and m.r.server.sent > 0) break;
-    }
+    other.?.join();
+    other = null;
+    try testing.expect(SockAddr.eq(&m.peer, &s.peer));
+    try m.expectCounted();
 }
 
 /// A long header packet of 17 bytes with nothing in it.
