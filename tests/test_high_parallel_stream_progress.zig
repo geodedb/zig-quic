@@ -225,7 +225,6 @@ fn reportStreamTimeout(ctx: ClientCtx, ep: *endpoint_mod.Endpoint, conn: *api.Co
 
 fn clientThread(ctx: ClientCtx) void {
     var cli_cfg = cfg.QuicConfig{
-        .handshake_timeout_ms = HANDSHAKE_TIMEOUT_MS, // the default is shorter
         .alpn = &test_alpn,
         .allow_insecure = true,
     };
@@ -335,7 +334,6 @@ test "high-parallel connections complete stream echo and FIN without blocking" {
     defer allocator.free(creds.priv_p256);
 
     var server_cfg = cfg.QuicConfig{
-        .handshake_timeout_ms = HANDSHAKE_TIMEOUT_MS, // the default is shorter
         .alpn = &test_alpn,
         .inline_server_cert_der = creds.cert_der,
         .inline_server_priv_p256 = creds.priv_p256,

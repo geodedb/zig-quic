@@ -145,6 +145,7 @@ test "a client that stops after its first Initial is closed and freed at the dea
     for (both) |deferred| {
         var cfg = serverConfig();
         cfg.defer_accept_until_stream = deferred;
+        cfg.max_idle_timeout_ms = 300_000; // so that only the handshake limit applies
         var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
         defer server.deinit();
         {
@@ -156,9 +157,9 @@ test "a client that stops after its first Initial is closed and freed at the dea
         }
         try testing.expectEqual(@as(u32, 1), server.half_open_count.load(.acquire));
         const conn = onlyConn(&server);
-        try sweepAtAge(&server, conn, 9_000);
+        try sweepAtAge(&server, conn, 29_000);
         try testing.expectEqual(@as(usize, 2), server.conns.count());
-        try sweepAtAge(&server, conn, 11_000);
+        try sweepAtAge(&server, conn, 31_000);
         // At once: it holds no data that the application could still read.
         _ = try server.pollWithStats(0);
         try expectEmpty(&server);
@@ -266,6 +267,7 @@ test "the half-open limit leaves established connections alone" {
     try support.skipUnsupported();
     var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
     pair.server_cfg.max_half_open_connections = 2;
+    pair.server_cfg.handshake_timeout_ms = 10_000; // less than the idle timeout
     try pair.start();
     defer pair.stop();
     try finishHandshake(&pair);
@@ -372,6 +374,7 @@ test "a CONNECTION_CLOSE in an Initial packet is ignored, and the deadline frees
     try support.skipUnsupported();
     var cfg = serverConfig();
     cfg.defer_accept_until_stream = true;
+    cfg.max_idle_timeout_ms = 300_000;
     var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
     defer server.deinit();
     const peer = @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 9);
@@ -381,9 +384,9 @@ test "a CONNECTION_CLOSE in an Initial packet is ignored, and the deadline frees
     server.testInject(peer, initial);
     try testing.expectEqual(@as(usize, 2), server.conns.count());
     const conn = onlyConn(&server);
-    try sweepAtAge(&server, conn, 9_000);
+    try sweepAtAge(&server, conn, 29_000);
     try testing.expect(!conn.closed);
-    try sweepAtAge(&server, conn, 11_000);
+    try sweepAtAge(&server, conn, 31_000);
     _ = try server.pollWithStats(0);
     try expectEmpty(&server);
 }
@@ -575,13 +578,14 @@ test "a client whose server is gone stops probing and reports a handshake timeou
     const server_cfg = serverConfig();
     var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &server_cfg);
     defer server.deinit(); // it is never polled
-    const client_cfg = clientConfig();
+    var client_cfg = clientConfig();
+    client_cfg.max_idle_timeout_ms = 300_000;
     var client = try Endpoint.init(testing.allocator, "127.0.0.1:0", &client_cfg);
     defer client.deinit();
     const conn = try connectTo(&client, &server);
-    try sweepAtAge(&client, conn, 9_000);
+    try sweepAtAge(&client, conn, 29_000);
     try testing.expect(!conn.closed);
-    try sweepAtAge(&client, conn, 11_000);
+    try sweepAtAge(&client, conn, 31_000);
     try testing.expect(conn.closed);
     try testing.expectEqual(@as(?anyerror, error.HandshakeTimeout), conn.last_handshake_error);
     try testing.expectEqual(@as(?api.CloseReason, .handshake_timeout), api.closeReason(conn));

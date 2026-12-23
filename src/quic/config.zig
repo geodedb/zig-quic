@@ -66,13 +66,18 @@ pub const QuicConfig = struct {
     /// and the idle timeout ends the connection. Resolution: one second.
     keep_alive_interval_ms: u32 = 0,
     /// Close a connection whose handshake is not complete after this time.
-    /// 0 = no deadline: then only the idle timeout ends a handshake, and each
-    /// packet of the peer extends that one. The deadline bounds what an
-    /// unauthenticated peer can hold, also one that sent CONNECTION_CLOSE in
-    /// an Initial packet: that is ignored, because anyone who sees the first
-    /// packet can forge it. The probes of a lost flight go out after about 1, 3 and 7 s, so 10 s covers
-    /// three losses in a row; for a path that loses more, set a longer time.
-    handshake_timeout_ms: u32 = 10000,
+    /// 0 = no limit: then only the idle timeout ends a handshake, and each
+    /// packet of the peer extends that one. It also ends a handshake whose
+    /// peer sent CONNECTION_CLOSE in an Initial packet: that is ignored,
+    /// because anyone who sees the first packet can forge it.
+    ///
+    /// The probes of a lost flight go out after about 1, 3, 7 and 15 s, so 30 s
+    /// covers four losses in a row, and a busy host. The time does not bound the
+    /// memory that unfinished handshakes hold. Caps on their number do:
+    /// `max_half_open_connections` for all of them, and for clients whose
+    /// address is not validated a lower one, above which a server answers with
+    /// a Retry (`max_unvalidated_connections` in endpoint/incoming.zig).
+    handshake_timeout_ms: u32 = 30000,
     /// Server: how many connections may be in the handshake at once. Further
     /// Initial packets are dropped, and the client sends them again.
     /// Established connections do not count. 0 = only `max_connections`.

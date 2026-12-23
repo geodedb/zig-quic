@@ -22,8 +22,8 @@ const few_ptos = 5;
 /// Each loss in a row doubles the timeout, so repeated loss takes longer.
 const repeated_loss_ptos = 25;
 const random_loss_percent = 20;
-/// These tests measure recovery and have their own limits. The default
-/// deadline ends an unlucky handshake that would recover after 14 s.
+/// These tests measure recovery and have their own limits. The endpoint's
+/// limit would end an unlucky handshake that could still recover.
 const no_deadline = 0;
 
 /// Wraps an endpoint's transport and loses some of the datagrams it sends.
