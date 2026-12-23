@@ -45,7 +45,7 @@ echo -e "Zig version: ${GREEN}${ZIG_VERSION}${NC}"
 
 # Build the implementation
 echo -e "\n${YELLOW}Building Zig QUIC implementation...${NC}"
-if zig build -Drelease-safe=true install; then
+if zig build -Drelease-safe=true install qns-endpoint; then
     echo -e "${GREEN}✓ Build successful${NC}"
 else
     echo -e "${RED}✗ Build failed${NC}"

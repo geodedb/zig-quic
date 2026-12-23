@@ -334,7 +334,7 @@ test-interop-all: test interop
 interop-build: build
 	@echo "========== Building QUIC Interop Docker Image =========="
 	@echo "Building qns-endpoint binary..."
-	@$(ZIG) build $(RELEASE_FLAGS) cli || { echo "CLI build failed"; exit 1; }
+	@$(ZIG) build $(RELEASE_FLAGS) qns-endpoint || { echo "qns-endpoint build failed"; exit 1; }
 	@echo "Building Docker image..."
 	@docker build -f interop/Dockerfile \
 		--build-arg QNS_TAG=latest \

@@ -172,8 +172,8 @@ REQUESTS_OVERRIDE="${REQUESTS:-}"
 # Build the Zig implementation (skip if already exists and SKIP_BUILD=1)
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo -e "${YELLOW}Building Zig QUIC implementation...${NC}"
-    # qns-endpoint is produced by the `cli` build target.
-    zig build cli -Drelease-safe=true || { echo -e "${RED}Host build failed. Ensure Zig 0.15.1 and run again.${NC}"; exit 1; }
+    # The `cli` target leaves qns-endpoint out: it can skip peer authentication.
+    zig build cli qns-endpoint -Drelease-safe=true || { echo -e "${RED}Host build failed. Ensure Zig 0.15.1 and run again.${NC}"; exit 1; }
     docker compose -f examples/interop/docker-compose.full.yml --profile zig build zig-server zig-client
 else
     echo -e "${YELLOW}Skipping build (SKIP_BUILD=1)...${NC}"

@@ -170,7 +170,7 @@ fi
 "$RUNNER_DIR/.venv/bin/pip" install -q -r "$RUNNER_DIR/requirements.txt"
 
 if [[ "$NO_BUILD" -eq 0 ]]; then
-  (cd "$ROOT" && zig build -Doptimize=ReleaseSafe cli)
+  (cd "$ROOT" && zig build -Doptimize=ReleaseSafe qns-endpoint)
   (cd "$ROOT" && docker build --platform "$DOCKER_PLATFORM" -f interop/Dockerfile -t "$IMAGE_TAG" .)
 fi
 

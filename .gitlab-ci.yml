@@ -165,7 +165,7 @@ build:
     # it (pipelines 2935996196, 2936132303). x86_64_v2 runs on every x86 pool.
     - zig build -Dcpu=x86_64_v2
     # For e2e-test-zig, whose client meets a self-signed certificate.
-    - zig build cli -Dcpu=x86_64_v2 -Dtls-insecure-testing=true --prefix zig-out/insecure-testing
+    - zig build cli qns-endpoint -Dcpu=x86_64_v2 -Dtls-insecure-testing=true --prefix zig-out/insecure-testing
   artifacts:
     paths:
       - zig-out/

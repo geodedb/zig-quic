@@ -22,7 +22,7 @@ The retained script attempts to shallow-clone `quic-interop-runner` at its pinne
 
 ```bash
 # Build the Zig implementation
-zig build -Drelease-safe=true install
+zig build -Drelease-safe=true install qns-endpoint
 
 # Build Docker image
 docker compose -f examples/interop/docker-compose.full.yml --profile zig build zig-server zig-client

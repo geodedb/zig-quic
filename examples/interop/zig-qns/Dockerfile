@@ -2,7 +2,7 @@ FROM martenseemann/quic-network-simulator-endpoint@sha256:78d81987a522d543e0781f
 
 # Expect a prebuilt qns-endpoint copied from host to make builds deterministic and offline-friendly.
 # Build locally before invoking docker:
-#   zig build -Drelease-safe=true install
+#   zig build -Drelease-safe=true install qns-endpoint
 
 WORKDIR /quic
 
@@ -23,7 +23,7 @@ RUN echo "zig-quic-$(date +%Y%m%d)" > /quic/version.txt || echo "zig-quic-dev" >
 COPY examples/interop/zig-qns/run_endpoint.sh /run_endpoint.sh
 RUN chmod +x /run_endpoint.sh /usr/local/bin/qns-endpoint
 
-HEALTHCHECK --interval=10s --timeout=3s --retries=3 CMD pgrep -x qns-endpoint >/dev/null || exit 1
+HEALTHCHECK --interval=10s --timeout=3s --retries=3 CMD ["pgrep", "-x", "qns-endpoint"]
 
 # SF-026: Drop to unprivileged user for the endpoint process.
 #

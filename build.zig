@@ -977,8 +977,8 @@ pub fn build(b: *std.Build) void {
     // An interop test program: its peers use certificates that no CA issued.
     insecure_tls.use(qns_endpoint);
     const install_qns_endpoint = b.addInstallArtifact(qns_endpoint, .{});
-    // Include qns-endpoint in default install so interop-test CI job gets the artifact.
-    b.getInstallStep().dependOn(&install_qns_endpoint.step);
+    // Not part of the default build or `cli`: it can skip peer authentication.
+    b.step("qns-endpoint", "Build the interop test endpoint (accepts any certificate; testing only)").dependOn(&install_qns_endpoint.step);
 
     const cli_step = b.step("cli", "Build QUIC CLI client/server");
     cli_step.dependOn(&install_quic_client.step);
@@ -986,7 +986,6 @@ pub fn build(b: *std.Build) void {
     cli_step.dependOn(&install_quic_server.step);
     cli_step.dependOn(&install_quic_debug_client.step);
     cli_step.dependOn(&install_quic_debug_dgram_client.step);
-    cli_step.dependOn(&install_qns_endpoint.step);
 
     // Explicit debug clients build step
     const debug_clients = b.step("debug-clients", "Build debug stream/datagram clients");

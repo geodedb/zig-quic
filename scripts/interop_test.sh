@@ -29,7 +29,7 @@ prepare_local_interop_assets "$ROOT"
 # Build if needed
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     echo -e "${YELLOW}Building Zig QUIC implementation...${NC}"
-    zig build -Drelease-safe=true install || { echo -e "${RED}Build failed${NC}"; exit 1; }
+    zig build -Drelease-safe=true install qns-endpoint || { echo -e "${RED}Build failed${NC}"; exit 1; }
     docker compose -f examples/interop/docker-compose.full.yml --profile zig build zig-server zig-client
 fi
 

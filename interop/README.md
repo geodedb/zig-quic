@@ -8,7 +8,7 @@ The QUIC Interop Runner is the official testing framework used by the IETF QUIC 
 
 ## Directory Structure
 
-```
+```text
 interop/
 ├── Dockerfile              # Docker image for Zig QUIC endpoint
 ├── run_endpoint.sh         # Endpoint entrypoint script
@@ -86,7 +86,7 @@ This is implemented in both endpoint entry scripts:
 Build the qns-endpoint binary locally first:
 
 ```bash
-zig build -Doptimize=ReleaseSafe cli
+zig build -Doptimize=ReleaseSafe qns-endpoint
 ```
 
 Then build the Docker image:
@@ -131,6 +131,7 @@ scripts/interop_runner_replay.sh --dry-run
 ## Network Simulator
 
 The tests run inside a network simulator that can introduce:
+
 - Packet loss
 - Packet corruption
 - Latency
@@ -168,6 +169,7 @@ local compose runs when `/www` is empty.
 ## Debugging
 
 Logs are available in:
+
 - Server logs: `/logs/server.log`
 - Client logs: `/logs/client.log`
 
@@ -211,12 +213,14 @@ The interop tests can be integrated into CI/CD:
 If Docker builds fail with errors like "Could not connect to archive.ubuntu.com" or "Unable to fetch some archives":
 
 **Quick Diagnosis:**
+
 ```bash
 # Run the diagnostic script
 ./interop/fix-docker-network.sh
 ```
 
 This script checks:
+
 - Docker daemon status
 - DNS resolution inside containers
 - Ubuntu repository access
@@ -229,19 +233,23 @@ This script checks:
    - `--fix-missing` flag for apt-get
 
 2. **Configure Docker Daemon DNS** (Recommended): Edit `/etc/docker/daemon.json`:
+
    ```json
    {
      "dns": ["8.8.8.8", "1.1.1.1"]
    }
    ```
+
    Then restart: `sudo systemctl restart docker`
 
 3. **Use Host Network**: For builds (not recommended for tests):
+
    ```bash
    docker build --network=host -f interop/Dockerfile -t zig-quic:interop .
    ```
 
 4. **Corporate Proxy**: If behind a proxy, add to `/etc/docker/daemon.json`:
+
    ```json
    {
      "dns": ["8.8.8.8", "1.1.1.1"],
@@ -274,6 +282,7 @@ If the client can't connect to the simulator:
 ### Test Failures
 
 Common causes:
+
 1. TLS compatibility issues (check logs for "Failed to parse")
 2. Network simulator issues (check sim container logs)
 3. Timeout issues (increase timeouts in docker-compose.yml)
