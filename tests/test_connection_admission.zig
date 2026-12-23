@@ -520,3 +520,44 @@ test "accepted connections are handed out in the order of their arrival" {
     for (expected[3..]) |c| try testing.expectEqual(c, s.ep.popAccepted().?);
     try testing.expectEqual(@as(?*Connection, null), s.ep.popAccepted());
 }
+
+test "a packet that does not authenticate leaves no connection ID for the ClientHello behind it" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    for (accept_modes) |defer_accept| {
+        errdefer std.debug.print("deferred accept {}\n", .{defer_accept});
+        var pair = support.Pair{
+            .server_cfg = .{
+                .alpn = &support.alpn,
+                .inline_server_cert_der = id.cert,
+                .inline_server_priv_p256 = id.key,
+                .exempt_localhost = false,
+                .enable_retry = false,
+                .defer_accept_until_stream = defer_accept,
+            },
+            .client_cfg = .{ .alpn = &support.alpn, .inline_ca_chain_der = &anchors },
+        };
+        try pair.start();
+        defer pair.stop();
+        // The client's address and destination connection ID, another source
+        // connection ID. The ClientHello waits in the server's socket.
+        const c = pair.conn;
+        const bytes = try (Initial{
+            .dcid = c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len],
+            .scid = &.{ 6, 6, 6, 6, 6, 6, 6, 6 },
+        }).datagram();
+        defer a.free(bytes);
+        bytes[bytes.len - 1] ^= 1;
+        pair.server.testInject(SockAddr.ipv4(127, 0, 0, 1, support.api.getPort(&pair.client)), bytes);
+        try testing.expectEqual(@as(usize, 0), pair.server.conns.count());
+        try testing.expectEqual(@as(usize, 0), pair.server.accepted.items.len);
+
+        try completeHandshake(&pair);
+        var it = pair.server.conns.valueIterator();
+        const s = it.next().?.*;
+        try testing.expectEqual(@as(usize, 1), try countConnections(&pair.server));
+        try testing.expectEqualSlices(u8, c.our_scid.bytes[0..c.our_scid.len], s.peer_initial_scid.bytes[0..s.peer_initial_scid.len]);
+    }
+}
