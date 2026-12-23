@@ -409,6 +409,33 @@ test "closed connections count towards max_connections until they are freed" {
     try expectEmpty(&server);
 }
 
+test "freeing many connections searches the route cache once per batch" {
+    try support.skipUnsupported();
+    var cfg = serverConfig();
+    cfg.defer_accept_until_stream = true;
+    var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
+    defer server.deinit();
+    const peer = @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 9);
+    for (both) |routed| {
+        for (0..100) |i| {
+            const initial = try malformedInitial(i);
+            defer testing.allocator.free(initial);
+            server.testInject(peer, initial);
+        }
+        // As if 1-RTT packets had arrived, which use the cache.
+        var it = server.conns.valueIterator();
+        while (it.next()) |c| c.*.in_route_cache.store(routed, .release);
+        const before = server.route_cache_searches;
+        // One poll frees 64 at most, so that others get the lock in between.
+        for ([_]usize{ 36, 0 }) |left| {
+            _ = try server.pollWithStats(0);
+            try testing.expectEqual(left, server.retired.items.len);
+        }
+        try testing.expectEqual(@as(usize, if (routed) 2 else 0), server.route_cache_searches - before);
+        try expectEmpty(&server);
+    }
+}
+
 test "10,000 failed connections leave no memory behind" {
     try support.skipUnsupported();
     const cycles = 2500; // for each of the four combinations

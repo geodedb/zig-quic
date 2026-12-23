@@ -660,6 +660,9 @@ pub const Connection = struct {
     half_open_slot: std.atomic.Value(?*std.atomic.Value(u32)) = .init(null),
     // Server-side: whether this connection has been enqueued for accept()
     accepted_enqueued: bool = false,
+    /// Set when the endpoint's route cache stored this connection, so that
+    /// destroying one that it never stored need not search the cache.
+    in_route_cache: std.atomic.Value(bool) = .init(false),
     // Guard flag to keep deinit idempotent across layered cleanup paths.
     deinit_called: bool = false,
     // Observability span tracking the connection lifetime. When
@@ -1415,6 +1418,7 @@ pub const Connection = struct {
         self.retired = false;
         self.half_open_slot = .init(null);
         self.accepted_enqueued = false;
+        self.in_route_cache = .init(false);
         self.deinit_called = false;
         self.app_echo_sent = false;
         // Initialize connection ID management
@@ -1530,6 +1534,8 @@ pub const Connection = struct {
     pub fn deinit(self: *Connection) void {
         if (self.deinit_called) return;
         self.deinit_called = true;
+        // Not earlier: until here a closed connection holds its memory.
+        self.releaseHalfOpenSlot();
 
         // Observability: if a span is still active when the connection is
         // torn down without an explicit close (caller dropped on the

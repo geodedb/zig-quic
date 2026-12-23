@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The endpoint frees a closed connection that the application never accepted. One that completed its handshake and waits in the accept queue stays until its idle timeout, so that it can still be accepted and read. Such connections count towards `max_connections` until then. A connection from `accept` or `connect` still belongs to the application, which frees it with `api.destroy`.
 - `dead_conn_reap_ms` counts only authenticated, new packets as a sign of life, and closes older connections of the same address only after the new peer's Finished is verified.
 - `poll` returns after at most one second while the endpoint has connections.
+- Destroying connections searches the endpoint's route cache once per batch, and not at all for connections without 1-RTT packets. A server searched all 65,536 slots for each connection while it held the endpoint lock.
 
 ### Added
 

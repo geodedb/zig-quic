@@ -736,6 +736,8 @@ pub const Endpoint = struct {
     unowned_retired: usize = 0,
     // `freeUndelivered` has to run in this or the next poll cycle.
     undelivered_due: std.atomic.Value(bool) = .init(false),
+    // How often a destroy searched the whole route cache. (protected by mu)
+    route_cache_searches: usize = 0,
 
     // Next timer identifier for scheduleTimer (protected by timer_mu)
     next_timer_id: u64 = 1,
@@ -1491,12 +1493,22 @@ pub const Endpoint = struct {
         slot.dcid_hash = dcid_hash;
         slot.dcid_len = @intCast(lookup_result.dcid_len);
         slot.conn = c;
+        c.in_route_cache.store(true, .release);
     }
 
-    pub fn clearShortHeaderRouteCacheForConnection(self: *Endpoint, conn: *conn_mod.Connection) void {
+    /// Take every connection that is being destroyed out of the route cache, in
+    /// one search: a server has 65,536 slots, and `mu` is held meanwhile. The
+    /// members of `batch` are no longer pinned, so none can enter it again.
+    fn dropDestroyingFromRouteCache(self: *Endpoint, batch: []const *conn_mod.Connection) void {
+        for (batch) |conn| {
+            if (conn.in_route_cache.load(.acquire)) break;
+        } else return;
+        self.route_cache_searches += 1;
         for (self.short_header_route_cache) |*slot| {
             slot.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            if (slot.conn == conn) slot.conn = null;
+            if (slot.conn) |c| {
+                if (c.endpoint_destroying.load(.acquire)) slot.conn = null;
+            }
             slot.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         }
     }
@@ -1572,12 +1584,11 @@ pub const Endpoint = struct {
         // Order preserved from the per-conn destroy tail: all map/list removal
         // happens before any deinit, so no freed pointer is reachable from the
         // endpoint.
+        self.dropDestroyingFromRouteCache(batch);
+        self.removeTimersOfDestroying();
         for (batch) |conn| {
-            self.clearShortHeaderRouteCacheForConnection(conn);
             self.removeConnectionFromSideSets(conn);
-            self.removeTimersForConnection(conn);
             if (conn.retired and !conn.app_owned) self.unowned_retired -= 1;
-            conn.releaseHalfOpenSlot();
             conn.deinit();
             self.allocator.destroy(conn);
         }
@@ -2041,18 +2052,16 @@ pub const Endpoint = struct {
         return true;
     }
 
-    pub fn removeTimersForConnection(self: *Endpoint, conn: *conn_mod.Connection) void {
+    /// Remove the timers of every connection that is being destroyed, in one
+    /// pass. Caller holds `mu`.
+    fn removeTimersOfDestroying(self: *Endpoint) void {
         self.timer_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        self.removeTimersForConnectionLocked(conn);
-    }
-
-    fn removeTimersForConnectionLocked(self: *Endpoint, conn: *conn_mod.Connection) void {
         var i: usize = 0;
         while (i < self.timers.items.len) {
             const timer = self.timers.items[i];
             if (timer.conn) |tc| {
-                if (tc == conn) {
+                if (tc.endpoint_destroying.load(.acquire)) {
                     if (timer.paced) if (timer.payload) |p| self.allocator.free(p);
                     _ = self.removeTimerAtLocked(i);
                     continue;
