@@ -141,6 +141,8 @@ pub const StreamRx = struct {
     /// follows `highest_off`, so everything that arrives counts as delivered
     /// and nothing is buffered.
     discarded: bool = false,
+    /// The part of `bufs` that Connection.buffered_segments counts already.
+    counted_segments: usize = 0,
     /// The stream is in `incoming_stream_queue`.
     queued: bool = false,
     /// The stream was in `incoming_stream_queue`, now or before.
@@ -327,6 +329,19 @@ pub const StreamRx = struct {
         // An exact retransmission.
         if (last == at + 1 and self.bufs.items[at].data.len == bytes.len) return;
         try self.store(alloc.*, seg_off, bytes, at, last);
+    }
+
+    /// Whether insert() of `len` bytes at `off` would leave one segment more:
+    /// the data cannot be read yet, does not continue or repeat a segment,
+    /// and does not take one in.
+    pub fn addsSegment(self: *StreamRx, off: u64, len: usize) bool {
+        if (self.discarded or self.state == .ResetRead or self.state == .DataRead) return false;
+        if (len == 0 or off <= self.recv_off) return false;
+        const at = self.segmentLowerBound(off);
+        if (at > 0 and self.bufs.items[at - 1].end() >= off) return false;
+        if (at == self.bufs.items.len) return true;
+        const next = self.bufs.items[at];
+        return next.off > off and next.end() - off > len;
     }
 
     /// Put `bytes` into `bufs` in place of the segments [at, last), which lie

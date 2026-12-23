@@ -1286,6 +1286,7 @@ pub fn bind(comptime Connection: type) type {
             if (!try self.admitStream(stream_id)) return self.dropRetiredData(stream_id, final_size, true);
             // Only stream 0 supported in this slice, but apply generically.
             var s = try self.ensureStreamRx(stream_id);
+            errdefer self.countSegments(s);
             // Validate the final size BEFORE mutating receive state (RFC 9000
             // §4.5). A FINAL_SIZE_ERROR aborts the connection; the dispatcher
             // maps the returned error to CONNECTION_CLOSE 0x06.
@@ -1348,6 +1349,7 @@ pub fn bind(comptime Connection: type) type {
             for (s.bufs.items) |seg| stream_mod.freeSegment(self.allocator.*, seg);
             s.bufs.clearAndFree(self.allocator.*);
             s.buffered_bytes = 0;
+            self.countSegments(s);
             self.creditDiscarded(s, s.available());
             if (stream_id == 0) self.stream_recv_fin = true;
             self.retireResetStream(stream_id);

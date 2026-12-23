@@ -239,6 +239,7 @@ pub fn bind(comptime Connection: type) type {
                         else => {},
                     };
                     if (rx.queued) self.unqueueIncomingStream(id);
+                    self.buffered_segments -= rx.counted_segments;
                     rx.deinit(self.allocator);
                 }
             }

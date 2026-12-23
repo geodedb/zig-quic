@@ -279,6 +279,7 @@ const stream_mod = @import("connection/stream.zig");
 const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
 const recv_credit_mod = @import("connection/recv_credit.zig");
 const stream_end_mod = @import("connection/stream_end.zig");
+const segment_limit_mod = @import("connection/segment_limit.zig");
 pub const crypto_retx = @import("connection/crypto_retx.zig");
 const stream_retire = @import("connection/stream_retire.zig");
 const stream_discard = @import("connection/stream_discard.zig");
@@ -869,6 +870,10 @@ pub const Connection = struct {
     conn_consumed_total: u64 = 0,
     /// Torn down streams on which the peer may still send.
     aborted_recv: std.AutoHashMapUnmanaged(u64, recv_credit_mod.AbortedRecv) = .empty,
+    /// Out-of-order segments of all streams (connection/segment_limit.zig).
+    buffered_segments: usize = 0,
+    /// Packets dropped because they would have added too many.
+    segment_refusals: u64 = 0,
     /// Ends of streams that the peer could not be told yet
     /// (connection/stream_end.zig).
     pending_stream_ends: std.ArrayList(stream_end_mod.StreamEnd) = .empty,
@@ -1469,6 +1474,8 @@ pub const Connection = struct {
         self.conn_consumed_total = 0;
         self.aborted_recv = .empty;
         self.pending_stream_ends = .empty;
+        self.buffered_segments = 0;
+        self.segment_refusals = 0;
         self.data_blocked_answered_ns = 0;
         self.address_validated = (role == .Client); // Clients don't need address validation
         self.bytes_rx_unvalidated = 0;
@@ -1682,6 +1689,7 @@ pub const Connection = struct {
                 s.deinit(self.allocator);
             }
             self.streams_rx.deinit();
+            self.buffered_segments = 0;
         }
         if (self.stream_txs_init) self.stream_txs.deinit();
         self.peer_stream_gaps.deinit(self.allocator.*);
@@ -2356,6 +2364,7 @@ pub const Connection = struct {
     const methods_writable = @import("connection/writable.zig").bind(@This());
     const methods_credit = recv_credit_mod.bind(@This());
     const methods_stream_end = stream_end_mod.bind(@This());
+    const methods_segments = segment_limit_mod.bind(@This());
     const methods_ctrl = ctrl_retx_mod.bind(@This());
     const methods_crypto = crypto_retx.bind(@This());
 
@@ -2527,6 +2536,9 @@ pub const Connection = struct {
     pub const noteStreamAborted = methods_credit.noteStreamAborted;
     pub const tooManyAbortedStreams = methods_credit.tooManyAbortedStreams;
     pub const dropRetiredData = methods_credit.dropRetiredData;
+    pub const max_buffered_segments = segment_limit_mod.max_buffered_segments;
+    pub const countSegments = methods_segments.countSegments;
+    pub const refusesForSegments = methods_segments.refusesForSegments;
     pub const unendedSendSize = methods_stream_end.unendedSendSize;
     pub const endStreamAtPeer = methods_stream_end.endStreamAtPeer;
     pub const flushStreamEnds = methods_stream_end.flushStreamEnds;

@@ -402,6 +402,14 @@ pub fn processShortHeaderResolved(
     // STEP 6: Packet Number Tracking (RFC 9000 §12.3)
     // =============================================================================
 
+    // Dropped like a lost packet: not recorded, so never acknowledged, and
+    // before any of its frames takes effect.
+    if (conn.refusesForSegments(dec_res.payload)) {
+        logger.debugPrint("[processShortHeader] dropping pn={}: too many out-of-order segments\n", .{dec_res.packet_number});
+        conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        return;
+    }
+
     // dec_res.packet_number is already expanded by decryptShortHeaderWithKeyRotation
     const pn_full: u64 = dec_res.packet_number;
 

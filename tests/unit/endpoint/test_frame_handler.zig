@@ -62,6 +62,8 @@ fn createTestConnection() !*conn_mod.Connection {
     conn.conn_consumed_total = 0;
     conn.aborted_recv = .empty;
     conn.pending_stream_ends = .empty;
+    conn.buffered_segments = 0;
+    conn.segment_refusals = 0;
     conn.data_blocked_answered_ns = 0;
     conn.last_sent_max_data = 0;
     conn.peer_max_data = 0;

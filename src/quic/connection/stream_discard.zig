@@ -35,6 +35,7 @@ pub fn bind(comptime Connection: type) type {
             const rx = self.streams_rx.getPtr(id) orelse return error.InvalidStream;
             if (rx.discarded) return;
             rx.discard(self.allocator.*);
+            self.countSegments(rx);
             self.unqueueIncomingStream(id);
             creditDropped(self, id, rx);
             self.maybeRetireStream(id);

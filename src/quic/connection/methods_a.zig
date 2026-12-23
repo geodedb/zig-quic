@@ -19,7 +19,8 @@ pub fn bind(comptime Connection: type) type {
         // SONNY-6649), so this bounds the gaps in the received data, not the
         // STREAM frames: a peer has to leave 16384 holes to reach it, while
         // per-segment overhead under a flood of tiny gapped segments stays
-        // bounded.
+        // bounded. For all streams of a connection together see
+        // segment_limit.zig.
         const max_ooo_segments: usize = 16384;
 
         // Maximum number of received DATAGRAM frames buffered for the application
@@ -989,6 +990,11 @@ pub fn bind(comptime Connection: type) type {
                 // holds each one once.
                 if (offset > s.recv_off and data.len > 0) {
                     if (s.bufs.items.len >= max_ooo_segments) return error.FlowControlError;
+                    // The same for all streams together. Packets that would
+                    // get there are dropped earlier (refusesForSegments), so
+                    // only frames that hide from that check end up here. The
+                    // peer broke no limit we told it, hence INTERNAL_ERROR.
+                    if (self.buffered_segments >= Connection.max_buffered_segments and s.addsSegment(offset, data.len)) return error.TooManySegments;
                 }
 
                 // Connection-level flow control: the sum of the highest received
@@ -1011,6 +1017,7 @@ pub fn bind(comptime Connection: type) type {
                 wake_readers = true;
             }
             if (data.len > 0) {
+                defer self.countSegments(s);
                 try s.insert(self.allocator, offset, data);
                 try s.tryDrain(self.allocator);
                 if (s.available() > 0) wake_readers = true;

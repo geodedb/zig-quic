@@ -3241,6 +3241,20 @@ pub fn build(b: *std.Build) void {
     b.step("test-stream-admission", "Verify which streams a peer may name and that each waits for accept once").dependOn(&run_admission.step);
     if (filter == null) test_step.dependOn(&run_admission.step);
 
+    const segment_tests = addTst(b, testlog_mod, compat_mod, "tests/test_segment_limit.zig", target, optimize);
+    segment_tests.root_module.addImport("quic_api", quic_api_mod);
+    segment_tests.root_module.addImport("quic_config", quic_config_mod);
+    segment_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    segment_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    segment_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    segment_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    segment_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    segment_tests.root_module.addImport("test_certs", test_certs_mod);
+    segment_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_segments = b.addRunArtifact(segment_tests);
+    b.step("test-segment-limit", "Verify that a connection keeps a bounded number of out-of-order segments").dependOn(&run_segments.step);
+    if (filter == null) test_step.dependOn(&run_segments.step);
+
     const reassembly_tests = addTst(b, testlog_mod, compat_mod, "tests/test_stream_reassembly.zig", target, optimize);
     reassembly_tests.root_module.addImport("quic_conn", quic_conn_mod);
     const run_reassembly = b.addRunArtifact(reassembly_tests);
