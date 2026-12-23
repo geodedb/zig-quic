@@ -57,13 +57,14 @@ Implementation status: the stack is under active development. Core QUIC transpor
 ## AEAD usage limits (RFC 9001 §6.6)
 
 - Counters and limits:
-  - Each connection tracks the total number of encrypted application packets sent (confidentiality usage) and the total number of packets that failed authentication on receive (integrity failures).
+  - Each connection counts the 1-RTT packets encrypted with the current send keys (confidentiality usage, restarts with each key update) and the received packets that failed authentication across all keys (integrity failures, never restarts).
   - Defaults follow RFC 9001 guidance (e.g., AES-GCM): confidentiality ~2^23 packets; integrity ~2^52 failures. Config overrides allow lowering these for tests.
 - Enforcement:
-  - RX: On any AEAD authentication failure (Initial/Handshake/1-RTT), the endpoint calls `Connection.onAeadAuthFailure()`, incrementing the integrity counter. When exceeding the integrity limit, the connection is marked closed and the endpoint emits a CONNECTION_CLOSE with AEAD_LIMIT_REACHED (0x0f) and a short reason.
-  - TX: Short-header send path increments the encrypted-packet counter. Approaching the confidentiality limit biases an immediate Key Update; if updating is not feasible in future, closing is preferable to exceeding limits.
+  - RX: Each Handshake or 1-RTT packet that fails authentication counts toward the integrity limit. At the limit the endpoint sends CONNECTION_CLOSE with AEAD_LIMIT_REACHED (0x0f) and processes no more packets.
+  - TX: Each 1-RTT packet sent counts toward the confidentiality limit. In the last 1% before it the endpoint updates its keys. If it may not update yet (RFC 9001 §6.1), the last packet that the limit permits carries CONNECTION_CLOSE with AEAD_LIMIT_REACHED, and the keys are dropped.
+  - Peer key updates: a second update that the peer initiates before an acknowledgment was sent under the current keys closes the connection with KEY_UPDATE_ERROR (0x0e, RFC 9001 §6.2).
 - Safety:
-  - Counters are monotonic per connection. All enforcement and state changes occur without logging secrets, and retired keys are zeroized.
+  - All enforcement and state changes occur without logging secrets, and retired keys are zeroized.
 
 ## Address validation & anti-amplification (3x limit)
 

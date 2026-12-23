@@ -806,7 +806,9 @@ pub fn bind(comptime Connection: type) type {
             // Check if handshake is complete and app keys are ready
             if (!self.hasConfirmedAppTxKeys()) {
                 // If handshake is not complete, return 0 to indicate no data sent
-                // The caller can retry later when the connection is ready
+                // The caller can retry later when the connection is ready,
+                // which a closed one never is.
+                if (self.closed) return error.ConnectionClosed;
                 trace("DEBUG writeStream: No confirmed app TX keys yet\n", .{});
                 return 0;
             }
@@ -1909,6 +1911,9 @@ pub fn bind(comptime Connection: type) type {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.lockForEndpoint();
             defer self.mu.unlock(io);
+            // A closed connection may have given up its keys for good
+            // (enforceConfidentialityLimit).
+            if (self.closed) return;
             // Assign rx/tx according to role
             const rx_secret = if (self.role == .Server) client_app else server_app;
             const tx_secret = if (self.role == .Server) server_app else client_app;
@@ -1944,6 +1949,8 @@ pub fn bind(comptime Connection: type) type {
             self.tx_key_gen = 0;
             self.rx_key_gen = 0;
             self.rx_key_gen_start_pn = 0;
+            self.rx_key_gen_acked = false;
+            self.aead_tx_encrypted_count = 0;
             self.tx_sent_packets_since_key = 0;
             self.tx_sent_bytes_since_key = 0;
             self.tx_update_in_progress = false;
@@ -2058,8 +2065,21 @@ pub fn bind(comptime Connection: type) type {
         }
 
         pub fn maybeTriggerKeyUpdateOnSend(self: *Connection, bytes_sent: usize) void {
-            if (self.app_tx_keys == null or self.app_tx_secret == null) return;
-            if (self.disable_auto_key_update) return;
+            if (!mayInitiateKeyUpdate(self)) return;
+            // Simple thresholds (tunable): after 512 packets or 1 MiB
+            self.tx_sent_packets_since_key +%= 1;
+            self.tx_sent_bytes_since_key +%= @intCast(bytes_sent);
+            const pkt_thr: u64 = 512;
+            const byte_thr: u64 = 1024 * 1024;
+            if (self.tx_sent_packets_since_key >= pkt_thr or self.tx_sent_bytes_since_key >= byte_thr) {
+                _ = advanceTxKeysOnce(self);
+            }
+        }
+
+        /// Whether this endpoint may initiate a key update now.
+        fn mayInitiateKeyUpdate(self: *const Connection) bool {
+            if (self.app_tx_keys == null or self.app_tx_secret == null) return false;
+            if (self.disable_auto_key_update) return false;
             // RFC 9001 §6.1: "An endpoint MUST NOT initiate a key update
             // prior to having confirmed the handshake (Section 4.1.2)." A
             // server confirms it when the handshake completes, a client when
@@ -2069,43 +2089,29 @@ pub fn bind(comptime Connection: type) type {
                 .Server => self.peer_finished_verified,
                 .Client => self.handshake_done_seen,
             };
-            if (!confirmed) return;
-            // Do not trigger another while an update is in progress
-            if (self.tx_update_in_progress) return;
-            // Simple thresholds (tunable): after 64 packets or 64 KiB
-            self.tx_sent_packets_since_key +%= 1;
-            self.tx_sent_bytes_since_key +%= @intCast(bytes_sent);
-            const pkt_thr: u64 = 512;
-            const byte_thr: u64 = 1024 * 1024;
-            if (self.tx_sent_packets_since_key >= pkt_thr or self.tx_sent_bytes_since_key >= byte_thr) {
-                // Start TX update: derive next secret and keys, toggle tx key phase
-                // PHASE 57 PART 11D: Use QUIC "quic ku" label, not TLS "traffic upd" (RFC 9001 §6)
-                const current_secret = self.app_tx_secret.?;
-                const hash = hashForSecret(&current_secret) catch return;
-                const next_secret = key_update.deriveNextTrafficSecret(hash, &current_secret) catch return;
+            // RFC 9001 §6.1: nor a subsequent one before a packet sent with
+            // the current keys was acknowledged.
+            return confirmed and !self.tx_update_in_progress;
+        }
 
-                // PHASE 57 PART 10: Preserve CURRENT HP key - RFC 9001 §6 and quic-go confirm HP is NOT rotated
-                const preserved_hp = self.app_tx_keys.?.hp;
-
-                const t = ks.deriveKeyIvHpHash(hash, &next_secret, self.version_v2);
-                if (self.app_tx_keys) |kprev| self.tx_prev_keys = kprev;
-                self.app_tx_keys = .{ .key = t.key, .iv = t.iv, .hp = preserved_hp };
-                self.app_tx_secret = next_secret;
-                self.maybeEmitTxKeyUpdateLog(&next_secret);
-                self.tx_key_phase = !self.tx_key_phase;
-                self.tx_key_gen += 1;
-                self.tx_update_in_progress = true;
-                // First PN in the new phase is the next sent PN value. The
-                // caller must have counted the packet that triggered the
-                // update already (onShortHeaderPacketSent increments
-                // pn_app_tx first): that packet went out with the old keys,
-                // and an ACK for it must not complete this update.
-                self.tx_update_start_pn = self.pn_app_tx;
-                // Reset counters for next epoch
-                self.tx_sent_packets_since_key = 0;
-                self.tx_sent_bytes_since_key = 0;
-                logger.debugPrint("keyupdate: triggered phase={d} start_pn={d}\n", .{ @intFromBool(self.tx_key_phase), self.tx_update_start_pn });
+        /// The current send keys are close to the confidentiality limit:
+        /// update them, or, if that is not possible, use their last packet
+        /// for CONNECTION_CLOSE (RFC 9001 §6.6). Caller holds mu.
+        pub fn enforceConfidentialityLimit(self: *Connection) void {
+            @branchHint(.cold);
+            if (mayInitiateKeyUpdate(self) and advanceTxKeysOnce(self)) return;
+            const limit = self.aead_confidentiality_limit;
+            if (self.aead_tx_encrypted_count +| 1 < limit) return;
+            // Sending the close counts too, and comes back here at the limit.
+            if (self.aead_tx_encrypted_count < limit) {
+                self.sendConnectionClose(Connection.aead_limit_reached_code, "AEAD confidentiality limit reached") catch |err| {
+                    logger.warn("AEAD_LIMIT_REACHED CONNECTION_CLOSE not sent: {s}", .{@errorName(err)});
+                };
             }
+            self.markClosed();
+            // "MUST stop using those keys": without keys nothing can be sent.
+            if (self.app_tx_keys) |*k| zeroKeys(k);
+            self.app_tx_keys = null;
         }
 
         pub fn maybeFinalizeKeyUpdateOnAck(self: *Connection, largest_acked: u64) void {
@@ -2136,6 +2142,17 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
+        /// Whether a packet that the next receive keys opened is a permitted
+        /// key update. An answer to our own update always is. A peer that
+        /// initiates a second update must first have received an
+        /// acknowledgment for a packet of the current phase, so we must have
+        /// sent one; otherwise it is a KEY_UPDATE_ERROR (RFC 9001 §6.2).
+        pub fn peerKeyUpdateAllowed(self: *const Connection) bool {
+            if (self.tx_key_gen > self.rx_key_gen) return true;
+            return self.rx_key_gen == 0 or self.rx_key_gen_acked;
+        }
+
+        /// Update the send keys to the next generation (RFC 9001 §6.1).
         fn advanceTxKeysOnce(self: *Connection) bool {
             const current_secret = self.app_tx_secret.?;
             const hash = hashForSecret(&current_secret) catch return false;
@@ -2154,7 +2171,14 @@ pub fn bind(comptime Connection: type) type {
             self.tx_key_phase = !self.tx_key_phase;
             self.tx_key_gen += 1;
             self.tx_update_in_progress = true;
+            // The first packet number in the new phase is the next one sent.
+            // An update that a sent packet triggers must run after that
+            // packet was counted (onShortHeaderPacketSent increments
+            // pn_app_tx first): it went out with the old keys, and an ACK
+            // for it must not complete this update.
             self.tx_update_start_pn = self.pn_app_tx;
+            // The confidentiality limit is per key (RFC 9001 §6.6).
+            self.aead_tx_encrypted_count = 0;
             self.tx_sent_packets_since_key = 0;
             self.tx_sent_bytes_since_key = 0;
             logger.debugPrint("[PHASE57-TX] Synced TX keys to phase={} start_pn={}\n", .{

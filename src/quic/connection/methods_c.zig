@@ -50,27 +50,18 @@ pub fn bind(comptime Connection: type) type {
             };
 
             self.pn_app_tx +%= 1;
+            self.aead_tx_encrypted_count +%= 1;
             // After counting this packet: it was protected with the current
             // keys, so an update it triggers starts at the next packet
             // number (RFC 9001 §6.1, SONNY-6522).
             if (ack_eliciting) self.maybeTriggerKeyUpdateOnSend(bytes_sent);
             self.markPtoDirty();
-            // AEAD usage counting: increment total encrypted count for confidentiality limit
-            self.aead_tx_encrypted_count +%= 1;
-            // Proactive trigger: when within 1% of the limit, bias an immediate key update on next ack-eliciting
-            const near_limit: u64 = self.aead_confidentiality_limit - (self.aead_confidentiality_limit / 100);
-            if (self.aead_tx_encrypted_count >= near_limit and !self.tx_update_in_progress) {
-                self.tx_sent_packets_since_key = 64;
-                self.tx_sent_bytes_since_key = 64 * 1024;
-            }
-            if (self.aead_tx_encrypted_count >= self.aead_confidentiality_limit) {
-                // RFC 9001 §6.6: MUST initiate a key update before exceeding the limit; if not possible, close.
-                // Attempt to trigger a TX key update immediately; if already in progress, allow it to finalize; otherwise close.
-                if (!self.tx_update_in_progress) {
-                    // Force a key update on next ack-eliciting send by faking thresholds
-                    self.tx_sent_packets_since_key = 64;
-                    self.tx_sent_bytes_since_key = 64 * 1024;
-                }
+            // RFC 9001 §6.6: act in the last 1% before the limit, and at
+            // least one packet before it, which CONNECTION_CLOSE may need.
+            const limit = self.aead_confidentiality_limit;
+            if (self.aead_tx_encrypted_count >= limit -| @max(limit / 100, 1)) {
+                @branchHint(.unlikely);
+                self.enforceConfidentialityLimit();
             }
         }
 
@@ -138,16 +129,26 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
-        /// Called by endpoint when an incoming packet fails AEAD authentication; enforces integrity limit.
-        /// Increment integrity failure counter and close if AEAD integrity limit exceeded.
+        /// Count a received packet that failed authentication. True once the
+        /// integrity limit is reached; the caller must then close with
+        /// AEAD_LIMIT_REACHED (RFC 9001 §6.6).
+        pub fn countAeadAuthFailure(self: *Connection) bool {
+            self.aead_rx_invalid_count +|= 1;
+            return self.aead_rx_invalid_count >= self.aead_integrity_limit;
+        }
+
+        /// A 1-RTT packet failed authentication: count it, and close the
+        /// connection at the integrity limit. The caller does not hold
+        /// Connection.mu.
         pub fn onAeadAuthFailure(self: *Connection) void {
-            self.aead_rx_invalid_count +%= 1;
-            logger.debugPrint("DEBUG: onAeadAuthFailure called, count={}/{}\n", .{ self.aead_rx_invalid_count, self.aead_integrity_limit });
-            if (self.aead_rx_invalid_count >= self.aead_integrity_limit) {
-                // Enter closed state; in a full implementation we would send CONNECTION_CLOSE with AEAD_LIMIT_REACHED.
-                logger.debugPrint("DEBUG: AEAD integrity limit exceeded, closing connection\n", .{});
+            if (!self.countAeadAuthFailure()) return;
+            self.lockForEndpoint();
+            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            if (self.closed) return;
+            self.sendConnectionClose(Connection.aead_limit_reached_code, "AEAD integrity limit reached") catch |err| {
+                logger.warn("AEAD_LIMIT_REACHED CONNECTION_CLOSE not sent: {s}", .{@errorName(err)});
                 self.markClosed();
-            }
+            };
         }
 
         /// Record a packet as sent in the given PN space for Recovery bookkeeping.

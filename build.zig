@@ -3131,6 +3131,20 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-auth", "Verify that a handshake completes only with an authenticated peer").dependOn(&run_peer_auth.step);
     if (filter == null) test_step.dependOn(&run_peer_auth.step);
 
+    const key_update_rules_tests = addTst(b, testlog_mod, compat_mod, "tests/test_key_update_rules.zig", target, optimize);
+    key_update_rules_tests.root_module.addImport("quic_api", quic_api_mod);
+    key_update_rules_tests.root_module.addImport("quic_config", quic_config_mod);
+    key_update_rules_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    key_update_rules_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    key_update_rules_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    key_update_rules_tests.root_module.addImport("quic_key_update", conn_key_update_mod);
+    key_update_rules_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    key_update_rules_tests.root_module.addImport("test_certs", test_certs_mod);
+    key_update_rules_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_key_update_rules = b.addRunArtifact(key_update_rules_tests);
+    b.step("test-key-update-rules", "Verify key updates and AEAD usage limits against RFC 9001 section 6").dependOn(&run_key_update_rules.step);
+    if (filter == null) test_step.dependOn(&run_key_update_rules.step);
+
     const peer_tp_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_transport_parameters.zig", target, optimize);
     peer_tp_tests.root_module.addImport("quic_api", quic_api_mod);
     peer_tp_tests.root_module.addImport("quic_config", quic_config_mod);

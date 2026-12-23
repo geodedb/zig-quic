@@ -198,7 +198,9 @@ fn processHandshakeResolvedWithHeader(
         if (conn.*.pn_handshake.have_any) conn.*.pn_handshake.max else 0,
     ) catch |err| {
         logger.debugPrint("processHandshake: Decryption failed: {}\n", .{err});
-        conn.*.onAeadAuthFailure();
+        if (conn.countAeadAuthFailure()) {
+            failHandshake(ctx, conn, peer, send_fn, error.AeadLimitReached, conn_mod.Connection.aead_limit_reached_code);
+        }
         return;
     };
     defer ctx.allocator.free(decrypted.payload);
@@ -805,6 +807,7 @@ pub fn promoteToNextKeys(
     conn.rx_key_phase = !conn.rx_key_phase;
     conn.rx_key_gen += 1;
     conn.rx_key_gen_start_pn = first_pn;
+    conn.rx_key_gen_acked = false;
 
     logger.debugPrint("[PHASE57-HP-PRESERVE] HP key preserved during promotion (not rotated per RFC 9001 §6)\n", .{});
 

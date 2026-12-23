@@ -369,6 +369,14 @@ pub fn processShortHeaderResolved(
     // RFC 9001 §6.1: "After receiving a packet encrypted with the next keys,
     // an endpoint MUST update to the next keys."
     if (used_next) {
+        if (!conn.peerKeyUpdateAllowed()) {
+            defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            conn.sendConnectionClose(conn_mod.Connection.key_update_error_code, "key update before confirmation") catch |err| {
+                logger.warn("KEY_UPDATE_ERROR CONNECTION_CLOSE not sent: {s}", .{@errorName(err)});
+                conn.markClosed();
+            };
+            return;
+        }
         // PHASE 57 Part 5: Use pre-derived NEXT keys (already used for decryption)
         logger.debugPrint("[PHASE57-STEP5] 🔄 used_next=true, promoting pre-derived NEXT keys\n", .{});
         if (conn.app_rx_next_secret) |next_secret| {

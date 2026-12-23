@@ -576,6 +576,9 @@ pub const Connection = struct {
     /// and a smaller packet number was protected with the previous keys,
     /// otherwise with the next keys (RFC 9001 §6.3, §6.5).
     rx_key_gen_start_pn: u64 = 0,
+    /// Whether an acknowledgment went out since the current receive keys were
+    /// installed. Until then the peer may not update again (RFC 9001 §6.2).
+    rx_key_gen_acked: bool = false,
     tx_sent_packets_since_key: u64 = 0,
     // Disable automatic key update (replaces QUIC_DISABLE_AUTO_KEY_UPDATE env var)
     disable_auto_key_update: bool = false,
@@ -946,9 +949,11 @@ pub const Connection = struct {
     pmtud_timer_id: u64 = 0,
 
     // --- AEAD usage limits (RFC 9001 §6.6) ---
-    /// Total number of 1-RTT packets encrypted with current TX keys (RFC 9001 §6.6 confidentiality limit).
+    /// 1-RTT packets encrypted with the current send keys; restarts with
+    /// each key update (RFC 9001 §6.6 confidentiality limit).
     aead_tx_encrypted_count: u64 = 0,
-    /// Total number of packets that failed authentication on RX (integrity limit counter per §6.6).
+    /// Received packets that failed authentication, across all keys; never
+    /// restarts (RFC 9001 §6.6 integrity limit).
     aead_rx_invalid_count: u64 = 0,
     /// 1-RTT packet protection removals attempted (header protection removal
     /// plus AEAD open, one per key set tried), successful or not. A received
@@ -956,8 +961,8 @@ pub const Connection = struct {
     /// work an off-path sender can cause with undecryptable packets.
     rx_short_decrypt_attempts: std.atomic.Value(u64) = .init(0),
     /// Applied limits (derived from cipher suite and optionally overridden by config).
-    aead_confidentiality_limit: u64 = (1 << 23), // AES-GCM default
-    aead_integrity_limit: u64 = (1 << 52),
+    aead_confidentiality_limit: u64 = aes_gcm_confidentiality_limit,
+    aead_integrity_limit: u64 = aes_gcm_integrity_limit,
 
     // --- Negotiated transport parameters (peer provided) ---
     transport_params_applied: bool = false,
@@ -1042,6 +1047,9 @@ pub const Connection = struct {
     /// ACK or a STREAM packet carrying a piggybacked ACK.
     pub fn markAppAckSent(self: *Connection) void {
         self.app_ack_eliciting_since_ack = 0;
+        // The ACK covers the packet that started the current receive keys,
+        // and the send keys were updated before it (RFC 9001 §6.2).
+        self.rx_key_gen_acked = true;
     }
 
     /// RFC 9000 §13.2.1 says an endpoint SHOULD ACK after at least two
@@ -1367,6 +1375,7 @@ pub const Connection = struct {
         self.tx_key_gen = 0;
         self.rx_key_gen = 0;
         self.rx_key_gen_start_pn = 0;
+        self.rx_key_gen_acked = false;
         self.tx_sent_packets_since_key = 0;
         self.last_stream_data_blocked_limit = 0;
         self.last_data_blocked_limit = 0;
@@ -1477,8 +1486,8 @@ pub const Connection = struct {
         self.aead_tx_encrypted_count = 0;
         self.aead_rx_invalid_count = 0;
         self.rx_short_decrypt_attempts = .init(0);
-        self.aead_confidentiality_limit = (1 << 23);
-        self.aead_integrity_limit = (1 << 52);
+        self.aead_confidentiality_limit = aes_gcm_confidentiality_limit;
+        self.aead_integrity_limit = aes_gcm_integrity_limit;
         // Initialize transport params
         self.transport_params_applied = false;
         self.ack_delay_exponent = 3;
@@ -2157,6 +2166,15 @@ pub const Connection = struct {
         f(ctx, self);
     }
 
+    /// AEAD_AES_128_GCM and AEAD_AES_256_GCM limits for packets of any size
+    /// (RFC 9001 §6.6, Appendix B.1): packets encrypted with one key, and
+    /// packets that fail authentication in one connection.
+    pub const aes_gcm_confidentiality_limit: u64 = 1 << 23;
+    pub const aes_gcm_integrity_limit: u64 = 1 << 52;
+    /// Transport error codes for key updates and AEAD limits (RFC 9000 §20.1).
+    pub const key_update_error_code: u64 = 0x0e;
+    pub const aead_limit_reached_code: u64 = 0x0f;
+
     /// Configure optional AEAD usage limits overriding cipher defaults (tests / policy tuning).
     pub fn setAeadUsageLimits(self: *Connection, conf_limit: ?u64, integ_limit: ?u64) void {
         if (conf_limit) |v| self.aead_confidentiality_limit = v;
@@ -2419,12 +2437,15 @@ pub const Connection = struct {
     pub const maybeTriggerKeyUpdateOnSend = methods_b.maybeTriggerKeyUpdateOnSend;
     pub const maybeFinalizeKeyUpdateOnAck = methods_b.maybeFinalizeKeyUpdateOnAck;
     pub const syncTxKeysAfterRxUpdate = methods_b.syncTxKeysAfterRxUpdate;
+    pub const peerKeyUpdateAllowed = methods_b.peerKeyUpdateAllowed;
+    pub const enforceConfidentialityLimit = methods_b.enforceConfidentialityLimit;
 
     pub const readAnyStream = methods_c.readAnyStream;
     pub const onShortHeaderPacketSent = methods_c.onShortHeaderPacketSent;
     pub const sendPmtudProbe = methods_c.sendPmtudProbe;
     pub const onIcmpPacketTooBig = methods_c.onIcmpPacketTooBig;
     pub const onAeadAuthFailure = methods_c.onAeadAuthFailure;
+    pub const countAeadAuthFailure = methods_c.countAeadAuthFailure;
     pub const onPacketSent = methods_c.onPacketSent;
     pub const ensureStreamTxInit = methods_c.ensureStreamTxInit;
     pub const ensureStreamRx = methods_c.ensureStreamRx;
