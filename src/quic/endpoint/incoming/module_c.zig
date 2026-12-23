@@ -765,8 +765,8 @@ pub const session_5_initial_header_parsing = true;
 ///
 /// Planned processing steps (RFC 9000 §7, §8.1):
 /// 1. Parse Initial packet header (DCID, SCID, Token, Length) - DONE via parseCompleteInitialHeader()
-/// 2. Validate token if present (RFC 9000 §8.1.4) - DONE via token.validateInitialToken()
-/// 3. Decide whether to send Retry for address validation (RFC 9000 §8.1.2) - DONE via token.shouldSendRetry()
+/// 2. Validate token if present (RFC 9000 §8.1.4) - DONE via token.checkRetry()
+/// 3. Decide whether to send Retry for address validation (RFC 9000 §8.1.2) - DONE in prepareInitialConnection()
 /// 4. Look up or create server connection - DONE via server.createServerConnection()
 /// 5. Derive Initial keys from ODCID (RFC 9001 §5.2) - EXISTS as deriveInitialKeys()
 /// 6. Decrypt Initial packet payload (PN + frames) - EXISTS as decryptInitialPacket()
@@ -797,22 +797,12 @@ pub fn processInitialSkeleton(
     // const header = try parseCompleteInitialHeader(bytes, version);
 
     // STEP 2: Token validation (Session 5)
-    // const token_valid = if (header.token.len > 0)
-    //     token.validateInitialToken(header.token, peer, secret)
-    // else
-    //     false;
+    // const checked = token.checkRetry(header.token, binding, secret, now_ms);
 
     // STEP 3: Retry decision (Session 5)
-    // const should_retry = token.shouldSendRetry(
-    //     header.token.len > 0,
-    //     header.token,
-    //     peer,
-    //     secret,
-    //     require_retry_policy
-    // );
-    // if (should_retry) {
+    // if (checked != .valid and require_retry_policy) {
     //     // Generate and send Retry packet
-    //     const retry_token = try token.generateRetryToken(allocator, peer, header.dcid, secret, 120000);
+    //     const retry_token = try token.encodeRetry(allocator, binding, header.dcid, secret, now_ms, 60000);
     //     defer allocator.free(retry_token);
     //     // Send Retry packet via server.encodeRetryPacket()
     //     return;

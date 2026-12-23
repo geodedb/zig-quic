@@ -384,7 +384,6 @@ pub fn createServerConnection(
     if (config.retry_validated) {
         c.retry_sent = true;
         c.address_validated = true;
-        c.new_token_pending = true;
     }
 
     // Set peer_initial_scid from client's SCID

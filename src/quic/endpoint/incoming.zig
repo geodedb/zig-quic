@@ -47,6 +47,7 @@ const lookup = @import("lookup");
 // Import varint for varint decoding (Phase 4b.5 Session 5)
 const varint = @import("varint");
 const incoming_shared = @import("incoming/shared.zig");
+const token_mod = @import("token");
 
 // Phase 4b.5: Modular extraction using focused context structs.
 // Functions below use RxContext instead of full Endpoint pointer.
@@ -444,33 +445,24 @@ pub fn prepareInitialConnection(
             return .consumed; // Client endpoints don't create server connections
         }
 
-        const token_mod = @import("token");
-        const client_ip_bytes = peer.getIpBytes();
-        const secret = ctx.cfg.token_secret orelse ctx.generated_token_secret;
-        const now_ns: i128 = compat.nanoTimestamp();
-        const now_ms: u64 = @intCast(if (now_ns > 0) @as(u128, @intCast(now_ns)) / std.time.ns_per_ms else 0);
-        var retry_odcid_buf: [20]u8 = undefined;
-        const retry_odcid = if (ctx.cfg.enable_retry and token_bytes.len > 0)
-            token_mod.verifyAndExtractDcid(token_bytes, client_ip_bytes, secret, now_ms, &retry_odcid_buf)
-        else
-            null;
+        const now_ms = tokenClockMs();
+        const retry_token: ?token_mod.RetryToken = switch (checkRetryToken(ctx, &peer, header.dcid, token_bytes, now_ms)) {
+            .valid => |t| t,
+            .not_retry => null,
+            .refused => {
+                closeWithInvalidToken(ctx, peer, header, version);
+                return .consumed;
+            },
+        };
 
-        if (ctx.cfg.enable_retry and retry_odcid == null) {
-            if (client_ip_bytes.len == 0) return .consumed;
-
+        if (ctx.cfg.enable_retry and retry_token == null) {
             var retry_scid: [8]u8 = undefined;
             // Fail closed (QC-04): on entropy failure, drop rather than send a
             // Retry with a predictable SCID. The client will retransmit its
             // Initial and the Retry can be issued once entropy is available.
             @import("compat").secureRandomBytes(&retry_scid) catch return .consumed;
 
-            const retry_tok = token_mod.encode(
-                ctx.allocator.*,
-                client_ip_bytes,
-                header.dcid,
-                secret,
-                ctx.cfg.token_expiry_ms,
-            ) catch return .consumed;
+            const retry_tok = issueRetryToken(ctx, &peer, &retry_scid, header.dcid) catch return .consumed;
             defer ctx.allocator.free(retry_tok);
 
             const retry_bytes = packet.encodeRetry(
@@ -511,9 +503,9 @@ pub fn prepareInitialConnection(
             .version = version,
             .client_dcid = header.dcid,
             .client_scid = header.scid,
-            .original_dcid_override = retry_odcid,
-            .server_scid_override = if (retry_odcid != null) header.dcid else null,
-            .retry_validated = retry_odcid != null,
+            .original_dcid_override = if (retry_token) |t| t.original_dcid else null,
+            .server_scid_override = if (retry_token != null) header.dcid else null,
+            .retry_validated = retry_token != null,
             .server_cert_der = ctx.cfg.inline_server_cert_der,
             .server_priv_key_der = ctx.cfg.inline_server_priv_p256,
             .transport_params = null, // Will be set by setupServerTransportParams
@@ -541,6 +533,17 @@ pub fn prepareInitialConnection(
             logger.debugPrint("[INCOMING] connection limit reached ({d}); dropping new Initial\n", .{ctx.cfg.max_connections});
             return .consumed;
         }
+
+        // While its connection exists, a Retry token leads to that connection
+        // above. So one that was used before belongs to a connection that is
+        // gone. The client repeats its token when no connection comes of it
+        // here, so the token stays usable then.
+        var registered = false;
+        if (retry_token) |t| if (!claimRetryToken(ctx, t, now_ms)) {
+            closeWithInvalidToken(ctx, peer, header, version);
+            return .consumed;
+        };
+        defer if (!registered) if (retry_token) |t| if (ctx.retry_token_cache) |cache| cache.release(t.id);
 
         // Create and initialize server connection
         const c_new = server_mod.createServerConnection(
@@ -609,10 +612,62 @@ pub fn prepareInitialConnection(
             c_new.accepted_enqueued = true;
         }
 
+        registered = true;
         break :blk c_new;
     };
 
     return .{ .ready = conn };
+}
+
+/// The clock that token lifetimes are measured with. Servers that share a
+/// token secret compare each other's times, so it is not the monotonic one.
+fn tokenClockMs() u64 {
+    return @intCast(@max(0, compat.milliTimestamp()));
+}
+
+/// The user's secret, or the random one that the endpoint made for itself.
+fn tokenSecret(ctx: *const RxContext) []const u8 {
+    return ctx.cfg.token_secret orelse ctx.generated_token_secret;
+}
+
+fn issueRetryToken(ctx: *RxContext, peer: *const conn_mod.SockAddr, retry_scid: []const u8, original_dcid: []const u8) ![]u8 {
+    const binding: token_mod.RetryBinding = .{ .ip = peer.getIpBytes(), .port = peer.getPort(), .retry_scid = retry_scid };
+    return token_mod.encodeRetry(ctx.allocator.*, binding, original_dcid, tokenSecret(ctx), tokenClockMs(), ctx.cfg.token_expiry_ms);
+}
+
+fn checkRetryToken(ctx: *const RxContext, peer: *const conn_mod.SockAddr, dcid: []const u8, token: []const u8, now_ms: u64) token_mod.RetryCheck {
+    if (token.len == 0) return .not_retry;
+    const binding: token_mod.RetryBinding = .{ .ip = peer.getIpBytes(), .port = peer.getPort(), .retry_scid = dcid };
+    return token_mod.checkRetry(token, binding, tokenSecret(ctx), now_ms);
+}
+
+/// Record the use of a valid Retry token. Returns false if it was used before.
+fn claimRetryToken(ctx: *RxContext, t: token_mod.RetryToken, now_ms: u64) bool {
+    const cache = ctx.retry_token_cache orelse return true;
+    return cache.claim(t.id, t.expiry_ms, now_ms);
+}
+
+/// Answer a Retry token that is not valid (any more). The client accepts no
+/// second Retry, so without this it would have to time out (RFC 9000 §8.1.2).
+/// The answer is shorter than the token's packet, and keeps no state.
+fn closeWithInvalidToken(ctx: *RxContext, peer: conn_mod.SockAddr, header: InitialHeader, version: u32) void {
+    sendInvalidToken(ctx, peer, header, version) catch |err| {
+        // The client then times out.
+        logger.debugPrint("[INCOMING] INVALID_TOKEN close not sent: {s}\n", .{@errorName(err)});
+    };
+}
+
+const invalid_token_error: u64 = 0x0b; // INVALID_TOKEN, RFC 9000 §20.1
+
+fn sendInvalidToken(ctx: *RxContext, peer: conn_mod.SockAddr, header: InitialHeader, version: u32) !void {
+    var buf: [16]u8 = undefined;
+    var stream = compat.fixedBufferStream(&buf);
+    const close: frame.Frame = .{ .connection_close = .{ .error_code = invalid_token_error } };
+    _ = try close.write(stream.writer());
+    const keys = packet.initialAeadKeys(version == packet.QUIC_V2, true, header.dcid).tx;
+    const bytes = try packet.encodeInitialProtected(ctx.allocator.*, version, header.scid, header.dcid, "", 0, 2, stream.getWritten(), keys);
+    defer ctx.allocator.free(bytes);
+    _ = try ctx.send_fn(peer, bytes);
 }
 
 pub fn processInitial(
@@ -670,19 +725,13 @@ pub fn processInitialResolved(
         return;
     }
 
-    // Address validation via token (RFC 9000 §8.1.4)
-    if (conn.role == .Server and !conn.address_validated and token_bytes.len > 0) {
-        const token_mod = @import("token");
-        const client_ip_bytes = peer.getIpBytes();
-        // Use user-provided secret if available, otherwise use the cryptographically
-        // random secret generated at endpoint init (never use a hardcoded fallback)
-        const secret = ctx.cfg.token_secret orelse ctx.generated_token_secret;
-        const now_ns: i128 = compat.nanoTimestamp();
-        const now_ms: u64 = @intCast(if (now_ns > 0) @as(u128, @intCast(now_ns)) / std.time.ns_per_ms else 0);
-
-        if (token_mod.verify(token_bytes, client_ip_bytes, secret, now_ms)) {
-            conn.address_validated = true;
-            conn.new_token_pending = true;
+    // Address validation via token (RFC 9000 §8.1.2). A connection that
+    // prepareInitialConnection created for a token is validated already.
+    if (conn.role == .Server and !conn.address_validated) {
+        const now_ms = tokenClockMs();
+        switch (checkRetryToken(ctx, &peer, header.dcid, token_bytes, now_ms)) {
+            .valid => |t| conn.address_validated = claimRetryToken(ctx, t, now_ms),
+            .refused, .not_retry => {},
         }
     }
 
@@ -707,20 +756,7 @@ pub fn processInitialResolved(
 
     // If address still not validated, consider issuing Retry (RFC 9000 §8.1.1)
     if (conn.role == .Server and !conn.address_validated and ctx.cfg.enable_retry) {
-        const token_mod = @import("token");
-        const client_ip_bytes = peer.getIpBytes();
-        // Use user-provided secret if available, otherwise use the cryptographically
-        // random secret generated at endpoint init (never use a hardcoded fallback)
-        const secret = ctx.cfg.token_secret orelse ctx.generated_token_secret;
-
-        // Generate Retry token bound to client IP and ODCID
-        const retry_tok = token_mod.encode(
-            ctx.allocator.*,
-            client_ip_bytes,
-            header.dcid,
-            secret,
-            ctx.cfg.token_expiry_ms,
-        ) catch return;
+        const retry_tok = issueRetryToken(ctx, &peer, conn.our_scid.bytes[0..conn.our_scid.len], header.dcid) catch return;
         defer ctx.allocator.free(retry_tok);
 
         // Encode and send Retry packet

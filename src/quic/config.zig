@@ -50,7 +50,9 @@ pub const QuicConfig = struct {
     disable_active_migration: bool = false,
     // Retry configuration (server) (RFC 9000 §8.1: stateless retry)
     enable_retry: bool = true,
-    // MAC secret for Retry/NEW_TOKEN tokens (RFC 9000 §8.1.4)
+    // MAC secret for Retry tokens (RFC 9000 §8.1.4). Servers behind one address
+    // share it to accept each other's tokens. Each of them records only the
+    // tokens that it accepted itself, so a token admits one connection per server.
     token_secret: ?[]const u8 = null,
     token_expiry_ms: u32 = 60000,
     // Optional pacing (RFC 9002 §6.7 suggests pacing to reduce bursts)

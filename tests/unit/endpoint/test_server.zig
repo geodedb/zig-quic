@@ -21,7 +21,6 @@
 //! Server functions extracted to server.zig.
 
 const std = @import("std");
-const compat = @import("compat");
 const testing = std.testing;
 const server = @import("server");
 const quic_conn = @import("quic_conn");
@@ -463,90 +462,45 @@ test "RFC 9000 §8.1 - anti-amplification limit removed after validation" {
 }
 
 test "RFC 9000 §8.1.1 - Retry token generation binds client address" {
-    // RFC 9000 §8.1.4: "Servers SHOULD ensure that tokens sent in NEW_TOKEN
-    // frames and Retry packets are authenticated using a secret key"
-    //
-    // Token generation using HMAC binds:
-    // - Client IP address (prevents token reuse from different address)
-    // - Original Destination Connection ID (binds to connection)
-    // - Expiration time (prevents replay attacks)
-
-    const client_ip = [_]u8{ 192, 168, 1, 100 }; // Client address bytes
+    // The address, the port and the server's connection ID are in the token,
+    // and an HMAC over a secret key authenticates them (§8.1.2, §8.1.4).
     const odcid = [_]u8{ 0x01, 0x02, 0x03, 0x04 }; // Original DCID from client's Initial
     const secret = "test-secret-key-16bytes"; // Server's secret key
-    const expiry_ms: u64 = 60000; // Token valid for 60 seconds
+    const binding: token_mod.RetryBinding = .{ .ip = &.{ 192, 168, 1, 100 }, .port = 4433, .retry_scid = "retry-id" };
 
-    // Generate Retry token
-    const token = try token_mod.encode(
-        test_allocator,
-        &client_ip,
-        &odcid,
-        secret,
-        expiry_ms,
-    );
+    const token = try token_mod.encodeRetry(test_allocator, binding, &odcid, secret, 0, 60000);
     defer test_allocator.free(token);
 
-    // Token format: timestamp(8) + ip_len(1) + ip(4) + dcid_len(1) + dcid(4) + hmac(32) = 50 bytes
-    try testing.expectEqual(@as(usize, 50), token.len);
+    // kind(1) + expiry(8) + port(2) + ip(1+4) + dcid(1+4) + scid(1+8) + hmac(32)
+    try testing.expectEqual(@as(usize, 62), token.len);
 
     // Token should be different for different client IPs
-    const different_ip = [_]u8{ 10, 0, 0, 1 };
-    const token2 = try token_mod.encode(
-        test_allocator,
-        &different_ip,
-        &odcid,
-        secret,
-        expiry_ms,
-    );
+    var other = binding;
+    other.ip = &.{ 10, 0, 0, 1 };
+    const token2 = try token_mod.encodeRetry(test_allocator, other, &odcid, secret, 0, 60000);
     defer test_allocator.free(token2);
-
-    // Tokens should not be equal (different client address)
     try testing.expect(!std.mem.eql(u8, token, token2));
 }
 
 test "RFC 9000 §8.1.2 - token validation verifies HMAC" {
-    // RFC 9000 §8.1.2: "An endpoint MUST discard a token that does not pass
-    // validation without generating a connection error"
-    //
-    // Token validation checks:
-    // - HMAC integrity (using server secret)
-    // - Client address matches
-    // - Token has not expired
-
-    const client_ip = [_]u8{ 192, 168, 1, 100 };
+    // tests/test_retry_token.zig covers what else is checked.
     const odcid = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
     const secret = "test-secret-key-16bytes";
-    const expiry_ms: u64 = 60000;
+    const binding: token_mod.RetryBinding = .{ .ip = &.{ 192, 168, 1, 100 }, .port = 4433, .retry_scid = "retry-id" };
 
-    // Generate a valid token
-    const token = try token_mod.encode(
-        test_allocator,
-        &client_ip,
-        &odcid,
-        secret,
-        expiry_ms,
-    );
+    const token = try token_mod.encodeRetry(test_allocator, binding, &odcid, secret, 0, 60000);
     defer test_allocator.free(token);
 
-    // Verify token with correct parameters
-    const now_ms: u64 = @intCast(@divFloor(compat.milliTimestamp(), 1));
-    const valid = token_mod.verify(token, &client_ip, secret, now_ms);
-    try testing.expect(valid);
+    try testing.expect(token_mod.checkRetry(token, binding, secret, 0) == .valid);
+    try testing.expect(token_mod.checkRetry(token, binding, "wrong-secret-key-16", 0) == .not_retry);
 
     // Token fails validation with different client IP
-    const wrong_ip = [_]u8{ 10, 0, 0, 1 };
-    const invalid_ip = token_mod.verify(token, &wrong_ip, secret, now_ms);
-    try testing.expect(!invalid_ip);
+    var other = binding;
+    other.ip = &.{ 10, 0, 0, 1 };
+    try testing.expect(token_mod.checkRetry(token, other, secret, 0) == .refused);
 
-    // Token fails validation with different secret
-    const wrong_secret = "wrong-secret-key-16";
-    const invalid_secret = token_mod.verify(token, &client_ip, wrong_secret, now_ms);
-    try testing.expect(!invalid_secret);
-
-    // Token fails validation if expired (simulate far future timestamp)
-    const far_future: u64 = now_ms + 120000; // 2 minutes in the future
-    const expired = token_mod.verify(token, &client_ip, secret, far_future);
-    try testing.expect(!expired);
+    // Token fails validation once it has expired
+    try testing.expect(token_mod.checkRetry(token, binding, secret, 60001) == .refused);
 }
 
 test "RFC 9000 §17.2.5 - Retry packet format verification" {

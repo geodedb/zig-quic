@@ -258,11 +258,6 @@ test "RFC 9000 §8.1.1 - Token state initialization" {
     // For a fresh connection without Retry, this is typically empty
     _ = pair.client_conn.?.initial_token;
 
-    // new_token_pending: tracks if server needs to send NEW_TOKEN frame
-    // new_token_sent: tracks if server sent NEW_TOKEN frame
-    try std.testing.expectEqual(false, pair.server_conn.?.new_token_pending);
-    try std.testing.expectEqual(false, pair.server_conn.?.new_token_sent);
-
     // reset_tokens: stores stateless reset tokens for connection IDs
     // Verify the list exists and is initialized
     _ = pair.server_conn.?.reset_tokens;

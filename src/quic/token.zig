@@ -1,530 +1,180 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2024-2025 CodePros
 
-//! QUIC Address Validation Token Module (RFC 9000 §8.1)
+//! Address validation tokens (RFC 9000 §8.1).
 //!
-//! This module implements address validation tokens used for:
-//! - Retry packets (RFC 9000 §8.1.2)
-//! - NEW_TOKEN frames (RFC 9000 §8.1.3)
+//! A server recognizes a token by its HMAC, and the kind of token by its first
+//! byte (§8.1.1). What a token is bound to depends on the kind:
+//! - Retry (§8.1.2): the client's address and port, and the connection ID that
+//!   the server chose for the Retry packet.
+//! - NEW_TOKEN (§8.1.3): the client's address only. The port of a later
+//!   connection is unlikely to be the same.
 //!
-//! Token Format:
-//! - Timestamp (8 bytes, big-endian milliseconds since epoch)
-//! - Client IP address (4 or 16 bytes)
-//! - Connection ID (variable length)
-//! - HMAC-SHA256 (32 bytes) over all previous fields
+//! Layout: kind (1), expiry in ms since the epoch (8), port (2), then address,
+//! original DCID and Retry SCID, each behind its length (1), then the
+//! HMAC-SHA256 (32) over all of it. Integers are big-endian. Clients treat a
+//! token as opaque, so the layout may change between releases.
 
 const std = @import("std");
-const compat = @import("compat");
 const backend = @import("crypto_backend");
 
-/// Encode a token for address validation.
-/// Returns allocated buffer containing the token.
-///
-/// RFC 9000 §8.1.2: "To protect against handshake replay, the token SHOULD include information
-/// that allows the server to verify that the token was recently generated."
-///
-/// Parameters:
-/// - allocator: Memory allocator
-/// - client_ip: Client IP address bytes (4 for IPv4, 16 for IPv6)
-/// - dcid: Destination Connection ID
-/// - secret: Secret key for HMAC
-/// - validity_ms: Token validity period in milliseconds
-///
-/// Returns: Allocated token bytes (caller must free)
-pub fn encode(
+pub const RetryTokenCache = @import("retry_token_cache.zig").RetryTokenCache;
+
+const mac_len = 32;
+const max_cid_len = 20; // RFC 9000 §17.2
+
+/// The first byte of a token. Up to v0.1.60 a token began with the high byte
+/// of its expiry, which is 0, so no older token is taken for one of these.
+const Kind = enum(u8) { retry = 1, new_token = 2, _ };
+
+const Fields = struct {
+    kind: Kind,
+    expiry_ms: u64,
+    port: u16 = 0,
+    ip: []const u8,
+    original_dcid: []const u8 = "",
+    retry_scid: []const u8 = "",
+};
+
+/// What a Retry token is bound to.
+pub const RetryBinding = struct {
+    ip: []const u8,
+    port: u16,
+    /// The Source Connection ID of the Retry packet, which the client uses as
+    /// the Destination Connection ID from then on.
+    retry_scid: []const u8,
+};
+
+pub const RetryToken = struct {
+    /// Identifies the token in a RetryTokenCache.
+    id: RetryTokenCache.Id,
+    expiry_ms: u64,
+    /// The Destination Connection ID of the client's first Initial packet.
+    /// Points into the token.
+    original_dcid: []const u8,
+};
+
+pub const RetryCheck = union(enum) {
+    valid: RetryToken,
+    /// A Retry token of this server that has expired, or that belongs to
+    /// another address, port or connection ID. The client that sends it has
+    /// used up its one Retry (RFC 9000 §8.1.2).
+    refused,
+    /// Anything else. It counts as no token (RFC 9000 §8.1.3).
+    not_retry,
+};
+
+/// Create a Retry token. The caller frees it.
+pub fn encodeRetry(
     allocator: std.mem.Allocator,
-    client_ip: []const u8,
-    dcid: []const u8,
+    binding: RetryBinding,
+    original_dcid: []const u8,
     secret: []const u8,
+    now_ms: u64,
     validity_ms: u64,
 ) ![]u8 {
-    if (client_ip.len > 255) return error.InvalidIpLength;
-    if (dcid.len > 20) return error.InvalidCidLength;
+    return seal(allocator, .{
+        .kind = .retry,
+        .expiry_ms = now_ms +| validity_ms,
+        .port = binding.port,
+        .ip = binding.ip,
+        .original_dcid = original_dcid,
+        .retry_scid = binding.retry_scid,
+    }, secret);
+}
 
-    const now_ms = @as(u64, @intCast(@divTrunc(compat.nanoTimestamp(), std.time.ns_per_ms)));
-    const expiry_ms = now_ms + validity_ms;
+pub fn checkRetry(token: []const u8, binding: RetryBinding, secret: []const u8, now_ms: u64) RetryCheck {
+    const fields = open(token, secret) orelse return .not_retry;
+    if (fields.kind != .retry) return .not_retry;
+    var port: [2]u8 = undefined;
+    var bound_port: [2]u8 = undefined;
+    std.mem.writeInt(u16, &port, binding.port, .big);
+    std.mem.writeInt(u16, &bound_port, fields.port, .big);
+    const same_ip = eqlConstantTime(fields.ip, binding.ip);
+    const same_port = eqlConstantTime(&bound_port, &port);
+    const same_cid = eqlConstantTime(fields.retry_scid, binding.retry_scid);
+    if (!same_ip or !same_port or !same_cid or now_ms > fields.expiry_ms) return .refused;
+    return .{ .valid = .{
+        .id = token[token.len - mac_len ..][0..@sizeOf(RetryTokenCache.Id)].*,
+        .expiry_ms = fields.expiry_ms,
+        .original_dcid = fields.original_dcid,
+    } };
+}
 
-    // Token layout: timestamp(8) + ip_len(1) + ip + dcid_len(1) + dcid + hmac(32)
-    const token_size = 8 + 1 + client_ip.len + 1 + dcid.len + 32;
-    const token = try allocator.alloc(u8, token_size);
+/// Create a token for a NEW_TOKEN frame. The caller frees it.
+///
+/// No endpoint sends NEW_TOKEN frames yet (NEWGAP-08). One that does must also
+/// make each token unique across all clients (RFC 9000 §8.1.3): this one is
+/// the same for two calls with equal arguments.
+pub fn encodeNewToken(allocator: std.mem.Allocator, ip: []const u8, secret: []const u8, now_ms: u64, validity_ms: u64) ![]u8 {
+    return seal(allocator, .{ .kind = .new_token, .expiry_ms = now_ms +| validity_ms, .ip = ip }, secret);
+}
+
+pub fn verifyNewToken(token: []const u8, ip: []const u8, secret: []const u8, now_ms: u64) bool {
+    const fields = open(token, secret) orelse return false;
+    if (fields.kind != .new_token) return false;
+    return eqlConstantTime(fields.ip, ip) and now_ms <= fields.expiry_ms;
+}
+
+fn seal(allocator: std.mem.Allocator, fields: Fields, secret: []const u8) ![]u8 {
+    if (fields.ip.len != 4 and fields.ip.len != 16) return error.InvalidIpLength;
+    if (fields.original_dcid.len > max_cid_len or fields.retry_scid.len > max_cid_len) return error.InvalidCidLength;
+
+    const parts = [_][]const u8{ fields.ip, fields.original_dcid, fields.retry_scid };
+    var signed_len: usize = 1 + 8 + 2;
+    for (parts) |part| signed_len += 1 + part.len;
+    const token = try allocator.alloc(u8, signed_len + mac_len);
     errdefer allocator.free(token);
 
-    var pos: usize = 0;
-
-    // Write expiry timestamp (8 bytes, big-endian)
-    std.mem.writeInt(u64, token[pos..][0..8], expiry_ms, .big);
-    pos += 8;
-
-    // Write IP length and bytes
-    token[pos] = @intCast(client_ip.len);
-    pos += 1;
-    @memcpy(token[pos .. pos + client_ip.len], client_ip);
-    pos += client_ip.len;
-
-    // Write DCID length and bytes
-    token[pos] = @intCast(dcid.len);
-    pos += 1;
-    @memcpy(token[pos .. pos + dcid.len], dcid);
-    pos += dcid.len;
-
-    // Compute HMAC-SHA256 over timestamp + ip + dcid via the FIPS seam.
-    const data_to_sign = token[0..pos];
-    var hmac_out: [32]u8 = undefined;
-    _ = backend.Mac.hmac(.sha256, secret, data_to_sign, &hmac_out) catch return error.HmacFailed;
-    @memcpy(token[pos .. pos + 32], &hmac_out);
-
+    token[0] = @intFromEnum(fields.kind);
+    std.mem.writeInt(u64, token[1..9], fields.expiry_ms, .big);
+    std.mem.writeInt(u16, token[9..11], fields.port, .big);
+    var pos: usize = 11;
+    for (parts) |part| {
+        token[pos] = @intCast(part.len);
+        @memcpy(token[pos + 1 ..][0..part.len], part);
+        pos += 1 + part.len;
+    }
+    _ = backend.Mac.hmac(.sha256, secret, token[0..signed_len], token[signed_len..][0..mac_len]) catch return error.HmacFailed;
     return token;
 }
 
-/// Verify a token for address validation.
-/// Returns true if the token is valid and not expired.
-///
-/// RFC 9000 §8.1.4: "A server validates a client address using a token by checking
-/// that the token signature is valid and that the token is not expired."
-///
-/// Parameters:
-/// - token: Token bytes to verify
-/// - client_ip: Client IP address bytes (4 for IPv4, 16 for IPv6)
-/// - secret: Secret key for HMAC
-/// - now_ms: Current time in milliseconds since epoch
-///
-/// Returns: true if token is valid, false otherwise
-pub fn verify(
-    token: []const u8,
-    client_ip: []const u8,
-    secret: []const u8,
-    now_ms: u64,
-) bool {
-    return authenticatedDcid(token, client_ip, secret, now_ms) != null;
-}
-
-/// Verify a token and copy the embedded Original Destination Connection ID.
-/// The returned slice points into `dcid_out` and is valid until `dcid_out` is reused.
-pub fn verifyAndExtractDcid(
-    token: []const u8,
-    client_ip: []const u8,
-    secret: []const u8,
-    now_ms: u64,
-    dcid_out: *[20]u8,
-) ?[]const u8 {
-    const dcid = authenticatedDcid(token, client_ip, secret, now_ms) orelse return null;
-    if (dcid.len > dcid_out.len) return null;
-    if (dcid.len > 0) @memcpy(dcid_out[0..dcid.len], dcid);
-    return dcid_out[0..dcid.len];
-}
-
-fn authenticatedDcid(
-    token: []const u8,
-    client_ip: []const u8,
-    secret: []const u8,
-    now_ms: u64,
-) ?[]const u8 {
-    // Minimum token size: timestamp(8) + ip_len(1) + ip(>=4) + dcid_len(1) + dcid(>=0) + hmac(32)
-    if (token.len < 8 + 1 + 4 + 1 + 0 + 32) return null;
-
-    var pos: usize = 0;
-
-    // Read expiry timestamp
-    const expiry_ms = std.mem.readInt(u64, token[pos..][0..8], .big);
-    pos += 8;
-
-    // Check expiration
-    if (now_ms > expiry_ms) return null;
-
-    // Read and verify IP address
-    const ip_len = token[pos];
-    pos += 1;
-    if (pos + ip_len > token.len - 1 - 32) return null; // Ensure space for dcid_len + hmac
-    if (ip_len != client_ip.len) return null;
-    {
-        var diff: u8 = 0;
-        for (token[pos .. pos + ip_len], client_ip) |a, b| diff |= a ^ b;
-        if (diff != 0) return null;
-    }
-    pos += ip_len;
-
-    // Read DCID length
-    const dcid_len = token[pos];
-    pos += 1;
-    if (dcid_len > 20) return null;
-    if (pos + dcid_len + 32 != token.len) return null; // Exact size check
-    const dcid = token[pos .. pos + dcid_len];
-    pos += dcid_len;
-
-    // Verify HMAC
-    const data_to_sign = token[0..pos]; // Everything before HMAC
-    const expected_hmac = token[pos .. pos + 32];
-
-    var computed_hmac: [32]u8 = undefined;
-    _ = backend.Mac.hmac(.sha256, secret, data_to_sign, &computed_hmac) catch return null;
-
-    // Constant-time comparison.
+/// The fields of a token that was sealed with `secret`. Nothing in the token
+/// is looked at before its HMAC is verified. The slices point into `token`.
+fn open(token: []const u8, secret: []const u8) ?Fields {
+    if (token.len < 11 + mac_len) return null;
+    const signed = token[0 .. token.len - mac_len];
+    var mac: [mac_len]u8 = undefined;
+    _ = backend.Mac.hmac(.sha256, secret, signed, &mac) catch return null;
     // fips-exempt: non-security — constant-time compare, not a FIPS algorithm.
-    if (!std.crypto.timing_safe.eql([32]u8, computed_hmac, expected_hmac[0..32].*)) return null;
-    return dcid;
-}
+    if (!std.crypto.timing_safe.eql([mac_len]u8, mac, token[signed.len..][0..mac_len].*)) return null;
 
-// =============================================================================
-// Phase 4b.5 Session 5: Initial Packet Token Validation Helpers
-// =============================================================================
-
-/// Extract IP address bytes from socket address for token validation.
-/// RFC 9000 §8.1.2: "The token MUST allow the server to validate that the client address is correct."
-///
-/// Parameters:
-/// - addr: Socket address structure
-///
-/// Returns:
-/// - Slice containing IP address bytes (4 for IPv4, 16 for IPv6)
-pub fn extractIpBytes(addr: std.posix.sockaddr) []const u8 {
-    if (addr.family == std.posix.AF.INET) {
-        const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(&addr));
-        const ip_bytes = std.mem.asBytes(&sin.addr);
-        return ip_bytes[0..4];
-    } else if (addr.family == std.posix.AF.INET6) {
-        const sin6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(&addr));
-        const ip_bytes = std.mem.asBytes(&sin6.addr);
-        return ip_bytes[0..16];
-    } else {
-        return &[_]u8{}; // Unknown address family
+    // An older release may have sealed it, in another layout.
+    var parts: [3][]const u8 = undefined;
+    var pos: usize = 11;
+    for (&parts) |*part| {
+        if (pos >= signed.len) return null;
+        const len = signed[pos];
+        pos += 1;
+        if (len > signed.len - pos) return null;
+        part.* = signed[pos..][0..len];
+        pos += len;
     }
+    if (pos != signed.len) return null;
+    return .{
+        .kind = @enumFromInt(signed[0]),
+        .expiry_ms = std.mem.readInt(u64, signed[1..9], .big),
+        .port = std.mem.readInt(u16, signed[9..11], .big),
+        .ip = parts[0],
+        .original_dcid = parts[1],
+        .retry_scid = parts[2],
+    };
 }
 
-/// Validate a token from an Initial packet.
-/// RFC 9000 §8.1.4: "A server validates a client address using a token."
-///
-/// This is a convenience wrapper around verify() that extracts the client IP
-/// from a socket address and uses the current time.
-///
-/// Parameters:
-/// - token: Token bytes from Initial packet
-/// - client_addr: Client socket address
-/// - secret: Secret key for HMAC
-///
-/// Returns:
-/// - true if token is valid and not expired, false otherwise
-pub fn validateInitialToken(
-    token: []const u8,
-    client_addr: std.posix.sockaddr,
-    secret: []const u8,
-) bool {
-    const client_ip = extractIpBytes(client_addr);
-    if (client_ip.len == 0) return false; // Unknown address family
-
-    const now_ms = @as(u64, @intCast(@divTrunc(compat.nanoTimestamp(), std.time.ns_per_ms)));
-    return verify(token, client_ip, secret, now_ms);
-}
-
-/// Check if server should send Retry based on token presence and validity.
-/// RFC 9000 §8.1.2: "Servers SHOULD use address validation by sending a Retry
-/// packet or by sending data to a validated address."
-///
-/// Returns true if the server should send a Retry packet to validate the client address.
-///
-/// Parameters:
-/// - has_token: Whether the Initial packet contains a token
-/// - token: Token bytes (if has_token is true)
-/// - client_addr: Client socket address
-/// - secret: Secret key for HMAC
-/// - require_retry: Server policy: always require Retry for new connections
-///
-/// Returns:
-/// - true if server should send Retry, false if address is validated
-pub fn shouldSendRetry(
-    has_token: bool,
-    token: []const u8,
-    client_addr: std.posix.sockaddr,
-    secret: []const u8,
-    require_retry: bool,
-) bool {
-    // If no token, decide based on policy
-    if (!has_token) {
-        return require_retry;
-    }
-
-    // Token present: validate it
-    const is_valid = validateInitialToken(token, client_addr, secret);
-
-    // Send Retry if token is invalid
-    return !is_valid;
-}
-
-/// Generate a Retry token for a client.
-/// RFC 9000 §8.1.2: "A Retry packet includes a Retry token that can be
-/// validated by the server."
-///
-/// This is a convenience wrapper around encode() for generating Retry tokens.
-///
-/// Parameters:
-/// - allocator: Memory allocator
-/// - client_addr: Client socket address
-/// - dcid: Original Destination Connection ID from client's first Initial
-/// - secret: Secret key for HMAC
-/// - validity_ms: Token validity period (typically 60000-180000 ms)
-///
-/// Returns:
-/// - Allocated token bytes (caller must free), or error
-pub fn generateRetryToken(
-    allocator: std.mem.Allocator,
-    client_addr: std.posix.sockaddr,
-    dcid: []const u8,
-    secret: []const u8,
-    validity_ms: u64,
-) ![]u8 {
-    const client_ip = extractIpBytes(client_addr);
-    if (client_ip.len == 0) return error.UnsupportedAddressFamily;
-
-    return try encode(allocator, client_ip, dcid, secret, validity_ms);
-}
-
-/// Module marker for Phase 4b.5 Session 5 token validation.
-pub const session_5_token_validation = true;
-
-// =============================================================================
-// Tests
-// =============================================================================
-
-const testing = std.testing;
-const test_allocator = testing.allocator;
-
-test "encode and verify valid token" {
-    const secret = "test-secret-key-for-tokens";
-    const client_ip = [_]u8{ 192, 168, 1, 100 };
-    const dcid = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
-    const validity_ms = 60000; // 60 seconds
-
-    const token = try encode(test_allocator, &client_ip, &dcid, secret, validity_ms);
-    defer test_allocator.free(token);
-
-    const now_ms = @as(u64, @intCast(@divTrunc(compat.nanoTimestamp(), std.time.ns_per_ms)));
-    try testing.expect(verify(token, &client_ip, secret, now_ms));
-}
-
-test "verify rejects expired token" {
-    const secret = "test-secret-key-for-tokens";
-    const client_ip = [_]u8{ 192, 168, 1, 100 };
-    const dcid = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
-    const validity_ms = 1; // 1 millisecond
-
-    const token = try encode(test_allocator, &client_ip, &dcid, secret, validity_ms);
-    defer test_allocator.free(token);
-
-    // Wait for token to expire
-    std.time.sleep(2 * std.time.ns_per_ms);
-
-    const now_ms = @as(u64, @intCast(@divTrunc(compat.nanoTimestamp(), std.time.ns_per_ms)));
-    try testing.expect(!verify(token, &client_ip, secret, now_ms));
-}
-
-test "verify rejects wrong IP address" {
-    const secret = "test-secret-key-for-tokens";
-    const client_ip = [_]u8{ 192, 168, 1, 100 };
-    const wrong_ip = [_]u8{ 192, 168, 1, 101 };
-    const dcid = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
-    const validity_ms = 60000;
-
-    const token = try encode(test_allocator, &client_ip, &dcid, secret, validity_ms);
-    defer test_allocator.free(token);
-
-    const now_ms = @as(u64, @intCast(@divTrunc(compat.nanoTimestamp(), std.time.ns_per_ms)));
-    try testing.expect(!verify(token, &wrong_ip, secret, now_ms));
-}
-
-test "verify rejects wrong secret" {
-    const secret = "test-secret-key-for-tokens";
-    const wrong_secret = "wrong-secret-key-for-tokens";
-    const client_ip = [_]u8{ 192, 168, 1, 100 };
-    const dcid = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
-    const validity_ms = 60000;
-
-    const token = try encode(test_allocator, &client_ip, &dcid, secret, validity_ms);
-    defer test_allocator.free(token);
-
-    const now_ms = @as(u64, @intCast(@divTrunc(compat.nanoTimestamp(), std.time.ns_per_ms)));
-    try testing.expect(!verify(token, &client_ip, wrong_secret, now_ms));
-}
-
-test "verify rejects truncated token" {
-    const secret = "test-secret-key-for-tokens";
-    const client_ip = [_]u8{ 192, 168, 1, 100 };
-    const dcid = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
-    const validity_ms = 60000;
-
-    const token = try encode(test_allocator, &client_ip, &dcid, secret, validity_ms);
-    defer test_allocator.free(token);
-
-    const now_ms = @as(u64, @intCast(@divTrunc(compat.nanoTimestamp(), std.time.ns_per_ms)));
-    // Try to verify truncated token
-    try testing.expect(!verify(token[0 .. token.len - 1], &client_ip, secret, now_ms));
-}
-
-// =============================================================================
-// Phase 4b.5 Session 5: Token Validation Helper Tests
-// =============================================================================
-
-test "RFC 9000 §8.1.2 - extractIpBytes extracts IPv4 address" {
-    var addr: std.posix.sockaddr = undefined;
-    addr.family = std.posix.AF.INET;
-    const sin: *std.posix.sockaddr.in = @ptrCast(@alignCast(&addr));
-    sin.addr = @bitCast([4]u8{ 192, 168, 1, 100 });
-
-    const ip_bytes = extractIpBytes(addr);
-    try testing.expectEqual(@as(usize, 4), ip_bytes.len);
-    try testing.expectEqualSlices(u8, &[_]u8{ 192, 168, 1, 100 }, ip_bytes);
-}
-
-test "RFC 9000 §8.1.2 - validateInitialToken validates correct token" {
-    const secret = "test-secret-for-initial-validation";
-    const dcid = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
-
-    // Create IPv4 address
-    var addr: std.posix.sockaddr = undefined;
-    addr.family = std.posix.AF.INET;
-    const sin: *std.posix.sockaddr.in = @ptrCast(@alignCast(&addr));
-    sin.addr = @bitCast([4]u8{ 10, 0, 0, 1 });
-
-    const client_ip = extractIpBytes(addr);
-    const validity_ms = 60000;
-
-    // Generate token for this client
-    const token = try encode(test_allocator, client_ip, &dcid, secret, validity_ms);
-    defer test_allocator.free(token);
-
-    // Validate token
-    try testing.expect(validateInitialToken(token, addr, secret));
-}
-
-test "RFC 9000 §8.1.2 - validateInitialToken rejects token from different IP" {
-    const secret = "test-secret-for-initial-validation";
-    const dcid = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
-
-    // Create token for one IP
-    var addr1: std.posix.sockaddr = undefined;
-    addr1.family = std.posix.AF.INET;
-    const sin1: *std.posix.sockaddr.in = @ptrCast(@alignCast(&addr1));
-    sin1.addr = @bitCast([4]u8{ 192, 168, 1, 1 });
-
-    const client_ip1 = extractIpBytes(addr1);
-    const validity_ms = 60000;
-    const token = try encode(test_allocator, client_ip1, &dcid, secret, validity_ms);
-    defer test_allocator.free(token);
-
-    // Try to validate from different IP
-    var addr2: std.posix.sockaddr = undefined;
-    addr2.family = std.posix.AF.INET;
-    const sin2: *std.posix.sockaddr.in = @ptrCast(@alignCast(&addr2));
-    sin2.addr = @bitCast([4]u8{ 192, 168, 1, 2 });
-
-    try testing.expect(!validateInitialToken(token, addr2, secret));
-}
-
-test "RFC 9000 §8.1.2 - shouldSendRetry returns true when no token and policy requires it" {
-    const secret = "test-secret";
-    var addr: std.posix.sockaddr = undefined;
-    addr.family = std.posix.AF.INET;
-
-    const empty_token: []const u8 = &[_]u8{};
-    const require_retry = true;
-
-    try testing.expect(shouldSendRetry(false, empty_token, addr, secret, require_retry));
-}
-
-test "RFC 9000 §8.1.2 - shouldSendRetry returns false when no token and policy allows it" {
-    const secret = "test-secret";
-    var addr: std.posix.sockaddr = undefined;
-    addr.family = std.posix.AF.INET;
-
-    const empty_token: []const u8 = &[_]u8{};
-    const require_retry = false;
-
-    try testing.expect(!shouldSendRetry(false, empty_token, addr, secret, require_retry));
-}
-
-test "RFC 9000 §8.1.2 - shouldSendRetry returns false when valid token present" {
-    const secret = "test-secret-for-retry-check";
-    const dcid = [_]u8{ 0x01, 0x02, 0x03, 0x04 };
-
-    var addr: std.posix.sockaddr = undefined;
-    addr.family = std.posix.AF.INET;
-    const sin: *std.posix.sockaddr.in = @ptrCast(@alignCast(&addr));
-    sin.addr = @bitCast([4]u8{ 172, 16, 0, 1 });
-
-    const client_ip = extractIpBytes(addr);
-    const validity_ms = 60000;
-
-    // Generate valid token
-    const token = try encode(test_allocator, client_ip, &dcid, secret, validity_ms);
-    defer test_allocator.free(token);
-
-    // With valid token, should not send Retry regardless of policy
-    try testing.expect(!shouldSendRetry(true, token, addr, secret, true));
-    try testing.expect(!shouldSendRetry(true, token, addr, secret, false));
-}
-
-test "RFC 9000 §8.1.2 - shouldSendRetry returns true when invalid token present" {
-    const secret = "test-secret-for-retry-check";
-    const wrong_secret = "wrong-secret";
-    const dcid = [_]u8{ 0x05, 0x06, 0x07, 0x08 };
-
-    var addr: std.posix.sockaddr = undefined;
-    addr.family = std.posix.AF.INET;
-    const sin: *std.posix.sockaddr.in = @ptrCast(@alignCast(&addr));
-    sin.addr = @bitCast([4]u8{ 10, 1, 2, 3 });
-
-    const client_ip = extractIpBytes(addr);
-    const validity_ms = 60000;
-
-    // Generate token with wrong secret
-    const token = try encode(test_allocator, client_ip, &dcid, wrong_secret, validity_ms);
-    defer test_allocator.free(token);
-
-    // Invalid token should trigger Retry
-    try testing.expect(shouldSendRetry(true, token, addr, secret, true));
-    try testing.expect(shouldSendRetry(true, token, addr, secret, false));
-}
-
-test "RFC 9000 §8.1.2 - generateRetryToken creates valid token" {
-    const secret = "test-secret-for-retry-generation";
-    const dcid = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
-    const validity_ms = 120000; // 2 minutes
-
-    var addr: std.posix.sockaddr = undefined;
-    addr.family = std.posix.AF.INET;
-    const sin: *std.posix.sockaddr.in = @ptrCast(@alignCast(&addr));
-    sin.addr = @bitCast([4]u8{ 203, 0, 113, 42 });
-
-    const token = try generateRetryToken(test_allocator, addr, &dcid, secret, validity_ms);
-    defer test_allocator.free(token);
-
-    // Verify the generated token is valid
-    try testing.expect(validateInitialToken(token, addr, secret));
-}
-
-test "RFC 9000 §8.1.2 - verified token exposes embedded original DCID" {
-    const secret = "test-secret-for-dcid-extraction";
-    const client_ip = [_]u8{ 192, 0, 2, 44 };
-    const odcid = [_]u8{ 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02 };
-    const token_bytes = try encode(test_allocator, &client_ip, &odcid, secret, 60_000);
-    defer test_allocator.free(token_bytes);
-
-    const now_ms = @as(u64, @intCast(@divTrunc(std.time.nanoTimestamp(), std.time.ns_per_ms)));
-    var extracted_buf: [20]u8 = undefined;
-    const extracted = verifyAndExtractDcid(token_bytes, &client_ip, secret, now_ms, &extracted_buf) orelse return error.ExpectedValidToken;
-
-    try testing.expectEqualSlices(u8, &odcid, extracted);
-
-    token_bytes[token_bytes.len - 1] ^= 0x01;
-    try testing.expect(verifyAndExtractDcid(token_bytes, &client_ip, secret, now_ms, &extracted_buf) == null);
-}
-
-test "RFC 9000 §8.1.2 - generateRetryToken fails for unsupported address family" {
-    const secret = "test-secret";
-    const dcid = [_]u8{ 0x01, 0x02 };
-    const validity_ms = 60000;
-
-    var addr: std.posix.sockaddr = undefined;
-    addr.family = 999; // Invalid address family
-
-    const result = generateRetryToken(test_allocator, addr, &dcid, secret, validity_ms);
-    try testing.expectError(error.UnsupportedAddressFamily, result);
+/// Only the lengths, which are not secret, affect how long this takes.
+fn eqlConstantTime(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return diff == 0;
 }

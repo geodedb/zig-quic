@@ -770,6 +770,10 @@ pub const Endpoint = struct {
     // null when disabled or when the endpoint is a client.
     anti_replay_cache: ?*conn_mod.AntiReplayCache = null,
 
+    // The Retry tokens that this server has accepted (RFC 9000 §8.1.4). It has
+    // its own leaf mutex. null when the endpoint is a client.
+    retry_token_cache: ?*token_mod.RetryTokenCache = null,
+
     // Note: mu_owner removed — timer ops now use separate timer_mu so
     // re-entrancy tracking is no longer needed.
 
@@ -821,6 +825,13 @@ pub const Endpoint = struct {
             alloc.destroy(c);
         };
 
+        const retry_tokens: ?*token_mod.RetryTokenCache = if (is_server) blk: {
+            const cache = try alloc.create(token_mod.RetryTokenCache);
+            cache.* = .{};
+            break :blk cache;
+        } else null;
+        errdefer if (retry_tokens) |c| alloc.destroy(c);
+
         const short_route_cache = try alloc.alloc(ShortHeaderRouteCacheSlot, shortHeaderRouteCacheSlotCount(endpoint_role));
         errdefer alloc.free(short_route_cache);
         for (short_route_cache) |*slot| slot.* = .{};
@@ -848,6 +859,7 @@ pub const Endpoint = struct {
             .role = endpoint_role,
             .generated_token_secret = generated_secret,
             .anti_replay_cache = arc,
+            .retry_token_cache = retry_tokens,
         };
     }
 
@@ -884,6 +896,13 @@ pub const Endpoint = struct {
             alloc.destroy(c);
         };
 
+        const retry_tokens: ?*token_mod.RetryTokenCache = if (is_server) blk: {
+            const cache = try alloc.create(token_mod.RetryTokenCache);
+            cache.* = .{};
+            break :blk cache;
+        } else null;
+        errdefer if (retry_tokens) |c| alloc.destroy(c);
+
         const short_route_cache = try alloc.alloc(ShortHeaderRouteCacheSlot, shortHeaderRouteCacheSlotCount(endpoint_role));
         errdefer alloc.free(short_route_cache);
         for (short_route_cache) |*slot| slot.* = .{};
@@ -910,6 +929,7 @@ pub const Endpoint = struct {
             .role = endpoint_role,
             .generated_token_secret = generated_secret,
             .anti_replay_cache = arc,
+            .retry_token_cache = retry_tokens,
         };
     }
 
@@ -1019,6 +1039,7 @@ pub const Endpoint = struct {
             cache.deinit();
             self.allocator.destroy(cache);
         }
+        if (self.retry_token_cache) |cache| self.allocator.destroy(cache);
 
         // Phase 8c: Close transport (which closes underlying socket)
         self.transport.close();
@@ -1289,6 +1310,7 @@ pub const Endpoint = struct {
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
             .anti_replay_cache = self.anti_replay_cache,
+            .retry_token_cache = self.retry_token_cache,
         };
 
         const conn = blk: {

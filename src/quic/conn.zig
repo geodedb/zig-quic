@@ -123,6 +123,13 @@ pub const SockAddr = struct {
         }
         return &[_]u8{};
     }
+
+    /// The UDP port, or 0 when the address family has none.
+    pub fn getPort(self: *const SockAddr) u16 {
+        if (self.family() != posix.AF.INET and self.family() != posix.AF.INET6) return 0;
+        // Both families have it at offset 2, after family:u16.
+        return std.mem.readInt(u16, std.mem.asBytes(&self.storage)[2..4], .big);
+    }
 };
 
 /// Fixed-size Connection ID used in tests/internals.
@@ -884,9 +891,6 @@ pub const Connection = struct {
     path_validation_deadline_ns: u64 = 0,
     /// True after retries are exhausted without a matching PATH_RESPONSE.
     path_validation_failed: bool = false,
-    /// Track NEW_TOKEN issuance per RFC 9000 §19.7 (servers advertise address validation tokens).
-    new_token_pending: bool = false,
-    new_token_sent: bool = false,
     // Stateless reset tokens advertised by peer via NEW_CONNECTION_ID
     /// Peer-advertised stateless reset tokens (RFC 9000 §10.3, §19.15).
     reset_tokens: std.ArrayList(ResetTokenEntry) = .empty,
@@ -1343,8 +1347,6 @@ pub const Connection = struct {
         self.path_validation_max_attempts = 3;
         self.path_validation_deadline_ns = 0;
         self.path_validation_failed = false;
-        self.new_token_pending = false;
-        self.new_token_sent = false;
         self.reset_tokens = .empty;
         // CC default to NewReno; endpoint can flip use_cubic.
         self.use_cubic = false;

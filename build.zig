@@ -3156,6 +3156,20 @@ pub fn build(b: *std.Build) void {
     b.step("test-key-update-rules", "Verify key updates and AEAD usage limits against RFC 9001 section 6").dependOn(&run_key_update_rules.step);
     if (filter == null) test_step.dependOn(&run_key_update_rules.step);
 
+    const retry_token_tests = addTst(b, testlog_mod, compat_mod, "tests/test_retry_token.zig", target, optimize);
+    retry_token_tests.root_module.addImport("quic_api", quic_api_mod);
+    retry_token_tests.root_module.addImport("quic_config", quic_config_mod);
+    retry_token_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    retry_token_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    retry_token_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    retry_token_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    retry_token_tests.root_module.addImport("quic_token", quic_token_mod);
+    retry_token_tests.root_module.addImport("test_certs", test_certs_mod);
+    retry_token_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_retry_token = b.addRunArtifact(retry_token_tests);
+    b.step("test-retry-token", "Verify what address validation tokens are bound to").dependOn(&run_retry_token.step);
+    if (filter == null) test_step.dependOn(&run_retry_token.step);
+
     const peer_tp_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_transport_parameters.zig", target, optimize);
     peer_tp_tests.root_module.addImport("quic_api", quic_api_mod);
     peer_tp_tests.root_module.addImport("quic_config", quic_config_mod);

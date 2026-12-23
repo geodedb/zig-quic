@@ -497,7 +497,7 @@ A fresh OWASP-aligned application-security code review (2026-06-11) of the QUIC 
 | QC-03 | High | Anti-amplification RX budget credited with unauthenticated bytes (short-header path) | `src/quic/endpoint/incoming/module_c.zig` | Fixed | `2047925` |
 | QC-04 | High | Connection IDs / reset tokens from non-CSPRNG; all `getrandom()` returns discarded | `src/quic/connection/methods_c.zig` + 10 sites | Fixed | `e7762c8` |
 | QC-05 | Medium | Unbounded `stream_txs` map growth from peer MAX_STREAM_DATA | `src/quic/endpoint/frame_handler.zig` | Fixed | `75a597a` |
-| QC-06 | Medium | Retry/NEW_TOKEN tokens replayable; no type discriminator | `src/quic/token.zig`, `src/quic/endpoint/incoming.zig` | Open | -- |
+| QC-06 | Medium | Retry/NEW_TOKEN tokens replayable; no type discriminator | `src/quic/token.zig`, `src/quic/retry_token_cache.zig`, `src/quic/endpoint/incoming.zig` | Fixed | -- |
 | QC-07 | Medium | Unbounded received-DATAGRAM queue | `src/quic/connection/methods_a.zig` (`pushDatagram`) | Fixed | `75a597a` |
 | QC-08 | Medium | Peer MAX_STREAMS accepted without 2^60 bound / monotonic check | `src/quic/endpoint/frame_handler.zig` | Fixed | `75a597a` |
 | QC-09 | Medium | 0-RTT encoder emits unprotected header on short ciphertext; swallows HP errors | `src/quic/packet.zig` (`encode0RTTProtected`) | Fixed | `3edadae` |
@@ -517,7 +517,7 @@ A fresh OWASP-aligned application-security code review (2026-06-11) of the QUIC 
 - **QC-03 (High) -- Fixed (`2047925`):** `addRxUnvalidated` moved to after successful decrypt.
 - **QC-04 (High) -- Fixed (`e7762c8`):** `compat.secureRandomBytes` (checked `getrandom`) replaces all sites; the Xoshiro CID generator was removed and all sites now fail closed.
 - **QC-05 (Medium) -- Fixed (`75a597a`):** `STREAM_STATE_ERROR` for peer-initiated uni streams; 16384-entry pre-creation cap.
-- **QC-06 (Medium) -- Open:** Needs a token-type byte (RETRY vs NEW_TOKEN) and a single-use/strike cache for Retry tokens.
+- **QC-06 (Medium) -- Fixed:** A token names its kind. A Retry token is bound to the client address and port and to the Retry source connection ID, and each server endpoint accepts it for one connection (`tests/test_retry_token.zig`). The record of used tokens is bounded and per endpoint: servers that share `token_secret` each accept a token once.
 - **QC-07 (Medium) -- Fixed (`75a597a`):** `dgram_inbox` capped at 1024, drops oldest.
 - **QC-08 (Medium) -- Fixed (`75a597a`):** `FRAME_ENCODING_ERROR` above 2^60; monotonic updates.
 - **QC-09 (Medium) -- Fixed (`3edadae`):** Fails closed (returns error) instead of emitting an unprotected header.

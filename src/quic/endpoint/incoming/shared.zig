@@ -2,6 +2,7 @@ const std = @import("std");
 const conn_mod = @import("quic_conn");
 const cfg = @import("config");
 const endpoint_types = @import("types");
+const token_mod = @import("token");
 
 pub const SendFn = *const fn (peer: conn_mod.SockAddr, data: []const u8) anyerror!usize;
 pub const ScheduleTimerFn = *const fn (conn: *conn_mod.Connection, kind: endpoint_types.TimerKind, delay_ms: u32) anyerror!u64;
@@ -39,4 +40,6 @@ pub const RxContext = struct {
     // Shared across all server connections on this endpoint.
     // Null when anti-replay is disabled or endpoint is a client.
     anti_replay_cache: ?*conn_mod.AntiReplayCache = null,
+    // The Retry tokens that this endpoint has accepted. Null on a client.
+    retry_token_cache: ?*token_mod.RetryTokenCache = null,
 };
