@@ -39,4 +39,7 @@ pub const RxContext = struct {
     // Shared across all server connections on this endpoint.
     // Null when anti-replay is disabled or endpoint is a client.
     anti_replay_cache: ?*conn_mod.AntiReplayCache = null,
+    /// Endpoint.half_open_count and Endpoint.unowned_retired, for admission.
+    half_open_count: ?*std.atomic.Value(u32) = null,
+    unowned_retired: ?*const usize = null,
 };

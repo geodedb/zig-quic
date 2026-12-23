@@ -493,10 +493,18 @@ pub fn prepareInitialConnection(
         // RFC 9000 §8.1 recommends servers implement rate-limiting to prevent DoS.
         // When at capacity, silently drop the Initial packet (do not send error to avoid amplification).
         const max_map_entries = maxConnectionMapEntries(ctx.max_connections);
-        if (ctx.max_connections > 0 and ctx.conns.count() >= max_map_entries) {
+        // Closed connections that the endpoint has not freed yet count too:
+        // they hold the same memory.
+        const retired_entries = if (ctx.unowned_retired) |n| maxConnectionMapEntries(n.*) else 0;
+        if (ctx.max_connections > 0 and ctx.conns.count() + retired_entries >= max_map_entries) {
             logger.debugPrint("processInitial: Connection limit reached ({}/{}), dropping Initial packet\n", .{ ctx.conns.count(), ctx.max_connections });
             return .consumed; // Drop packet - do not create connection
         }
+        const half_open_limit = ctx.cfg.max_half_open_connections;
+        if (ctx.half_open_count) |count| if (half_open_limit != 0 and count.load(.acquire) >= half_open_limit) {
+            logger.debugPrint("processInitial: {d} half-open connections, dropping Initial packet\n", .{half_open_limit});
+            return .consumed;
+        };
 
         // Create server connection using Session 5 API
         const server_mod = @import("server.zig");
@@ -607,6 +615,10 @@ pub fn prepareInitialConnection(
             c_new.accepted_enqueued = true;
         }
 
+        if (ctx.half_open_count) |count| {
+            _ = count.fetchAdd(1, .acq_rel);
+            c_new.half_open_slot.store(count, .release);
+        }
         break :blk c_new;
     };
 

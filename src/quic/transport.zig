@@ -164,6 +164,8 @@ pub const QuicTransport = struct {
         max_connections: usize = 1000,
         // RFC 9000 §10.1 idle timeout (converted to transport config later)
         idle_timeout_ms: u64 = 30000,
+        /// See QuicConfig.keep_alive_interval_ms; 0 = no keep-alives.
+        keep_alive_interval_ms: u32 = 0,
         // RFC 9000 §4.1 STREAM flow control credit (per-stream offset limit)
         max_stream_data: u64 = 10 * 1024 * 1024, // 10MB per stream
         // RFC 9000 §4.2 connection-level flow control (MAX_DATA)
@@ -353,6 +355,7 @@ pub const QuicTransport = struct {
             .enable_pacing = false,
             .max_datagram_size = 1200,
             .max_idle_timeout_ms = @intCast(self.config.idle_timeout_ms),
+            .keep_alive_interval_ms = self.config.keep_alive_interval_ms,
             .max_udp_payload = 1350,
             .cert_path = cert_path,
             .key_path = key_path,
@@ -584,7 +587,11 @@ pub const QuicTransport = struct {
     ///
     /// RFC 9000 §6 mandates timers for loss detection and idle timeout. We feed
     /// the endpoint so that PTO/idle timers managed by recovery (RFC 9002) fire.
+    ///
+    /// Also frees the connections given to `destroyConnection`, so that a
+    /// server which polls and uses tryAccept() does not collect them.
     pub fn poll(self: *QuicTransport, timeout_ms: u32) !void {
+        self.drainPendingDestroy();
         if (self.endpoint) |ep| {
             const timeout_i32: i32 = if (timeout_ms > std.math.maxInt(i32))
                 std.math.maxInt(i32)
@@ -890,6 +897,8 @@ pub const QuicClient = struct {
     server_port: u16 = 7567,
     is_quic: bool = false,
     quic_config: ?*api.QuicConfig = null,
+    /// Set before connecting. See QuicConfig.keep_alive_interval_ms.
+    keep_alive_interval_ms: u32 = 0,
 
     /// Initializes a new QUIC client.
     pub fn init(allocator: std.mem.Allocator) QuicClient {
@@ -951,6 +960,7 @@ pub const QuicClient = struct {
             .enable_pacing = false,
             .max_datagram_size = 1200,
             .max_idle_timeout_ms = 300000,
+            .keep_alive_interval_ms = self.keep_alive_interval_ms,
             .max_udp_payload = 1350,
             .cert_path = null,
             .key_path = null,
@@ -1019,6 +1029,7 @@ pub const QuicClient = struct {
             .enable_pacing = false,
             .max_datagram_size = 1200,
             .max_idle_timeout_ms = 300000,
+            .keep_alive_interval_ms = self.keep_alive_interval_ms,
             .max_udp_payload = 1350,
             .cert_path = if (cert) |p| p else null,
             .key_path = if (key) |p| p else null,
@@ -1044,7 +1055,8 @@ pub const QuicClient = struct {
 
     /// Waits for the TLS handshake to complete with a timeout.
     /// Returns HandshakeFailed at once when the connection is closed, and
-    /// HandshakeError when the time is up.
+    /// HandshakeError when the time is up: `timeout_secs`, or 10 s without a
+    /// complete handshake (QuicConfig.handshake_timeout_ms), if less.
     pub fn waitForHandshake(self: *QuicClient, timeout_secs: u32) !void {
         if (!self.is_quic or self.quic_connection == null) {
             return QuicError.InvalidState;
@@ -1055,7 +1067,13 @@ pub const QuicClient = struct {
         while (nanoTimestampCompat() - start < timeout_ns) {
             // poll(10) blocks on epoll/kqueue for up to 10ms — no additional sleep needed (PAR-007)
             try self.endpoint.?.poll(10);
-            if (api.isDrained(self.quic_connection.?)) return QuicError.HandshakeFailed;
+            if (api.isDrained(self.quic_connection.?)) {
+                // The endpoint's own deadline (QuicConfig.handshake_timeout_ms).
+                if (self.quic_connection.?.last_handshake_error) |err| {
+                    if (err == error.HandshakeTimeout) return QuicError.HandshakeError;
+                }
+                return QuicError.HandshakeFailed;
+            }
             if (api.isHandshakeConfirmed(self.quic_connection.?)) return;
         }
         return QuicError.HandshakeError;

@@ -629,11 +629,17 @@ pub const EndpointRole = enum {
 /// Covers the UDP abstraction and anti-amplification logic described in RFC 9000
 /// §8, manages Retry/NEW_TOKEN (via config) per §8.1, and orchestrates timers for
 /// loss recovery as recommended by RFC 9002 §6.
-/// Minimum interval between dead-connection reap sweeps (opt-in via
-/// cfg.dead_conn_reap_ms). Bounds the O(conns) idle scan to once per second so it
-/// costs O(conns)/sec rather than O(conns)/poll. Well below any sane reap budget
-/// (raft opts in at tens of seconds), so recovery latency is unaffected.
-const dead_conn_reap_sweep_interval_ms: i64 = 1000;
+/// Interval between connection sweeps (expiry, keep-alive, freeing). Bounds the
+/// O(conns) scan to once per second so it costs O(conns)/sec rather than
+/// O(conns)/poll. Well below any sane timeout, which it can exceed by this much.
+const conn_sweep_interval_ms: i64 = 1000;
+
+/// Closed connections freed per poll cycle, so that Endpoint.mu, which the
+/// other poll workers need, is not held for long. The rest follows in the next.
+const max_undelivered_frees_per_poll_cycle: usize = 64;
+
+/// A PING frame (RFC 9000 §19.2).
+const ping_frame: u8 = 0x01;
 
 pub const Endpoint = struct {
 
@@ -718,11 +724,16 @@ pub const Endpoint = struct {
     closed_conn_mu: std.Io.Mutex = std.Io.Mutex.init,
     closed_conn_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
-    // Dead-connection reaper throttle (opt-in via cfg.dead_conn_reap_ms > 0).
-    // The poll loop runs `reapDeadConnections` at most once per
-    // dead_conn_reap_sweep_interval_ms so the per-connection idle scan costs
-    // O(conns) per second rather than per poll cycle. 0 = never swept yet.
-    last_reap_sweep_ms: i64 = 0,
+    // Connection sweep throttle: the poll thread that advances this time runs
+    // `sweepConnections`, at most once per conn_sweep_interval_ms.
+    last_sweep_ns: std.atomic.Value(i64) = .init(0),
+    // Whether the endpoint has connections, so that poll must wake for a sweep.
+    sweep_needed: std.atomic.Value(bool) = .init(false),
+    // Server connections in the handshake, and those that failed in it and
+    // that the endpoint has not freed yet (cfg.max_half_open_connections).
+    half_open_count: std.atomic.Value(u32) = .init(0),
+    // Members of `retired` that the application never got. (protected by mu)
+    unowned_retired: usize = 0,
 
     // Next timer identifier for scheduleTimer (protected by timer_mu)
     next_timer_id: u64 = 1,
@@ -749,9 +760,10 @@ pub const Endpoint = struct {
     /// past its deadline (see the PtoApp expiry check).
     forcing_timer_expiry: bool = false,
     // Retired (closed) connections removed from maps & timers but not yet destroyed.
-    // They stay here until explicit api.destroy() or endpoint.deinit(), allowing external
-    // code (e.g., server CLI loop) holding an opaque pointer to observe closed state
-    // without risking use-after-free. (protected by mu)
+    // One that the application got from accept or connect (`app_owned`) stays here
+    // until explicit api.destroy() or endpoint.deinit(), allowing external code
+    // (e.g., server CLI loop) holding an opaque pointer to observe closed state
+    // without risking use-after-free. The sweep frees the others. (protected by mu)
     retired: std.ArrayList(*conn_mod.Connection),
     // Epoll file descriptor for Linux
     epoll_fd: ?posix.fd_t = null,
@@ -1130,7 +1142,17 @@ pub const Endpoint = struct {
         // Accept order is not a protocol contract. Avoid O(n) front removal
         // under the endpoint mutex when hundreds of completed handshakes enter
         // the accepted queue at once.
-        return self.accepted.swapRemove(0);
+        return self.takeAcceptedLocked();
+    }
+
+    /// Hand the next accepted connection to the application, which owns it
+    /// from here on. Caller holds `mu`; the queue is not empty.
+    fn takeAcceptedLocked(self: *Endpoint) *conn_mod.Connection {
+        const conn = self.accepted.swapRemove(0);
+        if (conn.retired and !conn.app_owned) self.unowned_retired -= 1;
+        conn.app_owned = true;
+        if (conn.closed) conn.releaseHalfOpenSlot();
+        return conn;
     }
 
     /// Block until a connection is available or timeout expires.
@@ -1147,7 +1169,7 @@ pub const Endpoint = struct {
         while (true) {
             self.mu.lockUncancelable(io);
             if (self.accepted.items.len > 0) {
-                const conn = self.accepted.swapRemove(0);
+                const conn = self.takeAcceptedLocked();
                 self.mu.unlock(io);
                 return conn;
             }
@@ -1288,6 +1310,8 @@ pub const Endpoint = struct {
             .endpoint_ctx = self,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
+            .half_open_count = &self.half_open_count,
+            .unowned_retired = &self.unowned_retired,
             .anti_replay_cache = self.anti_replay_cache,
         };
 
@@ -1366,6 +1390,8 @@ pub const Endpoint = struct {
             .endpoint_ctx = self,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
+            .half_open_count = &self.half_open_count,
+            .unowned_retired = &self.unowned_retired,
             .anti_replay_cache = self.anti_replay_cache,
         };
 
@@ -1548,6 +1574,8 @@ pub const Endpoint = struct {
             self.clearShortHeaderRouteCacheForConnection(conn);
             self.removeConnectionFromSideSets(conn);
             self.removeTimersForConnection(conn);
+            if (conn.retired and !conn.app_owned) self.unowned_retired -= 1;
+            conn.releaseHalfOpenSlot();
             conn.deinit();
             self.allocator.destroy(conn);
         }
@@ -1710,12 +1738,6 @@ pub const Endpoint = struct {
         };
         defer conn.releaseEndpointRxRef();
 
-        // Dead-connection reaper liveness (opt-in): stamp the last inbound-packet
-        // time so the reap sweep can tell a live peer from a vanished one. Gated
-        // on cfg.dead_conn_reap_ms so endpoints without reaping configured (the
-        // default) pay no per-packet clock read on the steady-state RX path.
-        if (self.cfg.dead_conn_reap_ms != 0) conn.last_rx_ns = nowNsMonotonic();
-
         current_io_endpoint = self;
         defer current_io_endpoint = null;
 
@@ -1762,6 +1784,8 @@ pub const Endpoint = struct {
             .endpoint_ctx = self,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
+            .half_open_count = &self.half_open_count,
+            .unowned_retired = &self.unowned_retired,
             .short_header_timing = if (detailed_timing) &timing else null,
             .anti_replay_cache = self.anti_replay_cache,
         };
@@ -1806,6 +1830,7 @@ pub const Endpoint = struct {
         // Install PTO-dirty notifier so markPtoDirty() updates pto_dirty_set (#182).
         c.setPtoDirtyNotifier(@ptrCast(self), notifyPtoDirty);
         c.setCloseNotifier(@ptrCast(self), notifyConnectionClosed);
+        c.app_owned = true; // api.connect returns it
 
         return c;
     }
@@ -2071,6 +2096,7 @@ pub const Endpoint = struct {
             eff_timeout = self.nextTimeoutFromTimers(now_ms, timeout_ms);
             if (eff_timeout < 0) eff_timeout = -1;
         }
+        eff_timeout = self.capTimeoutForSweep(eff_timeout);
 
         // Phase 3: Poll transport (NO lock - blocks until data available or timeout)
         const transport_poll_start_ns = nowNsMonotonic();
@@ -2377,18 +2403,19 @@ pub const Endpoint = struct {
             self.processExpiredTimers(nowMsMonotonic());
             // timer_mu is held on return from processExpiredTimers
             self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            self.sweep_needed.store(self.conns.count() + self.unowned_retired > 0, .release);
             self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         }
 
-        // Phase 5.5: dead-connection reaper (opt-in via cfg.dead_conn_reap_ms).
-        // Throttled to one sweep per dead_conn_reap_sweep_interval_ms so the
-        // O(conns) idle scan costs O(conns)/sec, not O(conns)/poll. Disabled by
-        // default (reap_ms == 0), so non-cluster endpoints skip it entirely.
-        if (self.cfg.dead_conn_reap_ms != 0) {
-            const now_ms_reap = nowMsMonotonic();
-            if (now_ms_reap - self.last_reap_sweep_ms >= dead_conn_reap_sweep_interval_ms) {
-                self.last_reap_sweep_ms = now_ms_reap;
-                self.reapDeadConnections(nowNsMonotonic());
+        // Phase 5.5: expire, keep alive and free connections. Throttled to one
+        // sweep per conn_sweep_interval_ms, on one of the poll threads.
+        {
+            const sweep_ns = conn_mod.idle_mod.nowNs();
+            const last_ns = self.last_sweep_ns.load(.acquire);
+            if (sweep_ns - last_ns >= conn_sweep_interval_ms * std.time.ns_per_ms and
+                self.last_sweep_ns.cmpxchgStrong(last_ns, sweep_ns, .acq_rel, .monotonic) == null)
+            {
+                self.sweepConnections(sweep_ns);
             }
         }
 
@@ -2862,6 +2889,8 @@ pub const Endpoint = struct {
             .endpoint_ctx = self,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
+            .half_open_count = &self.half_open_count,
+            .unowned_retired = &self.unowned_retired,
             .anti_replay_cache = self.anti_replay_cache,
         };
 
@@ -3394,14 +3423,56 @@ pub const Endpoint = struct {
         lifecycle_mod.closeStaleConnectionsForPeer(&ctx, new_conn);
     }
 
-    /// Server-side dead-connection reaper (opt-in via cfg.dead_conn_reap_ms > 0;
-    /// default 0 = no-op). Closes connections whose peer has gone silent past the
-    /// reap budget (a vanished/churned pod that never sent CONNECTION_CLOSE) and
-    /// sweeps same-peer stale connections once a server connection completes its
-    /// handshake (a churned pod reconnecting from a recycled address). Without
-    /// this, a dead peer's connection lingered in `conns` forever — the
-    /// ~12-minute `proto_reader stall` symptom — and blocked the replacement
-    /// peer's fresh handshake (repeating HandshakeError).
+    /// Wake a poll that would sleep past the next connection sweep.
+    fn capTimeoutForSweep(self: *Endpoint, timeout_ms: i32) i32 {
+        if (!self.sweep_needed.load(.acquire)) return timeout_ms;
+        const since_ms = @divFloor(conn_mod.idle_mod.nowNs() - self.last_sweep_ns.load(.acquire), std.time.ns_per_ms);
+        const due_ms: i32 = @intCast(std.math.clamp(conn_sweep_interval_ms - since_ms, 1, conn_sweep_interval_ms));
+        return if (timeout_ms < 0) due_ms else @min(timeout_ms, due_ms);
+    }
+
+    fn sweepConnections(self: *Endpoint, now_ns: i64) void {
+        self.reapDeadConnections(now_ns);
+        // More than one batch: sweep again in the next poll cycle.
+        if (self.freeUndelivered(now_ns)) self.last_sweep_ns.store(0, .release);
+    }
+
+    /// Free closed connections that the application never got. They stay for
+    /// three PTOs (the draining period, RFC 9000 §10.2), in which the
+    /// application can still accept them and read what they received. Returns
+    /// whether more are due.
+    fn freeUndelivered(self: *Endpoint, now_ns: i64) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        // The order of api.destroy's callers; no RX ref is held here.
+        self.pto_lifetime_mu.lockUncancelable(io);
+        defer self.pto_lifetime_mu.unlock(io);
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.unowned_retired == 0) return false;
+
+        var batch: [max_undelivered_frees_per_poll_cycle]*conn_mod.Connection = undefined;
+        var n: usize = 0;
+        for (self.retired.items) |c| {
+            if (n == batch.len) break;
+            // `endpoint_destroying`: another thread is freeing it already.
+            if (c.app_owned or c.endpoint_destroying.load(.acquire)) continue;
+            c.lockForEndpoint();
+            const drain_ns = conn_mod.idle_mod.min_ptos *| c.rec.rtt.computePtoNs();
+            c.mu.unlock(io);
+            if (!conn_mod.idle_mod.exceeded(c.idle.closed_ns.load(.acquire), now_ns, drain_ns)) continue;
+            batch[n] = c;
+            n += 1;
+        }
+        self.destroyConnections(batch[0..n]);
+        return n == batch.len;
+    }
+
+    /// Closes connections past one of their limits (`lifecycle.expiryOf`) and
+    /// sends keep-alives. With cfg.dead_conn_reap_ms (opt-in), also closes older
+    /// same-peer connections once a server connection completes its handshake (a
+    /// churned pod reconnecting from a recycled address). Without this, a dead
+    /// peer's connection lingered in `conns` forever, was probed forever, and
+    /// blocked the replacement peer's fresh handshake (repeating HandshakeError).
     ///
     /// Locking mirrors `processExpiredTimers`: the whole sweep runs under `mu`
     /// (which protects `conns`). `markClosed`/`sendConnectionClose` never remove
@@ -3410,13 +3481,15 @@ pub const Endpoint = struct {
     /// stay valid for the sweep. `closeStaleConnectionsForPeer` and
     /// `sendConnectionClose` are called with `mu` held, matching their contract
     /// and the documented `endpoint.mu -> connection.mu` lock order.
-    fn reapDeadConnections(self: *Endpoint, now_ns: i128) void {
-        const reap_ms = self.cfg.dead_conn_reap_ms;
-        if (reap_ms == 0) return;
+    fn reapDeadConnections(self: *Endpoint, now_ns: i64) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        const limits = lifecycle_mod.Limits{
+            .handshake_timeout_ms = self.cfg.handshake_timeout_ms,
+            .idle_timeout_ms = self.cfg.max_idle_timeout_ms,
+            .dead_conn_reap_ms = self.cfg.dead_conn_reap_ms,
+            .keep_alive_interval_ms = self.cfg.keep_alive_interval_ms,
+        };
 
-        var to_close: std.ArrayList(*conn_mod.Connection) = .empty;
-        defer to_close.deinit(self.allocator);
         var to_sweep_stale: std.ArrayList(*conn_mod.Connection) = .empty;
         defer to_sweep_stale.deinit(self.allocator);
 
@@ -3429,29 +3502,62 @@ pub const Endpoint = struct {
             if (c.closed) continue;
             // Fast same-peer recovery: a freshly-established SERVER connection
             // closes older connections from the same peer address exactly once
-            // (stale_swept latch). Collected here; applied after the iterator is
-            // finished so the closeStale sub-iteration never nests a write.
-            if (c.role == .Server and c.app_rx_keys != null and !c.stale_swept) {
-                c.stale_swept = true;
-                to_sweep_stale.append(self.allocator, c) catch {};
+            // (stale_swept latch), but not before the peer's Finished is
+            // verified: until then the source address may be spoofed. Collected
+            // here; applied after the iterator is finished so the closeStale
+            // sub-iteration never nests a write.
+            if (limits.dead_conn_reap_ms != 0 and c.role == .Server and c.peer_finished_verified and !c.stale_swept) {
+                if (to_sweep_stale.append(self.allocator, c)) |_| {
+                    c.stale_swept = true;
+                } else |err| {
+                    // The next sweep tries again.
+                    logger.warn("reapDeadConnections: stale sweep deferred: {s}", .{@errorName(err)});
+                }
             }
-            // Idle reap: no inbound packet within the budget => peer is gone.
-            if (lifecycle_mod.shouldReapIdleConnection(c.last_rx_ns, now_ns, reap_ms)) {
-                to_close.append(self.allocator, c) catch {};
-            }
+            // Without the PTO floor and without Connection.mu first: almost
+            // every connection stays. Closing removes nothing from `conns`.
+            if (lifecycle_mod.expiryOf(c, limits, 0, now_ns) != .keep) expireConnection(c, limits, now_ns);
         }
 
         for (to_sweep_stale.items) |c| self.closeStaleConnectionsForPeer(c);
-        for (to_close.items) |c| {
-            if (c.closed) continue; // may have been closed by a stale sweep above
-            // Under Connection.mu, as every 1-RTT send (SONNY-4379).
-            c.lockForEndpoint();
-            c.sendConnectionClose(0x00, "idle: no packets within dead_conn_reap budget") catch |err| {
-                logger.warn("reapDeadConnections: sendConnectionClose failed: {s}", .{@errorName(err)});
-            };
-            c.markClosed();
-            c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            logger.warn("quic: reaped dead connection — peer silent past {d}ms reap budget", .{reap_ms});
+    }
+
+    /// Decide again under Connection.mu, which excludes a packet arriving
+    /// meanwhile, and act on the result. Caller holds `mu`.
+    fn expireConnection(c: *conn_mod.Connection, limits: lifecycle_mod.Limits, now_ns: i64) void {
+        // Under Connection.mu, as every 1-RTT send (SONNY-4379).
+        c.lockForEndpoint();
+        defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        switch (lifecycle_mod.expiryOf(c, limits, c.rec.rtt.computePtoNs(), now_ns)) {
+            .keep => {},
+            .send_keep_alive => c.sendControlFrames(&.{ping_frame}),
+            // Silent, like the idle timeout: a server's peer address is not
+            // validated, and a client's server did not answer at all.
+            .handshake_timeout => {
+                if (c.last_handshake_error == null) c.last_handshake_error = error.HandshakeTimeout;
+                c.markClosed();
+            },
+            // RFC 9000 §10.1: closed silently and its state discarded.
+            .idle_timeout => c.markClosed(),
+            .dead_peer => {
+                c.sendConnectionClose(0x00, "idle: no packets within dead_conn_reap budget") catch |err| {
+                    logger.warn("reapDeadConnections: sendConnectionClose failed: {s}", .{@errorName(err)});
+                };
+                c.markClosed();
+                logger.warn("quic: reaped dead connection — peer silent past {d}ms reap budget", .{limits.dead_conn_reap_ms});
+            },
+        }
+    }
+
+    /// Record that `conn` is in `retired`. Caller holds `mu`.
+    fn noteRetired(self: *Endpoint, conn: *conn_mod.Connection) void {
+        if (conn.retired) return;
+        conn.retired = true;
+        if (!conn.app_owned) {
+            self.unowned_retired += 1;
+        } else {
+            // Its memory is the application's concern now.
+            conn.releaseHalfOpenSlot();
         }
     }
 
@@ -3541,6 +3647,7 @@ pub const Endpoint = struct {
                     logger.err("retired.append failed (OOM): {s}", .{@errorName(err)});
                     continue;
                 };
+                self.noteRetired(conn);
                 retired_seen.putAssumeCapacity(conn, {});
             } else {
                 var already_retired = false;
@@ -3553,7 +3660,9 @@ pub const Endpoint = struct {
                 if (!already_retired) {
                     self.retired.append(self.allocator, conn) catch |err| {
                         logger.err("retired.append failed (OOM): {s}", .{@errorName(err)});
+                        continue;
                     };
+                    self.noteRetired(conn);
                 }
             }
         }
@@ -3640,6 +3749,12 @@ pub const testing_hooks = struct {
     /// while it still holds an endpoint RX ref on `c`.
     pub fn queueDeferredAccepted(ep: *Endpoint, c: *conn_mod.Connection) void {
         ep.maybeQueueDeferredAccepted(c);
+    }
+
+    /// The sweep that poll runs once per second, at a time of the test's
+    /// choice: `idle_mod.nowNs()` plus the time that should have passed.
+    pub fn sweepConnections(ep: *Endpoint, now_ns: i64) void {
+        ep.sweepConnections(now_ns);
     }
 };
 

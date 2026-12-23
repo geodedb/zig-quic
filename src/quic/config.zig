@@ -53,8 +53,27 @@ pub const QuicConfig = struct {
     // opt into a larger initial application window to avoid response fan-out
     // stalls. Values below 2 are clamped by Recovery.
     initial_congestion_window_packets: u16 = 10,
-    // Transport idle timeout (RFC 9000 §10.1) and UDP payload limit (RFC 9000 §14.1)
+    /// Idle timeout that this endpoint advertises and enforces (RFC 9000
+    /// §10.1); 0 advertises none. The smaller non-zero value of both peers
+    /// applies, but at least three PTOs. A connection without a packet from
+    /// the peer for that long closes silently. To keep a quiet connection,
+    /// raise this on both sides or set `keep_alive_interval_ms` on one.
     max_idle_timeout_ms: u32 = 30000,
+    /// Send a PING when an established connection was quiet for this long
+    /// (RFC 9000 §10.1.2), at most half of the idle timeout. 0 = never. Only
+    /// a peer that answers is kept: without an answer no further PING follows
+    /// and the idle timeout ends the connection. Resolution: one second.
+    keep_alive_interval_ms: u32 = 0,
+    /// Close a connection whose handshake is not complete after this time.
+    /// 0 = no deadline. 10 s covers four lost flights in a row with the
+    /// initial 1 s PTO, and bounds what an unauthenticated peer can hold.
+    handshake_timeout_ms: u32 = 10000,
+    /// Server: how many connections may be in the handshake at once. Further
+    /// Initial packets are dropped, and the client sends them again.
+    /// Established connections do not count. 0 = only `max_connections`.
+    /// 1024 half-open connections hold some 100 MB with their TLS state.
+    max_half_open_connections: usize = 1024,
+    // UDP payload limit (RFC 9000 §14.1)
     max_udp_payload: u16 = 1350,
     // TLS certificate chain/key (server) and trust anchors (client) (RFC 9001 §4.4)
     cert_path: ?[]const u8 = null,
@@ -77,11 +96,13 @@ pub const QuicConfig = struct {
     // opt in. When > 0, the endpoint poll loop reaps any connection that has
     // received no packet for this long (RFC 9000 §10.1/§10.2 idle close, applied
     // RX-only so a peer we keep blindly sending to is still reaped) and closes
-    // same-peer stale connections when a fresh server handshake completes. This
+    // older same-peer connections when a fresh server handshake completes. This
     // recovers a churned/rescheduled peer (e.g. a k8s pod that moved to a new IP
     // or whose old pod vanished without a CONNECTION_CLOSE) instead of leaving its
     // dead connection in the table forever. Only opt in on endpoints whose peers
     // are never legitimately quiet for the budget (e.g. raft, ~50ms heartbeats).
+    // Unlike `max_idle_timeout_ms` it is not advertised, so a quiet peer that is
+    // alive cannot know about it, and the peer gets a CONNECTION_CLOSE.
     dead_conn_reap_ms: u64 = 0,
     // CANARY: REQ=REQ-QUIC-HC-063; FEATURE="QUIC High-Concurrency Requests"; ASPECT=DeferredServerAccept; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
     // Server-side accept policy. When true, a newly created server connection

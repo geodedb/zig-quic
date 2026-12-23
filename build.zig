@@ -494,7 +494,6 @@ pub fn build(b: *std.Build) void {
     conn_connection_mod.addImport("limits", conn_limits_mod);
     conn_connection_mod.addImport("flow_control", conn_flow_control_mod);
     conn_connection_mod.addImport("error", conn_error_mod);
-    conn_connection_mod.addImport("idle", conn_idle_mod);
 
     // ========================================================================
     // Endpoint Sub-Modules (Phase 2 Refactoring)
@@ -3184,6 +3183,20 @@ pub fn build(b: *std.Build) void {
     const run_handshake_recovery = b.addRunArtifact(handshake_recovery_tests);
     b.step("test-handshake-recovery", "Verify that local failures do not end or stall a good handshake").dependOn(&run_handshake_recovery.step);
     if (filter == null) test_step.dependOn(&run_handshake_recovery.step);
+
+    const expiry_tests = addTst(b, testlog_mod, compat_mod, "tests/test_connection_expiry.zig", target, optimize);
+    expiry_tests.root_module.addImport("quic_api", quic_api_mod);
+    expiry_tests.root_module.addImport("quic_config", quic_config_mod);
+    expiry_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    expiry_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    expiry_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    expiry_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    expiry_tests.root_module.addImport("quic_build_options", build_options_mod);
+    expiry_tests.root_module.addImport("test_certs", test_certs_mod);
+    expiry_tests.root_module.addImport("transport", transport_public);
+    const run_expiry = b.addRunArtifact(expiry_tests);
+    b.step("test-connection-expiry", "Verify that half-open and idle connections end and are freed").dependOn(&run_expiry.step);
+    if (filter == null) test_step.dependOn(&run_expiry.step);
 
     const handshake_loss_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_loss.zig", target, optimize);
     handshake_loss_tests.root_module.addImport("quic_api", quic_api_mod);

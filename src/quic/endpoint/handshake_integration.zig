@@ -366,6 +366,7 @@ fn onPeerFinished(ctx: *tls13.Context) !void {
 
     // Mark that peer's Finished has been verified
     conn.peer_finished_verified = true;
+    conn.releaseHalfOpenSlot();
 
     logger.debugPrint("[onPeerFinished] Set peer_finished_verified=true for {s}, conn={*}, value now={}\n", .{ if (conn.role == .Server) "Server" else "Client", conn, conn.peer_finished_verified });
 
@@ -1418,6 +1419,8 @@ pub fn setupClientTransportParams(
         tpp.initial_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
     }
 
+    // We enforce it, so the server must know (RFC 9000 §10.1).
+    tpp.max_idle_timeout = quic_cfg.max_idle_timeout_ms;
     // Encode UDP payload and flow-control limits from local defaults (RFC 9000 §14.1, §4.1, §4.6)
     tpp.max_udp_payload_size = advertisedMaxUdpPayload(quic_cfg);
     tpp.initial_max_data = conn.local_max_data;

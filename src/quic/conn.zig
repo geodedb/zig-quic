@@ -31,6 +31,7 @@ const byteorder = @import("byteorder");
 const reset_token = @import("connection/reset_token.zig");
 const anti_replay = @import("anti_replay.zig");
 const pmtud_mod = @import("connection/pmtud.zig");
+pub const idle_mod = @import("connection/idle.zig");
 const CryptoBuffer = @import("connection/crypto_buffer.zig").CryptoBuffer;
 pub const handshake_order = @import("endpoint/handshake_order.zig");
 
@@ -152,6 +153,14 @@ const PnWindow = struct {
     max: u64 = 0,
     have_any: bool = false,
     win: std.bit_set.IntegerBitSet(256) = std.bit_set.IntegerBitSet(256).initEmpty(),
+
+    /// Whether `pn` was not received before. False when it is too old to tell.
+    fn isNew(this: *const PnWindow, pn: u64) bool {
+        if (!this.have_any or pn > this.max) return true;
+        const span: u64 = 256;
+        const base: u64 = if (this.max + 1 >= span) this.max + 1 - span else 0;
+        return pn >= base and !this.win.isSet(@intCast(pn - base));
+    }
 
     fn track(this: *PnWindow, pn: u64) void {
         const span: u64 = 256;
@@ -633,16 +642,22 @@ pub const Connection = struct {
     resumption_secret: ?[32]u8 = null,
     // Connection close state
     closed: bool = false,
-    // Dead-connection reaper (RFC 9000 §10.1/§10.2), opt-in via
-    // QuicConfig.dead_conn_reap_ms. `last_rx_ns` is the monotonic timestamp of the
-    // last inbound packet routed to this connection (0 = none received yet);
-    // stamped on the steady-state short-header RX path. The endpoint reap sweep
-    // closes a connection silent past the budget so a vanished/churned peer's
-    // connection does not linger forever. `stale_swept` is a once-per-connection
-    // latch so a freshly-established server connection sweeps older same-peer
-    // connections exactly once (a churned pod reconnecting from a recycled IP).
-    last_rx_ns: i128 = 0,
+    /// Read by the endpoint's connection sweep: handshake deadline, idle
+    /// timeout (RFC 9000 §10.1) and QuicConfig.dead_conn_reap_ms.
+    idle: idle_mod.IdleTimer = .{},
+    /// Once-per-connection latch: with dead_conn_reap_ms, a freshly
+    /// established server connection closes older connections of the same
+    /// peer address exactly once (a churned pod on a recycled IP).
     stale_swept: bool = false,
+    /// The application holds a pointer (from accept or connect) and frees the
+    /// connection with api.destroy. Otherwise the endpoint frees it.
+    /// Protected by Endpoint.mu.
+    app_owned: bool = false,
+    /// In Endpoint.retired. Protected by Endpoint.mu.
+    retired: bool = false,
+    /// The endpoint's count of half-open connections, while this one is
+    /// counted in it; see `releaseHalfOpenSlot`.
+    half_open_slot: std.atomic.Value(?*std.atomic.Value(u32)) = .init(null),
     // Server-side: whether this connection has been enqueued for accept()
     accepted_enqueued: bool = false,
     // Guard flag to keep deinit idempotent across layered cleanup paths.
@@ -1091,17 +1106,24 @@ pub const Connection = struct {
     /// RFC 9000 §13.2 requires endpoints to maintain separate ACK tracking for
     /// each packet number space; this feeds the Initial-space ACK encoder.
     pub fn trackRecvPnInitial(self: *Connection, pn_full: u64) void {
-        self.pn_initial.track(pn_full);
+        self.trackRecvPn(&self.pn_initial, pn_full);
     }
     /// Track a received PN in Handshake space for ACK generation. See RFC 9000
     /// §13.2 for per-space ACK maintenance rules.
     pub fn trackRecvPnHandshake(self: *Connection, pn_full: u64) void {
-        self.pn_handshake.track(pn_full);
+        self.trackRecvPn(&self.pn_handshake, pn_full);
     }
     /// Track a received PN in App space for ACK generation. RFC 9000 §13.2
     /// requires independent ACK state for the Application packet number space.
     pub fn trackRecvPnApp(self: *Connection, pn_full: u64) void {
-        self.pn_app.track(pn_full);
+        self.trackRecvPn(&self.pn_app, pn_full);
+    }
+
+    /// The callers have authenticated the packet. A replayed one proves
+    /// nothing about the peer, so it does not restart the idle timer.
+    fn trackRecvPn(self: *Connection, window: *PnWindow, pn_full: u64) void {
+        if (window.isNew(pn_full)) self.idle.onReceive(idle_mod.nowNs());
+        window.track(pn_full);
     }
 
     /// Build ACK descriptor (largest + ranges) for Initial space using sliding window.
@@ -1387,8 +1409,11 @@ pub const Connection = struct {
         self.server_hello_sent = false;
         self.handshake_packet_sent = false;
         self.closed = false;
-        self.last_rx_ns = 0;
+        self.idle = .init(idle_mod.nowNs());
         self.stale_swept = false;
+        self.app_owned = false;
+        self.retired = false;
+        self.half_open_slot = .init(null);
         self.accepted_enqueued = false;
         self.deinit_called = false;
         self.app_echo_sent = false;
@@ -2129,8 +2154,15 @@ pub const Connection = struct {
         if (self.closed) self.notifyClosed();
     }
 
+    /// Stop counting this connection as half open. Any thread, repeatable.
+    pub fn releaseHalfOpenSlot(self: *Connection) void {
+        const count = self.half_open_slot.swap(null, .acq_rel) orelse return;
+        _ = count.fetchSub(1, .acq_rel);
+    }
+
     pub fn markClosed(self: *Connection) void {
         self.closed = true;
+        self.idle.onClosed(idle_mod.nowNs());
         self.notifyClosed();
     }
 

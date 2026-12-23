@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 CodePros
+//
+//! Half-open and idle connections must end, and closed ones must be freed.
+//! The tests run real endpoints over loopback.
+
+const std = @import("std");
+const testing = std.testing;
+const support = @import("peer_auth_support.zig");
+const test_certs = @import("test_certs");
+const hooks = @import("quic_endpoint").testing_hooks;
+const packet = @import("quic_packet");
+const ks = @import("quic_tls");
+const transport = @import("transport");
+
+const api = support.api;
+const nowMs = support.nowMs;
+const Connection = api.Connection;
+const Endpoint = @FieldType(support.Pair, "server");
+
+fn serverConfig() support.cfg.QuicConfig {
+    return .{
+        .alpn = &support.alpn,
+        .inline_server_cert_der = test_certs.server_cert_der,
+        .inline_server_priv_p256 = test_certs.server_key_der,
+        .enable_retry = false,
+    };
+}
+
+fn clientConfig() support.cfg.QuicConfig {
+    // Identity is not the subject; tests/test_peer_authentication.zig covers it.
+    return .{ .alpn = &support.alpn, .allow_insecure = true };
+}
+
+fn finishHandshake(pair: *support.Pair) !void {
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (nowMs() < deadline) {
+        try pair.poll();
+        if (pair.accepted != null and pair.conn.handshake_done_seen) return;
+    }
+    return error.HandshakeTimeout;
+}
+
+/// Run the endpoint's sweep as if `ms` had passed, then let poll take the
+/// closed connections out of the tables.
+fn sweepAfter(ep: *Endpoint, ms: i64) !void {
+    hooks.sweepConnections(ep, (nowMs() + ms) * std.time.ns_per_ms);
+    _ = try ep.pollWithStats(0);
+}
+
+/// Replace the measured RTT, which reaches seconds on a busy host and then
+/// extends the idle timeout (three PTOs). Any later ACK measures it again.
+fn pinRtt(conn: *Connection, rtt_ms: u64) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
+    conn.rec.rtt.smoothed_rtt_ns = rtt_ms * std.time.ns_per_ms;
+    conn.rec.rtt.rttvar_ns = 0;
+}
+
+/// Neither the endpoint's tables nor its timers refer to a connection.
+fn expectEmpty(ep: *Endpoint) !void {
+    try testing.expectEqual(@as(usize, 0), ep.conns.count());
+    try testing.expectEqual(@as(usize, 0), ep.accepted.items.len);
+    try testing.expectEqual(@as(usize, 0), ep.retired.items.len);
+    try testing.expectEqual(@as(usize, 0), ep.unowned_retired);
+    try testing.expectEqual(@as(u32, 0), ep.half_open_count.load(.acquire));
+    for (ep.timers.items) |t| try testing.expect(t.conn == null);
+    for (ep.short_header_route_cache) |slot| try testing.expect(slot.conn == null);
+    for ([_]usize{ ep.pto_dirty_set.count(), ep.closed_conn_set.count(), ep.pending_hs_send_set.count() }) |n|
+        try testing.expectEqual(@as(usize, 0), n);
+}
+
+fn connectTo(client: *Endpoint, server: *Endpoint) !*Connection {
+    var buf: [32]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{api.getPort(server)});
+    return api.connect(client, addr, support.server_name);
+}
+
+/// Poll the server until it has `count` connections (two table entries each).
+fn awaitConns(server: *Endpoint, count: usize) !void {
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (server.conns.count() < 2 * count) {
+        if (nowMs() > deadline) return error.NoServerConnection;
+        _ = try server.pollWithStats(1);
+    }
+}
+
+fn dropCaptures(ep: *Endpoint) usize {
+    var n: usize = 0;
+    while (ep.capturePop()) |sent| : (n += 1) testing.allocator.free(sent.bytes);
+    return n;
+}
+
+test "a server stops sending to a client that left without a close" {
+    try support.skipUnsupported();
+    const idle_ms = 500;
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    pair.server_cfg.max_idle_timeout_ms = idle_ms;
+    try pair.start();
+    defer pair.server.deinit();
+    {
+        defer pair.client.deinit();
+        try finishHandshake(&pair);
+    }
+    const server = pair.accepted.?;
+    pair.server.test_capture_enabled = true;
+    support.sendAppFrames(server, &.{0x01}); // PING: something to probe for
+
+    const left = nowMs();
+    var last_sent: i64 = 0;
+    var trace: std.ArrayList(u8) = .empty;
+    defer trace.deinit(testing.allocator);
+    // One sweep per second, and slack for a slow host.
+    const limit_ms = 8000;
+    while (nowMs() - left < limit_ms) {
+        _ = try pair.server.pollWithStats(20);
+        while (pair.server.capturePop()) |sent| {
+            defer testing.allocator.free(sent.bytes);
+            last_sent = nowMs() - left;
+            try trace.print(testing.allocator, " {d}ms:{d}B:{x:0>2}", .{ last_sent, sent.bytes.len, sent.bytes[0] & 0xc0 });
+        }
+    }
+    errdefer std.debug.print("sent after the client left:{s}\n", .{trace.items});
+    try testing.expect(server.closed);
+    try testing.expect(last_sent < limit_ms / 2);
+}
+
+const both = [_]bool{ false, true };
+
+test "a client that stops after its first Initial is closed and freed at the deadline" {
+    try support.skipUnsupported();
+    for (both) |deferred| {
+        var cfg = serverConfig();
+        cfg.defer_accept_until_stream = deferred;
+        var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
+        defer server.deinit();
+        {
+            const client_cfg = clientConfig();
+            var client = try Endpoint.init(testing.allocator, "127.0.0.1:0", &client_cfg);
+            defer client.deinit();
+            _ = try connectTo(&client, &server);
+            try awaitConns(&server, 1);
+        }
+        try testing.expectEqual(@as(u32, 1), server.half_open_count.load(.acquire));
+        try sweepAfter(&server, 8_000);
+        try testing.expectEqual(@as(usize, 2), server.conns.count());
+        try sweepAfter(&server, 11_000);
+        try testing.expectEqual(@as(usize, 0), server.conns.count());
+        try sweepAfter(&server, 60_000);
+        try expectEmpty(&server);
+    }
+}
+
+/// The time after which `ep` closes `conn`, which hears nothing, to 1 s.
+fn closesAfter(ep: *Endpoint, conn: *Connection, rtt_ms: u64) !?i64 {
+    var ms: i64 = 0;
+    while (ms <= 200_000) : (ms += 1000) {
+        pinRtt(conn, rtt_ms);
+        try sweepAfter(ep, ms);
+        if (conn.closed) return ms;
+    }
+    return null;
+}
+
+test "both roles apply the smaller non-zero idle timeout and at least three PTOs" {
+    try support.skipUnsupported();
+    const Case = struct { server: u32, client: u32, expect: ?i64, rtt_ms: u64 = 1 };
+    for ([_]Case{
+        .{ .server = 60_000, .client = 20_000, .expect = 20_000 },
+        .{ .server = 20_000, .client = 60_000, .expect = 20_000 },
+        .{ .server = 0, .client = 20_000, .expect = 20_000 },
+        .{ .server = 20_000, .client = 0, .expect = 20_000 },
+        .{ .server = 0, .client = 0, .expect = null },
+        .{ .server = 20_000, .client = 20_000, .expect = 60_000, .rtt_ms = 20_000 },
+    }) |case| {
+        var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+        pair.server_cfg.max_idle_timeout_ms = case.server;
+        pair.client_cfg.max_idle_timeout_ms = case.client;
+        try pair.start();
+        defer pair.stop();
+        try finishHandshake(&pair);
+        for ([_]*Endpoint{ &pair.server, &pair.client }, [_]*Connection{ pair.accepted.?, pair.conn }) |ep, conn| {
+            const got = try closesAfter(ep, conn, case.rtt_ms);
+            errdefer std.debug.print("server {d} client {d}: closed after {?d} ms\n", .{ case.server, case.client, got });
+            const expect = case.expect orelse {
+                try testing.expect(got == null);
+                continue;
+            };
+            // The sweep that finds it is the first one after the timeout. The
+            // handshake took some time too, on a slow host.
+            try testing.expect(got != null and got.? <= expect + 1000 and got.? >= expect - 5000);
+        }
+    }
+}
+
+test "a new packet in any number space restarts the idle timer, a replayed one does not" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    try pair.start();
+    defer pair.stop();
+    const conn = pair.conn;
+    inline for (.{ Connection.trackRecvPnInitial, Connection.trackRecvPnHandshake, Connection.trackRecvPnApp }) |track| {
+        conn.idle.start_ns.store(1, .monotonic);
+        track(conn, 1000);
+        try testing.expect(conn.idle.start_ns.load(.monotonic) > 1);
+        conn.idle.start_ns.store(1, .monotonic);
+        track(conn, 1000); // replayed
+        track(conn, 10); // too old to tell
+        try testing.expectEqual(@as(i64, 1), conn.idle.start_ns.load(.monotonic));
+        track(conn, 999); // reordered
+        try testing.expect(conn.idle.start_ns.load(.monotonic) > 1);
+    }
+}
+
+test "traffic keeps a connection beyond the idle timeout" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    pair.server_cfg.max_idle_timeout_ms = 1500;
+    try pair.start();
+    defer pair.stop();
+    try finishHandshake(&pair);
+    const start = nowMs();
+    while (nowMs() - start < 5000) {
+        support.sendAppFrames(pair.conn, &.{0x01});
+        const next = nowMs() + 100;
+        while (nowMs() < next) try pair.poll();
+    }
+    try testing.expect(!pair.conn.closed and !pair.accepted.?.closed);
+}
+
+test "the half-open limit leaves established connections alone" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    pair.server_cfg.max_half_open_connections = 2;
+    try pair.start();
+    defer pair.stop();
+    try finishHandshake(&pair);
+    const established = pair.accepted.?;
+    try testing.expectEqual(@as(u32, 0), pair.server.half_open_count.load(.acquire));
+
+    var others: [4]Endpoint = undefined;
+    var started: usize = 0;
+    defer for (others[0..started]) |*ep| ep.deinit();
+    const other_cfg = clientConfig();
+    for (&others) |*ep| {
+        ep.* = try Endpoint.init(testing.allocator, "127.0.0.1:0", &other_cfg);
+        started += 1;
+        _ = try connectTo(ep, &pair.server);
+    }
+    try awaitConns(&pair.server, 3);
+    for (0..50) |_| _ = try pair.server.pollWithStats(1);
+    try testing.expectEqual(@as(u32, 2), pair.server.half_open_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 6), pair.server.conns.count());
+
+    // The deadline makes room again; the established connection stays.
+    try sweepAfter(&pair.server, 11_000);
+    try sweepAfter(&pair.server, 20_000);
+    try testing.expectEqual(@as(u32, 0), pair.server.half_open_count.load(.acquire));
+    try testing.expect(!established.closed);
+    _ = try connectTo(&others[0], &pair.server);
+    try awaitConns(&pair.server, 2);
+}
+
+test "only a verified Finished closes older connections from the same address" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    pair.server_cfg.dead_conn_reap_ms = 60_000;
+    try pair.start();
+    defer pair.stop();
+    try finishHandshake(&pair);
+    const old = pair.accepted.?;
+    try sweepAfter(&pair.server, 0);
+
+    // The same socket, so the same source address, which a third party could
+    // spoof. The server answers, but nobody completes the handshake.
+    const second = try connectTo(&pair.client, &pair.server);
+    try awaitConns(&pair.server, 2);
+    const new = pair.server.popAccepted() orelse return error.NoServerConnection;
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    // The ClientHello can take more than one datagram.
+    while (new.hs_tx_keys == null and nowMs() < deadline) _ = try pair.server.pollWithStats(1);
+    try testing.expect(new.hs_tx_keys != null and !new.peer_finished_verified);
+    try sweepAfter(&pair.server, 0);
+    try testing.expect(!old.closed and !new.closed);
+
+    // Nor do 1-RTT keys prove who the peer is. TLS installs them between the
+    // check of the Finished MAC and the check of the peer's certificate, too
+    // short a time to stop in from here, so borrow a set.
+    new.app_rx_keys = old.app_rx_keys;
+    try sweepAfter(&pair.server, 0);
+    new.app_rx_keys = null;
+    try testing.expect(!old.closed and !new.closed);
+
+    while (!(second.handshake_done_seen and new.peer_finished_verified) and nowMs() < deadline) try pair.poll();
+    try testing.expect(new.peer_finished_verified);
+    try sweepAfter(&pair.server, 0);
+    try testing.expect(old.closed and !new.closed);
+}
+
+test "dead_conn_reap_ms still closes a silent peer with a CONNECTION_CLOSE" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    pair.server_cfg.max_idle_timeout_ms = 300_000;
+    pair.server_cfg.dead_conn_reap_ms = 10_000;
+    pair.client_cfg.max_idle_timeout_ms = 300_000;
+    try pair.start();
+    defer pair.stop();
+    try finishHandshake(&pair);
+    const server = pair.accepted.?;
+    try sweepAfter(&pair.server, 5_000);
+    try testing.expect(!server.closed);
+    pair.server.test_capture_enabled = true;
+    hooks.sweepConnections(&pair.server, (nowMs() + 11_000) * std.time.ns_per_ms);
+    try testing.expect(server.closed);
+    try testing.expectEqual(@as(?u64, 0), try support.sentAppCloseCode(&pair.server, server));
+}
+
+/// An Initial packet that opens a connection and then breaks it.
+fn malformedInitial(n: u64) ![]u8 {
+    var dcid: [8]u8 = undefined;
+    std.mem.writeInt(u64, &dcid, n, .big);
+    const keys = ks.deriveKeyIvHp(ks.deriveClientServerInitial(ks.deriveInitialSecret(false, &dcid)).client);
+    const payload = [_]u8{0x3f} ++ [_]u8{0} ** 1199; // an unknown frame type
+    return packet.encodeInitialProtected(testing.allocator, packet.QUIC_V1, &dcid, &.{ 1, 2, 3, 4 }, &.{}, 0, 2, &payload, .{ .key = keys.key, .iv = keys.iv, .hp = keys.hp });
+}
+
+test "closed connections count towards max_connections until they are freed" {
+    try support.skipUnsupported();
+    var cfg = serverConfig();
+    cfg.defer_accept_until_stream = true;
+    cfg.max_connections = 4;
+    var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
+    defer server.deinit();
+    const peer = @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 9);
+    for (0..100) |i| {
+        const initial = try malformedInitial(i);
+        defer testing.allocator.free(initial);
+        server.testInject(peer, initial);
+        _ = try server.pollWithStats(0);
+        try testing.expect(server.conns.count() / 2 + server.retired.items.len <= 4);
+    }
+    try testing.expectEqual(@as(usize, 4), server.retired.items.len);
+    try sweepAfter(&server, 60_000);
+    try expectEmpty(&server);
+}
+
+test "10,000 failed connections leave no memory behind" {
+    try support.skipUnsupported();
+    const cycles = 2500; // for each of the four combinations
+    const peer = @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 9);
+    for (both) |deferred| for (both) |accept| {
+        var counting = testing.FailingAllocator.init(testing.allocator, .{});
+        var cfg = serverConfig();
+        cfg.defer_accept_until_stream = deferred;
+        var server = try Endpoint.init(counting.allocator(), "127.0.0.1:0", &cfg);
+        defer server.deinit();
+        var early: usize = 0;
+        for (0..cycles) |i| {
+            const initial = try malformedInitial(i);
+            defer testing.allocator.free(initial);
+            server.testInject(peer, initial);
+            // Without a stream, a deferring server has nothing to accept.
+            const accepted = if (accept) server.popAccepted() else null;
+            try testing.expectEqual(accept and !deferred, accepted != null);
+            _ = try server.pollWithStats(0);
+            if (accepted) |conn| {
+                try testing.expect(conn.closed);
+                api.destroy(&server, conn);
+            }
+            if (i % 50 != 49) continue;
+            try sweepAfter(&server, 60_000);
+            const live = counting.allocated_bytes - counting.freed_bytes;
+            if (early == 0) early = live;
+            try testing.expect(live <= 2 * early);
+        }
+        try sweepAfter(&server, 60_000);
+        try expectEmpty(&server);
+    };
+}
+
+/// How an established connection ends.
+const End = enum { closed_by_client, idle };
+
+fn openStreamAndWait(pair: *support.Pair) !void {
+    const id = try api.openStream(pair.conn, true);
+    try testing.expectEqual(@as(usize, 2), try api.writeStream(pair.conn, id, "hi", true));
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (pair.server.accepted.items.len == 0) {
+        if (nowMs() > deadline) return error.NotAccepted;
+        _ = try pair.client.pollWithStats(1);
+        _ = try pair.server.pollWithStats(1);
+    }
+}
+
+test "an established connection is freed whether or not the application accepted it" {
+    try support.skipUnsupported();
+    for (both) |deferred| for (both) |accept| for ([_]End{ .closed_by_client, .idle }) |end| {
+        var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+        pair.server_cfg.defer_accept_until_stream = deferred;
+        try pair.start();
+        defer pair.server.deinit();
+        const conn = conn: {
+            defer pair.client.deinit();
+            const deadline = nowMs() + support.exchange_timeout_ms;
+            while (!pair.conn.handshake_done_seen) {
+                if (nowMs() > deadline) return error.HandshakeTimeout;
+                _ = try pair.server.pollWithStats(1);
+                _ = try pair.client.pollWithStats(1);
+            }
+            if (deferred) try openStreamAndWait(&pair);
+            const got = if (accept) pair.server.popAccepted() orelse return error.NotAccepted else null;
+            if (end == .closed_by_client) {
+                try api.close(pair.conn, 0, "");
+                while (pair.server.conns.count() > 0) {
+                    if (nowMs() > deadline) return error.NotClosed;
+                    _ = try pair.server.pollWithStats(1);
+                }
+            }
+            break :conn got;
+        };
+        if (end == .idle) {
+            var it = pair.server.conns.valueIterator();
+            while (it.next()) |c| pinRtt(c.*, 1);
+            try sweepAfter(&pair.server, 40_000);
+        }
+        try testing.expectEqual(@as(usize, 0), pair.server.conns.count());
+        try testing.expectEqual(@as(usize, 1), pair.server.retired.items.len);
+        // A connection that is not accepted yet can still be, for a while.
+        try testing.expectEqual(@as(usize, if (accept) 0 else 1), pair.server.accepted.items.len);
+        try sweepAfter(&pair.server, 100_000);
+        if (conn) |c| {
+            // The application's pointer stays valid until it gives it back.
+            try testing.expect(api.isDrained(c));
+            try testing.expectEqual(@as(usize, 1), pair.server.retired.items.len);
+            api.destroy(&pair.server, c);
+        }
+        try expectEmpty(&pair.server);
+    };
+}
+
+test "a client whose server is gone stops probing and reports a handshake timeout" {
+    try support.skipUnsupported();
+    const server_cfg = serverConfig();
+    var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &server_cfg);
+    defer server.deinit(); // it is never polled
+    const client_cfg = clientConfig();
+    var client = try Endpoint.init(testing.allocator, "127.0.0.1:0", &client_cfg);
+    defer client.deinit();
+    const conn = try connectTo(&client, &server);
+    try sweepAfter(&client, 8_000);
+    try testing.expect(!conn.closed);
+    try sweepAfter(&client, 11_000);
+    try testing.expect(conn.closed);
+    try testing.expectEqual(@as(?anyerror, error.HandshakeTimeout), conn.last_handshake_error);
+    client.test_capture_enabled = true;
+    client.forceExpireAllTimers();
+    for (0..20) |_| _ = try client.pollWithStats(5);
+    try testing.expectEqual(@as(usize, 0), dropCaptures(&client));
+    api.destroy(&client, conn);
+    try expectEmpty(&client);
+}
+
+test "QuicClient reports the endpoint's handshake timeout with the default configuration" {
+    try support.skipUnsupported();
+    const server_cfg = serverConfig();
+    var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &server_cfg);
+    defer server.deinit(); // it is never polled
+    var client = transport.QuicClient.init(testing.allocator);
+    defer client.deinit();
+    try client.connectInsecure("127.0.0.1", api.getPort(&server), true);
+    const start = nowMs();
+    try testing.expectError(error.HandshakeError, client.waitForHandshake(60));
+    try testing.expect(nowMs() - start < 40_000);
+}
+
+test "a keep-alive holds a quiet connection open, but not one whose peer is gone" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    pair.server_cfg.keep_alive_interval_ms = 60_000; // more than half the timeout
+    try pair.start();
+    defer pair.server.deinit();
+    const server = server: {
+        defer pair.client.deinit();
+        try finishHandshake(&pair);
+        const server = pair.accepted.?;
+        const settle = nowMs() + 300;
+        while (nowMs() < settle) try pair.poll();
+        try testing.expect(!server.idle.sent_since_rx.load(.acquire));
+        const heard = server.idle.last_rx_ns.load(.acquire);
+
+        hooks.sweepConnections(&pair.server, (nowMs() + 16_000) * std.time.ns_per_ms);
+        try testing.expect(server.idle.sent_since_rx.load(.acquire));
+        const deadline = nowMs() + support.exchange_timeout_ms;
+        while (server.idle.last_rx_ns.load(.acquire) == heard) {
+            if (nowMs() > deadline) return error.NoAnswer;
+            try pair.poll();
+        }
+        break :server server;
+    };
+    // The client is gone. One more PING, and then the timeout.
+    pair.server.test_capture_enabled = true;
+    const now = nowMs();
+    for ([_]i64{ 16_000, 18_000, 24_000 }) |ms| {
+        hooks.sweepConnections(&pair.server, (now + ms) * std.time.ns_per_ms);
+        try testing.expect(!server.closed);
+    }
+    try testing.expectEqual(@as(usize, 1), dropCaptures(&pair.server));
+    pinRtt(server, 1);
+    hooks.sweepConnections(&pair.server, (now + 35_000) * std.time.ns_per_ms);
+    try testing.expect(server.closed);
+    try testing.expectEqual(@as(usize, 0), dropCaptures(&pair.server));
+}
+
+test "a long poll wakes up to expire connections" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    pair.server_cfg.max_idle_timeout_ms = 1000;
+    try pair.start();
+    defer pair.stop();
+    try finishHandshake(&pair);
+    const start = nowMs();
+    for (0..20) |_| {
+        if (pair.accepted.?.closed) break;
+        _ = try pair.server.pollWithStats(60_000);
+    }
+    try testing.expect(pair.accepted.?.closed);
+    try testing.expect(nowMs() - start < 50_000);
+}

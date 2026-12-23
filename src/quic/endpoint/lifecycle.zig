@@ -11,8 +11,8 @@
 //!
 //! RFC References:
 //! - RFC 9000 §10: Connection Termination
-//! - RFC 9000 §10.2: Idle Timeout
-//! - RFC 9000 §10.3: Immediate Close
+//! - RFC 9000 §10.1: Idle Timeout
+//! - RFC 9000 §10.2: Immediate Close
 //! - RFC 9000 §5.1: Connection ID Management
 //!
 //! Phase 10: Extract connection lifecycle management from endpoint.zig
@@ -21,6 +21,7 @@ const std = @import("std");
 const logger = @import("quic_logger");
 const conn_mod = @import("quic_conn");
 const types = @import("types");
+const idle_mod = conn_mod.idle_mod;
 
 // Use canonical Timer from types.zig (endpoint/types.zig)
 const Timer = types.Timer;
@@ -98,21 +99,19 @@ fn hashSockaddr(storage: *const std.posix.sockaddr.storage, len: std.posix.sockl
 }
 
 // =============================================================================
-// Dead-connection reaping (RFC 9000 §10.1/§10.2) -- k8s pod-churn recovery
+// Connection expiry (RFC 9000 §10.1) and dead-connection reaping
 // =============================================================================
 //
-// ROOT CAUSE (iter-3): the server endpoint never reaped a connection whose peer
-// silently vanished (a killed/rescheduled pod). `connection/idle.zig` implements
-// a full RFC 9000 §10.1 idle timer but it was never wired, and
-// `closeStaleConnectionsForPeer` (below) was never invoked. A dead pod's
-// connection therefore lingered in `endpoint.conns` forever (the ~12-minute
-// `proto_reader stall` symptom), and accumulated stale state blocked/starved the
-// replacement pod's fresh handshake -> repeating `HandshakeError`.
+// One sweep per second applies three limits, see `expiryOf`:
 //
-// The reaper is OPT-IN (`QuicConfig.dead_conn_reap_ms > 0`, default 0 = off) so
-// non-cluster endpoints (e.g. the long-idle client-facing server) are unaffected.
-// geode's raft transport opts in: raft peers exchange heartbeats every ~50ms, so
-// a connection silent for tens of seconds is provably dead, never merely quiet.
+// - The handshake deadline (`handshake_timeout_ms`), for half-open connections.
+// - The idle timeout that both endpoints advertise (`max_idle_timeout_ms`). The
+//   peer knows it and can keep a quiet connection alive (RFC 9000 §10.1.2).
+// - `dead_conn_reap_ms`, OPT-IN (default 0 = off) and not advertised: only for
+//   endpoints whose peers are never quiet. geode's raft transport opts in: raft
+//   peers exchange heartbeats every ~50ms, so a connection silent for tens of
+//   seconds is provably dead (a killed/rescheduled pod), never merely quiet.
+//   Such a connection used to starve the replacement pod's fresh handshake.
 
 /// True iff two connections terminate at the SAME peer transport address
 /// (sockaddr hash equality). Excluding self is the CALLER's responsibility --
@@ -134,13 +133,44 @@ pub fn samePeerConn(a: *const conn_mod.Connection, b: *const conn_mod.Connection
 ///
 /// RX-ONLY by design: this never resets on our own sends, so a leader that keeps
 /// blindly retransmitting AppendEntries to a vanished follower still reaps the
-/// dead connection (the RFC idle timer's reset-on-send is exactly what let the
-/// stale connection live forever).
+/// dead connection.
 pub fn shouldReapIdleConnection(last_rx_ns: i128, now_ns: i128, reap_ms: u64) bool {
     if (reap_ms == 0) return false;
     if (last_rx_ns == 0) return false;
     const budget_ns: i128 = @as(i128, @intCast(reap_ms)) * std.time.ns_per_ms;
     return (now_ns - last_rx_ns) > budget_ns;
+}
+
+pub const Limits = struct {
+    handshake_timeout_ms: u64,
+    idle_timeout_ms: u64,
+    dead_conn_reap_ms: u64,
+    keep_alive_interval_ms: u64,
+};
+
+pub const Expiry = enum { keep, send_keep_alive, handshake_timeout, idle_timeout, dead_peer };
+
+/// What the sweep has to do with `c` at `now_ns` (clock of `idle_mod.nowNs`).
+/// `pto_ns` is the PTO without backoff: with it, a connection whose probes
+/// stay unanswered would raise its own limit as fast as the time passes.
+pub fn expiryOf(c: *const conn_mod.Connection, limits: Limits, pto_ns: u64, now_ns: i64) Expiry {
+    const ms = std.time.ns_per_ms;
+    const t = &c.idle;
+    const established = c.peer_finished_verified;
+    if (!established and limits.handshake_timeout_ms != 0 and
+        idle_mod.exceeded(t.created_ns, now_ns, limits.handshake_timeout_ms *| ms)) return .handshake_timeout;
+    if (established and shouldReapIdleConnection(t.last_rx_ns.load(.monotonic), now_ns, limits.dead_conn_reap_ms)) return .dead_peer;
+
+    const start_ns = t.start_ns.load(.monotonic);
+    const timeout_ns = idle_mod.effectiveTimeoutMs(limits.idle_timeout_ms, t.peer_timeout_ms.load(.monotonic)) *| ms;
+    if (timeout_ns != 0 and
+        idle_mod.exceeded(start_ns, now_ns, @max(timeout_ns, idle_mod.min_ptos *| pto_ns))) return .idle_timeout;
+
+    // One PING per receive: a peer that does not answer is not kept alive.
+    if (!established or limits.keep_alive_interval_ms == 0 or t.sent_since_rx.load(.acquire)) return .keep;
+    const interval_ns = limits.keep_alive_interval_ms *| ms;
+    const quiet_ns = if (timeout_ns == 0) interval_ns else @min(interval_ns, timeout_ns / 2);
+    return if (idle_mod.exceeded(start_ns, now_ns, quiet_ns)) .send_keep_alive else .keep;
 }
 
 // =============================================================================
@@ -156,15 +186,14 @@ pub fn shouldReapIdleConnection(last_rx_ns: i128, now_ns: i128, reap_ms: u64) bo
 ///
 /// This function:
 /// 1. Identifies all connections from the same peer (by sockaddr hash)
-/// 2. Excludes the new connection being established
+/// 2. Excludes the new connection and any that is younger
 /// 3. Sends CONNECTION_CLOSE to stale connections
 /// 4. Marks them as closed for pruning
 ///
-/// Note: Only runs after handshake completion (app_rx_keys != null) to avoid
-/// closing connections prematurely during handshake.
+/// Note: Only runs once the peer's Finished is verified. The 1-RTT keys do not
+/// show that: TLS installs them before the peer's identity is checked.
 pub fn closeStaleConnectionsForPeer(ctx: *LifecycleContext, new_conn: *conn_mod.Connection) void {
-    // Only run after handshake complete to avoid premature closure
-    if (new_conn.app_rx_keys == null) return;
+    if (!new_conn.peer_finished_verified) return;
 
     const peer_hash = hashSockaddr(&new_conn.peer.storage, new_conn.peer.len);
 
@@ -176,7 +205,8 @@ pub fn closeStaleConnectionsForPeer(ctx: *LifecycleContext, new_conn: *conn_mod.
     var it = ctx.conns.iterator();
     while (it.next()) |e| {
         const c = e.value_ptr.*;
-        if (c == new_conn) continue; // Skip the new connection
+        if (c == new_conn or c.closed) continue; // Skip the new connection
+        if (c.idle.created_ns > new_conn.idle.created_ns) continue;
 
         const c_peer_hash = hashSockaddr(&c.peer.storage, c.peer.len);
         if (c_peer_hash != peer_hash) continue;
