@@ -953,6 +953,7 @@ fn answerInitials(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Conn
     // sample: its first application PTO then used the 333 ms initial RTT,
     // about 1 s (RFC 9002 §5.1, §6.2.2; RFC 9000 §13.2.1 asks for the
     // acknowledgement to be sent promptly). SONNY-6522, NEWGAP-11.
+    const asked = conn.initial_ack_owed;
     sendOwedInitialAck(ctx, peer, conn, version);
     if (conn.role != .Server) return;
 
@@ -963,6 +964,10 @@ fn answerInitials(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Conn
         .send_fn = ctx.send_fn,
         .cfg = ctx.cfg,
     };
+    // A client that still asks in Initial packets, and has not acknowledged
+    // ServerHello, probably lost it. It cannot read the rest of the flight
+    // without it, so ServerHello gets the new credit first (RFC 9002 §6.2.3).
+    if (asked and conn.amplification_blocked.load(.acquire) and !conn.handshakeProbeBlocked()) conn.repeatServerHello();
     if (conn.initial_flight_owed) {
         conn.initial_flight_owed = false;
         conn.amplification_blocked.store(false, .release);

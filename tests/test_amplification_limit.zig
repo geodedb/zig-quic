@@ -32,6 +32,8 @@ const Meter = struct {
     sent: usize = 0,
     datagrams: usize = 0,
     smallest: usize = std.math.maxInt(usize),
+    /// Full datagrams that begin with an Initial packet. An ACK is smaller.
+    hellos: usize = 0,
     /// Datagrams sent beyond three times the bytes received.
     excess: usize = 0,
     /// A Handshake packet arrived, which validates the client's address.
@@ -78,6 +80,7 @@ const Meter = struct {
         self.datagrams += 1;
         self.sent += data.len;
         self.smallest = @min(self.smallest, data.len);
+        if (data.len >= 1200 and data[0] & 0xf0 == 0xc0) self.hellos += 1;
         if (!self.validated and self.sent > 3 * self.received) self.excess += 1;
         if (self.drop == index) return data.len;
         return self.inner.send(peer, data);
@@ -273,6 +276,29 @@ test "every client datagram brings credit for more of the flight" {
     try testing.expectEqual(@as(usize, 0), r.server.excess);
     try testing.expectEqual(r.server.sent, s.bytes_tx_unvalidated);
     c.pn_initial_tx = 200;
+    try r.complete();
+    try testing.expectEqual(@as(usize, 0), r.server.excess);
+}
+
+test "new credit goes to a lost ServerHello before the rest of the flight" {
+    try support.skipUnsupported();
+    const id = try wide(names_15k);
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(&id, .{ .server = 1 });
+    defer r.stop();
+    const s = try r.accept();
+    try testing.expectEqual(@as(usize, 1), r.server.hellos);
+    // Without ServerHello the client cannot read a Handshake packet. It sends
+    // Initial packets that ask for an answer and do not acknowledge it.
+    var datagram: std.ArrayList(u8) = .empty;
+    defer datagram.deinit(a);
+    try appendPing(&datagram, r.pair.conn, initialKeys(r.pair.conn, .client), 100, 1200);
+    r.inject(datagram.items);
+    try testing.expectEqual(@as(usize, 2), r.server.hellos);
+    try testing.expect(!s.address_validated);
+    try testing.expectEqual(@as(usize, 0), r.server.excess);
+    r.pair.conn.pn_initial_tx = 200;
     try r.complete();
     try testing.expectEqual(@as(usize, 0), r.server.excess);
 }

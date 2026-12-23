@@ -285,6 +285,12 @@ pub fn bind(comptime Connection: type) type {
             return count;
         }
 
+        /// Server: send unacknowledged ServerHello bytes again, in one datagram.
+        /// Nothing goes out when all are acknowledged.
+        pub fn repeatServerHello(self: *Connection) void {
+            _ = sendMissing(self, .Initial, false, 1);
+        }
+
         fn destination(self: *const Connection, space: Space) []const u8 {
             const cid = if (space == .Initial and self.role == .Client) &self.peer_initial_dcid else &self.peer_initial_scid;
             return cid.bytes[0..cid.len];

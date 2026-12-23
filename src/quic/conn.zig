@@ -2384,6 +2384,7 @@ pub const Connection = struct {
     pub const noteCryptoSent = methods_crypto.noteCryptoSent;
     pub const adoptFlight = methods_crypto.adoptFlight;
     pub const unsentCrypto = methods_crypto.unsentCrypto;
+    pub const repeatServerHello = methods_crypto.repeatServerHello;
     pub const hasUnsentFlight = methods_crypto.hasUnsentFlight;
     pub const notePendingInitialSent = methods_crypto.notePendingInitialSent;
     pub const onAckCrypto = methods_crypto.onAckCrypto;
