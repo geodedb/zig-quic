@@ -502,7 +502,7 @@ pub const Connection = struct {
     // completes the handshake sends 1-RTT packets under connection.mu while
     // TLS holds tls_context_mu (SONNY-6654), so nothing that holds
     // connection.mu may wait for tls_context_mu or endpoint_rx_serial_mu
-    // (the Initial/Handshake PTO timer only tries the latter).
+    // (the timers of the handshake only try the latter).
     mu: std.Io.Mutex = std.Io.Mutex.init,
     /// Endpoint threads waiting in `lockForEndpoint` (SONNY-6673).
     mu_endpoint_waiters: std.atomic.Value(u32) = .init(0),
@@ -773,8 +773,16 @@ pub const Connection = struct {
     rtt_app: recovery.RttState = .{},
     // PTO state
     timer_granularity_ns: u64 = std.time.ns_per_ms,
+    // The fields of the Initial and Handshake timers change under
+    // endpoint_rx_serial_mu, as the keys and the credit that decide about them.
     pto_initial_active: bool = false,
     pto_handshake_active: bool = false,
+    /// The timer expired while another thread held endpoint_rx_serial_mu.
+    pto_initial_missed: std.atomic.Value(bool) = .init(false),
+    pto_handshake_missed: std.atomic.Value(bool) = .init(false),
+    /// The keys and the recovery state of both handshake spaces are gone for
+    /// good: their timers need no further look, and no endpoint_rx_serial_mu.
+    handshake_spaces_discarded: std.atomic.Value(bool) = .init(false),
     pto_app_active: bool = false,
     /// Dirty bit for event-driven PTO arming. Set by packet send/ACK/timer
     /// progress so the endpoint poll loop can skip clean connections.
@@ -1381,6 +1389,9 @@ pub const Connection = struct {
         // Initialize PTO state deterministically
         self.pto_initial_active = false;
         self.pto_handshake_active = false;
+        self.pto_initial_missed = .init(false);
+        self.pto_handshake_missed = .init(false);
+        self.handshake_spaces_discarded = .init(false);
         self.pto_app_active = false;
         self.pto_dirty = std.atomic.Value(bool).init(true);
         self.pto_initial_id = 0;
@@ -2592,7 +2603,7 @@ pub const Connection = struct {
     pub const cancelPtoApp = methods_b.cancelPtoApp;
     pub const discardSpaceRecovery = methods_b.discardSpaceRecovery;
     pub const handshakePtoDue = methods_b.handshakePtoDue;
-    pub const computeAndMaybeArmLossTimer = methods_b.computeAndMaybeArmLossTimer;
+    pub const armRecoveryTimers = methods_b.armRecoveryTimers;
     pub const onLossTimerExpired = methods_b.onLossTimerExpired;
     pub const computeAndMaybeArmPto = methods_b.computeAndMaybeArmPto;
     pub const appPtoDue = methods_b.appPtoDue;

@@ -445,8 +445,8 @@ pub fn bind(comptime Connection: type) type {
             return !self.withinAmplification(datagram_size);
         }
 
-        /// When the PTO of the Initial or Handshake space expires. Connection.mu
-        /// is held as well.
+        /// When the PTO of the Initial or Handshake space expires. Caller holds
+        /// endpoint_rx_serial_mu.
         pub fn handshakePtoDeadlineNs(self: *Connection, space: Space, now_ns: u64) ?u64 {
             // RFC 9002 §6.2.2.1: no timer while the server may not send. The
             // next datagram from the client arms it again.

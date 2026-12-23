@@ -1502,7 +1502,8 @@ pub fn bind(comptime Connection: type) type {
         /// §4.9): drop that space's loss recovery state and stop its PTO
         /// (RFC 9002 §6.4). Without this its packets stayed in flight for
         /// ever, and the PTO backoff their probes raised (shared with the
-        /// application space) was never reset.
+        /// application space) was never reset. The caller has dropped the keys
+        /// and holds endpoint_rx_serial_mu.
         pub fn discardSpaceRecovery(self: *Connection, space: recovery.PacketNumberSpace) void {
             const released = self.rec.discardSpaceAndReportCredit(space);
             switch (space) {
@@ -1516,6 +1517,10 @@ pub fn bind(comptime Connection: type) type {
                 },
                 .Application => unreachable,
             }
+            // Not when the handshake completes: a client keeps its Finished,
+            // and the timer for it, until HANDSHAKE_DONE arrives.
+            if (space == .Handshake and self.initial_keys_dropped and self.hs_rx_keys == null and self.hs_tx_keys == null)
+                self.handshake_spaces_discarded.store(true, .release);
             self.markPtoDirty();
             if (released) wakeCreditWaiters(self);
         }
@@ -1529,22 +1534,29 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// As ptoDelayMs, but the Initial and Handshake spaces may also need a
-        /// probe with nothing in flight. That is decided from state which the
-        /// receive path changes under endpoint_rx_serial_mu. Never wait for it
-        /// here, where Connection.mu is held: try again on the next poll.
+        /// probe with nothing in flight. Caller holds endpoint_rx_serial_mu.
         fn handshakeDelayMs(self: *Connection, space: recovery.PacketNumberSpace) ?u32 {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            if (self.handshakeProbeBlocked()) return null; // see handshakePtoDeadlineNs
-            if (self.rec.ptoDeadlineNs(space) == null) {
-                if (!self.canSendCrypto(space)) return null;
-                if (!self.endpoint_rx_serial_mu.tryLock()) {
-                    self.markPtoDirty();
-                    return null;
-                }
-                defer self.endpoint_rx_serial_mu.unlock(io);
-                return deadlineDelayMs(self.handshakePtoDeadlineNs(space, nowNs()) orelse return null);
+            return deadlineDelayMs(self.handshakePtoDeadlineNs(space, nowNs()) orelse return null);
+        }
+
+        /// Arm the timers that `self` needs now. Caller holds Connection.mu.
+        ///
+        /// Until the handshake keys are gone, this is decided from state that
+        /// the receive path changes under endpoint_rx_serial_mu: keys, the
+        /// credit for an address that is not validated, the RTT, and the
+        /// timers of the discarded spaces. Never wait for that mutex here,
+        /// where Connection.mu is held: try again on the next poll.
+        pub fn armRecoveryTimers(self: *Connection, ep: anytype) void {
+            const in_handshake = !self.handshake_spaces_discarded.load(.acquire);
+            if (in_handshake and !self.endpoint_rx_serial_mu.tryLock()) return self.markPtoDirty();
+            defer if (in_handshake) self.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            self.armHandshakeSendTimer(ep);
+            if (computeAndMaybeArmLossTimer(self, ep, in_handshake)) return;
+            if (in_handshake) {
+                self.computeAndMaybeArmPtoInitial(ep);
+                self.computeAndMaybeArmPtoHandshake(ep);
             }
-            return ptoDelayMs(self, space);
+            self.computeAndMaybeArmPto(ep);
         }
 
         fn nowNs() u64 {
@@ -1552,10 +1564,11 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// Loss deadlines take priority over PTO (RFC 9002 A.8). Called with
-        /// Connection.mu held from the endpoint's dirty-connection pass.
+        /// Connection.mu held from the endpoint's dirty-connection pass, and
+        /// with endpoint_rx_serial_mu if `in_handshake`.
         /// Return true while a loss deadline exists, including allocation
         /// failure, so it cannot be misinterpreted as a PTO expiration.
-        pub fn computeAndMaybeArmLossTimer(self: *Connection, ep: anytype) bool {
+        fn computeAndMaybeArmLossTimer(self: *Connection, ep: anytype, in_handshake: bool) bool {
             const earliest = self.rec.earliestLossTime();
             if (earliest == null) {
                 if (self.loss_timer_id != 0) _ = ep.cancelTimer(self.loss_timer_id);
@@ -1566,14 +1579,16 @@ pub fn bind(comptime Connection: type) type {
 
             // Suspending PTO must preserve backoff. The public cancelPto*
             // helpers reset counters and therefore do not apply here.
-            if (self.pto_initial_id != 0) _ = ep.cancelTimer(self.pto_initial_id);
-            if (self.pto_handshake_id != 0) _ = ep.cancelTimer(self.pto_handshake_id);
+            if (in_handshake) {
+                if (self.pto_initial_id != 0) _ = ep.cancelTimer(self.pto_initial_id);
+                if (self.pto_handshake_id != 0) _ = ep.cancelTimer(self.pto_handshake_id);
+                self.pto_initial_active = false;
+                self.pto_handshake_active = false;
+                self.pto_initial_id = 0;
+                self.pto_handshake_id = 0;
+            }
             if (self.pto_app_id != 0) _ = ep.cancelTimer(self.pto_app_id);
-            self.pto_initial_active = false;
-            self.pto_handshake_active = false;
             self.pto_app_active = false;
-            self.pto_initial_id = 0;
-            self.pto_handshake_id = 0;
             self.pto_app_id = 0;
             if (self.loss_timer_id != 0 and self.loss_timer_deadline_ns == earliest) return true;
             if (self.loss_timer_id != 0) _ = ep.cancelTimer(self.loss_timer_id);
@@ -1711,8 +1726,10 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// Compute PTO for Initial space and arm timer if not active.
-        /// Recompute PTO for Initial space only and arm timer.
+        /// Recompute PTO for Initial space only and arm timer. Caller holds
+        /// endpoint_rx_serial_mu.
         pub fn computeAndMaybeArmPtoInitial(self: *Connection, ep: anytype) void {
+            if (self.pto_initial_missed.swap(false, .acq_rel)) self.pto_initial_active = false;
             // Fast path: skip syscall + computation if already armed or keys dropped
             if (self.pto_initial_active or self.initial_keys_dropped) return;
             const delay_ms = handshakeDelayMs(self, .Initial) orelse return;
@@ -1720,8 +1737,10 @@ pub fn bind(comptime Connection: type) type {
             self.pto_initial_id = ep.scheduleConnPto(self, .PtoInitial, delay_ms) catch 0;
         }
         /// Compute PTO for Handshake space and arm timer if not active.
-        /// Recompute PTO for Handshake space only and arm timer.
+        /// Recompute PTO for Handshake space only and arm timer. Caller holds
+        /// endpoint_rx_serial_mu.
         pub fn computeAndMaybeArmPtoHandshake(self: *Connection, ep: anytype) void {
+            if (self.pto_handshake_missed.swap(false, .acq_rel)) self.pto_handshake_active = false;
             // Fast path: skip syscall + computation if already armed or handshake keys gone
             if (self.closed or self.pto_handshake_active) return;
             // Skip if handshake TX keys are already dropped (connection is established)

@@ -239,8 +239,10 @@ fn maxInitialPacketsPerPollCycleForRole(role: EndpointRole) usize {
 // progressive without monopolizing the poll loop.
 const max_pending_hs_send_retries_per_poll_cycle: usize = udp_transport_mod.UdpBatchCap;
 
-/// The longest wait of a poll while handshake output waits for the next one.
-const pending_hs_send_wait_ms: i32 = 10;
+/// The longest wait of a poll while handshake output, or a connection whose
+/// timers are not armed yet, waits for the next one. Not 0: another thread may
+/// hold the mutex that they wait for.
+const pending_work_wait_ms: i32 = 10;
 
 // CANARY: REQ=REQ-QUIC-HC-090; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PtoDirtyPollBudget; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
 // ACK processing can mark hundreds of active connections PTO-dirty at once.
@@ -2230,9 +2232,10 @@ pub const Endpoint = struct {
             const now_ms: i64 = nowMsMonotonic();
             eff_timeout = self.nextTimeoutFromTimers(now_ms, timeout_ms);
             if (eff_timeout < 0) eff_timeout = -1;
-            // Output that waits for the socket has no timer.
-            if (self.pending_hs_send_count.load(.acquire) > 0 and
-                (eff_timeout < 0 or eff_timeout > pending_hs_send_wait_ms)) eff_timeout = pending_hs_send_wait_ms;
+            // Neither output that waits for the socket nor a connection that
+            // the last pass over the dirty ones left has a timer.
+            if ((self.pending_hs_send_count.load(.acquire) > 0 or self.pto_dirty_count.load(.acquire) > 0) and
+                (eff_timeout < 0 or eff_timeout > pending_work_wait_ms)) eff_timeout = pending_work_wait_ms;
         }
         eff_timeout = self.capTimeoutForSweep(eff_timeout);
 
@@ -2497,14 +2500,7 @@ pub const Endpoint = struct {
                     // so serialize dirty recompute with writeStream(), ACK
                     // handling, and PTO expiry on the connection mutex.
                     c.lockForEndpoint();
-                    if (!c.closed) {
-                        c.armHandshakeSendTimer(self);
-                        if (!c.computeAndMaybeArmLossTimer(self)) {
-                            c.computeAndMaybeArmPtoInitial(self);
-                            c.computeAndMaybeArmPtoHandshake(self);
-                            c.computeAndMaybeArmPto(self);
-                        }
-                    }
+                    if (!c.closed) c.armRecoveryTimers(self);
                     c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                 }
             }
@@ -3573,7 +3569,7 @@ pub const Endpoint = struct {
                     // connection mutex to keep burst-loss recovery deterministic.
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    if (c.closed or !c.pto_initial_active or c.pto_initial_id != t.id) continue;
+                    if (c.closed or c.handshake_spaces_discarded.load(.acquire)) continue;
                     // Initial and Handshake packets are numbered on the
                     // receive path under endpoint_rx_serial_mu, not
                     // Connection.mu: a probe sent while a receive worker
@@ -3581,15 +3577,16 @@ pub const Endpoint = struct {
                     // and AEAD nonce (SONNY-6654). Endpoint.mu is held here
                     // and the receive path takes it under the serial mutex,
                     // so do not wait: when the receive path has the
-                    // connection, re-arm for the next wake-up.
+                    // connection, re-arm for the next wake-up. If this timer
+                    // was replaced, there is one too many then, and its
+                    // expiry ends below.
                     if (!c.endpoint_rx_serial_mu.tryLock()) {
-                        if (c.pto_initial_active and c.pto_initial_id == t.id) {
-                            c.pto_initial_active = false;
-                            c.markPtoDirty();
-                        }
+                        c.pto_initial_missed.store(true, .release);
+                        c.markPtoDirty();
                         continue;
                     }
                     defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (!c.pto_initial_active or c.pto_initial_id != t.id) continue;
                     if (!self.forcing_timer_expiry and !c.handshakePtoDue(.Initial, @intCast(@max(0, nowNsMonotonic())))) {
                         // Early wake-up (NEWGAP-10): re-arm for the real deadline.
                         if (c.pto_initial_active and c.pto_initial_id == t.id) {
@@ -3604,17 +3601,16 @@ pub const Endpoint = struct {
                     if (!conns.isLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    if (c.closed or !c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
+                    if (c.closed or c.handshake_spaces_discarded.load(.acquire)) continue;
                     // Serialized with the receive path's Handshake packets
                     // without waiting, as the Initial probe above (SONNY-6654).
                     if (!c.endpoint_rx_serial_mu.tryLock()) {
-                        if (c.pto_handshake_active and c.pto_handshake_id == t.id) {
-                            c.pto_handshake_active = false;
-                            c.markPtoDirty();
-                        }
+                        c.pto_handshake_missed.store(true, .release);
+                        c.markPtoDirty();
                         continue;
                     }
                     defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    if (!c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
                     if (!self.forcing_timer_expiry and !c.handshakePtoDue(.Handshake, @intCast(@max(0, nowNsMonotonic())))) {
                         // Early wake-up (NEWGAP-10): re-arm for the real deadline.
                         if (c.pto_handshake_active and c.pto_handshake_id == t.id) {

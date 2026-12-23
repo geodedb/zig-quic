@@ -678,6 +678,10 @@ test "many partial ClientHellos neither wake the server nor delay a connection t
     // Each connection is listed under two connection IDs.
     try testing.expectEqual(@as(usize, 2 * count), ep.conns.count());
     try testing.expectEqual(@as(u32, 0), ep.pending_hs_send_count.load(.acquire));
+    // The first polls arm the timers of the new connections, 64 in each, and
+    // do not sleep while some are left.
+    try testing.expectEqual(@as(usize, 4), try shortPolls(&r, 4));
+    try testing.expectEqual(@as(u32, 0), ep.pto_dirty_count.load(.acquire));
     try testing.expectEqual(@as(usize, 0), try shortPolls(&r, 20));
 
     // One of them gets the rest while the socket is full.
