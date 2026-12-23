@@ -608,6 +608,86 @@ test "a side that has ended is not ended again by a teardown" {
     try testing.expect(limits.findSent(sent.items, .stop_sending, answered) != null);
 }
 
+test "data after a discard and a teardown is credited once" {
+    try skipUnsupported();
+    const Answer = enum { open, finished, reset };
+    for (std.enums.values(Answer)) |answer| {
+        errdefer std.debug.print("our sending side: {}\n", .{answer});
+        var pair: Pair = undefined;
+        try startPair(&pair);
+        defer pair.stop();
+        const server = pair.accepted.?;
+        const id = try pair.conn.openStream(true);
+        // The test writes the frames of the client, which must not answer.
+        pair.conn.stream_send_state = .DataSent;
+        try deliver(&pair, pair.conn, server, &.{ stream(id, 0, "abc", false), stream(id, 5, "fg", false) });
+        try testing.expectEqual(id, try server.acceptNewStream());
+
+        pair.server.test_capture_enabled = true;
+        switch (answer) {
+            .open => {},
+            .finished => _ = try server.writeStream(id, "x", true),
+            .reset => try server.resetStream(id, 7),
+        }
+        try server.discardStream(id);
+        try expectCredited(server, 7);
+        teardown(server, id);
+        teardown(server, id);
+        try expectCredited(server, 7);
+        var sent: std.ArrayList(limits.Sent) = .empty;
+        defer sent.deinit(testing.allocator);
+        try limits.takeSent(&pair.server, server, &sent);
+        // The peer hears of each end once, whoever ended it.
+        try testing.expectEqual(@as(usize, 1), countSent(sent.items, .stop_sending));
+        try testing.expectEqual(@as(usize, if (answer == .finished) 0 else 1), countSent(sent.items, .reset_stream));
+
+        // The gap, new data, all of it again, a new gap, and the end.
+        const steps = [_]struct { f: frame.Frame, total: u64 }{
+            .{ .f = stream(id, 3, "de", false), .total = 7 },
+            .{ .f = stream(id, 5, "fghi", false), .total = 9 },
+            .{ .f = stream(id, 0, "abcdefghi", false), .total = 9 },
+            .{ .f = stream(id, 12, "m", false), .total = 13 },
+            .{ .f = stream(id, 13, "n", true), .total = 14 },
+            .{ .f = stream(id, 9, "jkl", false), .total = 14 },
+        };
+        for (steps) |s| {
+            try deliver(&pair, pair.conn, server, &.{s.f});
+            try expectCredited(server, s.total);
+        }
+        try testing.expectEqual(@as(usize, 0), server.aborted_recv.count());
+        try testing.expectEqual(stream_limit + 1, server.local_max_streams_bidi);
+        try testing.expect(!server.closed);
+    }
+}
+
+/// `total` bytes count against the limit, and all of them came back.
+fn expectCredited(c: *const Connection, total: u64) !void {
+    try testing.expectEqual(total, c.conn_recv_highest_total);
+    try testing.expectEqual(total, c.conn_consumed_total);
+}
+
+fn countSent(sent: []const limits.Sent, kind: std.meta.Tag(frame.Frame)) usize {
+    var count: usize = 0;
+    for (sent) |item| count += @intFromBool(item.kind == kind);
+    return count;
+}
+
+test "a discarded stream that ends without data is released" {
+    try skipUnsupported();
+    var pair: Pair = undefined;
+    try startPair(&pair);
+    defer pair.stop();
+    const server = pair.accepted.?;
+    const id = try pair.conn.openStream(false);
+    // Opens the stream; there is nothing to offer yet.
+    try deliver(&pair, pair.conn, server, &.{stream(id, 0, "", false)});
+    try server.discardStream(id);
+    try deliver(&pair, pair.conn, server, &.{stream(id, 0, "", true)});
+    try testing.expect(server.isStreamRetired(id));
+    try testing.expect(!server.hasIncomingStreams());
+    try testing.expectEqual(stream_limit + 1, server.local_max_streams_uni);
+}
+
 test "a stream that the peer does not allow yet is ended once it does" {
     try skipUnsupported();
     var pair: Pair = undefined;
