@@ -788,7 +788,12 @@ pub const Endpoint = struct {
         // -Dfips=false (comptime-folded to nothing).
         crypto_backend.assertActive();
         try handshake_integration.checkInsecureAllowed(cfgp.allow_insecure);
-        try cfgp.checkTrustAnchors();
+
+        // Determine role from config: servers have TLS certificates configured.
+        // This replaces the previous port-number heuristic (checking :4433/:443)
+        // which was fragile and incorrect for non-standard ports.
+        const is_server = cfgp.cert_path != null or cfgp.inline_server_cert_der != null;
+        try cfgp.checkTrustAnchors(is_server);
 
         // Create UDP transport (handles socket creation, binding, configuration)
         // IMPORTANT: Must heap-allocate because Transport stores a pointer to it
@@ -801,10 +806,6 @@ pub const Endpoint = struct {
         // Convert to generic transport interface
         const transport = udp.asTransport();
 
-        // Determine role from config: servers have TLS certificates configured.
-        // This replaces the previous port-number heuristic (checking :4433/:443)
-        // which was fragile and incorrect for non-standard ports.
-        const is_server = cfgp.cert_path != null or cfgp.inline_server_cert_der != null;
         const endpoint_role = if (is_server) EndpointRole.Server else EndpointRole.Client;
 
         logger.debugPrint("Endpoint role determined as: {any}\n", .{endpoint_role});
@@ -873,7 +874,7 @@ pub const Endpoint = struct {
         // No-op under -Dfips=false.
         crypto_backend.assertActive();
         try handshake_integration.checkInsecureAllowed(cfgp.allow_insecure);
-        try cfgp.checkTrustAnchors();
+        try cfgp.checkTrustAnchors(endpoint_role == .Server);
 
         // Generate cryptographically random token secret if not provided in config.
         var generated_secret: [32]u8 = undefined;

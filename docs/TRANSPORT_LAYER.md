@@ -317,8 +317,8 @@ try client.connectEx("127.0.0.1", 8443, "certs/ca.crt", "certs/client.crt", "cer
 - Without `ca_path`, the process-wide trust store decides about client
   certificates. It trusts nothing unless the application has set it.
 
-The endpoint API (`src/quic/api.zig`) loads no files: `ca_path` in `QuicConfig`
-has no effect. Load the certificates yourself and set these fields:
+The endpoint API (`src/quic/api.zig`) does not load files; `QuicTransport` and
+`QuicClient.connectEx` do. Load the certificates yourself and set these fields:
 
 | Field | Side | Content |
 |-------|------|---------|
@@ -328,7 +328,9 @@ has no effect. Load the certificates yourself and set these fields:
 | `inline_client_priv_key` | Client | Its private key |
 
 Their memory must outlive the endpoint. An empty list of CAs is refused with
-`error.EmptyTrustAnchors`.
+`error.EmptyTrustAnchors`. A `ca_path` in `QuicConfig` without the list of that
+side is refused with `error.CaPathNotLoaded`, and on a server without
+`require_client_cert` with `error.CaPathWithoutRequireClientCert`.
 
 **Known limit with tls v0.1.32: two CAs with the same name.** This concerns CA
 files and inline lists alike. Of several CAs that have the issuer's name, only

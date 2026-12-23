@@ -72,11 +72,11 @@ pub const QuicConfig = struct {
     // the files at its own cert_path and key_path into the inline fields.
     cert_path: ?[]const u8 = null,
     key_path: ?[]const u8 = null,
-    /// Has no effect: this level loads no files. The caller has to load the
-    /// CAs into `inline_ca_chain_der` (client) or `inline_client_ca_der`
-    /// (server); with neither, the process-wide trust store decides.
-    /// QuicTransport and QuicClient.connectEx load them. Only
-    /// `require_client_cert` requires client certificates.
+    /// The endpoint does not load this file; QuicTransport and
+    /// QuicClient.connectEx do. Whoever sets it here also has to load the CAs
+    /// into `inline_ca_chain_der` (client) or `inline_client_ca_der` (server),
+    /// else the endpoint fails with error.CaPathNotLoaded. A server also needs
+    /// `require_client_cert`, else error.CaPathWithoutRequireClientCert.
     ca_path: ?[]const u8 = null,
     /// Controls TLS certificate validation only. When true, self-signed and
     /// expired certificates are accepted. Does NOT affect Retry integrity
@@ -121,7 +121,7 @@ pub const QuicConfig = struct {
     // Client trust anchors: DER-encoded CA certificate chain (RFC 9001 §4.4, RFC 5280 §6.1).
     // When set, the client adds these to its trust store AND completes a leaf-only
     // server chain with them before path validation. The caller has to load them
-    // (geode's cluster TLS does); `ca_path` is not read. null leaves only the
+    // (geode's cluster TLS does); the endpoint does not read `ca_path`. null leaves only the
     // process-wide trust store, which trusts nothing unless the application sets it.
     // An empty list is refused with error.EmptyTrustAnchors.
     // Known limit with tls v0.1.32, here and in inline_client_ca_der: of several
@@ -149,11 +149,19 @@ pub const QuicConfig = struct {
     // for testing or when the application layer handles replay protection.
     zero_rtt_anti_replay: bool = true,
 
-    /// Refuse an empty list of trust anchors. TLS treats it like none, so
-    /// that "trust nobody" would become "ask the process-wide trust store".
-    pub fn checkTrustAnchors(self: *const QuicConfig) error{EmptyTrustAnchors}!void {
+    pub const TrustAnchorError = error{ EmptyTrustAnchors, CaPathNotLoaded, CaPathWithoutRequireClientCert };
+
+    /// Refuse settings with which the process-wide trust store would decide
+    /// although the caller named CAs: an empty list, which TLS treats like
+    /// none, and a `ca_path` without the list of this role. Like QuicTransport,
+    /// refuse a server's `ca_path` if clients would not be authenticated.
+    pub fn checkTrustAnchors(self: *const QuicConfig, is_server: bool) TrustAnchorError!void {
         for ([_]?[]const []const u8{ self.inline_ca_chain_der, self.inline_client_ca_der }) |list| {
             if (list) |ders| if (ders.len == 0) return error.EmptyTrustAnchors;
         }
+        if (self.ca_path == null) return;
+        if (is_server and !self.require_client_cert) return error.CaPathWithoutRequireClientCert;
+        const own = if (is_server) self.inline_client_ca_der else self.inline_ca_chain_der;
+        if (own == null) return error.CaPathNotLoaded;
     }
 };

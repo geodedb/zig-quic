@@ -290,3 +290,42 @@ test "an endpoint refuses an empty list of trust anchors" {
         }
     }
 }
+
+/// `init` picks the role from the certificate, `initWithTransport` is told it.
+fn initEndpoint(config: *const QuicConfig, role: ?endpoint_mod.EndpointRole) !void {
+    var ep = try endpoint_mod.Endpoint.init(a, "127.0.0.1:0", if (role == null) config else &.{ .alpn = &alpn });
+    defer ep.deinit();
+    const given = role orelse return;
+    var alloc = a;
+    var other = try endpoint_mod.Endpoint.initWithTransport(&alloc, ep.transport, config, given);
+    other.deinit();
+}
+
+test "an endpoint refuses a ca_path whose CAs it was not given" {
+    try support.skipUnsupported();
+    const id = try Identity.createNamed(names);
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    const client: QuicConfig = .{ .alpn = &alpn, .ca_path = "ca.pem", .allow_insecure = false };
+    const server: QuicConfig = .{ .alpn = &alpn, .ca_path = "ca.pem", .inline_server_cert_der = id.cert, .inline_server_priv_p256 = id.key, .require_client_cert = true };
+    const roles = [_]struct { config: QuicConfig, role: endpoint_mod.EndpointRole }{
+        .{ .config = client, .role = .Client },
+        .{ .config = server, .role = .Server },
+    };
+    for (roles) |case| for ([_]?endpoint_mod.EndpointRole{ null, case.role }) |role| {
+        try testing.expectError(error.CaPathNotLoaded, initEndpoint(&case.config, role));
+        // The list of the other role does not help.
+        var wrong = case.config;
+        if (case.role == .Server) wrong.inline_ca_chain_der = &anchors else wrong.inline_client_ca_der = &anchors;
+        try testing.expectError(error.CaPathNotLoaded, initEndpoint(&wrong, role));
+        var right = case.config;
+        if (case.role == .Server) right.inline_client_ca_der = &anchors else right.inline_ca_chain_der = &anchors;
+        // Geode's client sets both.
+        try initEndpoint(&right, role);
+        // Like QuicTransport: this server would not authenticate its clients.
+        if (case.role == .Server) {
+            right.require_client_cert = false;
+            try testing.expectError(error.CaPathWithoutRequireClientCert, initEndpoint(&right, role));
+        }
+    };
+}

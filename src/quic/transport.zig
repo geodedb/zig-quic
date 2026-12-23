@@ -939,11 +939,13 @@ pub const QuicClient = struct {
     }
 
     /// Connects to a QUIC server at the specified address and port.
+    /// Connecting again, even after a close, needs `deinit` first.
     pub fn connect(self: *QuicClient, address: []const u8, port: u16) !void {
         return self.connectInsecure(address, port, false);
     }
 
     /// Connects to a QUIC server with optional insecure mode (allows self-signed certificates).
+    /// Connecting again, even after a close, needs `deinit` first.
     pub fn connectInsecure(self: *QuicClient, address: []const u8, port: u16, allow_insecure: bool) !void {
         const normalized_address = if (std.mem.eql(u8, address, "localhost"))
             "127.0.0.1"
@@ -991,6 +993,7 @@ pub const QuicClient = struct {
     /// proves its identity with the first certificate in `cert`; others in that
     /// file are not sent. A file that cannot be used, or only one of `cert` and
     /// `key`, is error.CertificateError.
+    /// Connecting again, even after a close, needs `deinit` first.
     pub fn connectEx(self: *QuicClient, address: []const u8, port: u16, ca: ?[]const u8, cert: ?[]const u8, key: ?[]const u8) !void {
         const normalized_address = if (std.mem.eql(u8, address, "localhost"))
             "127.0.0.1"
