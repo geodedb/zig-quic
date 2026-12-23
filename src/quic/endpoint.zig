@@ -1272,7 +1272,10 @@ pub const Endpoint = struct {
         const conn = self.accepted.orderedRemove(0);
         if (conn.retired and !conn.app_owned) self.unowned_retired -= 1;
         conn.app_owned = true;
-        if (conn.closed) conn.releaseHalfOpenSlot();
+        if (conn.closed) {
+            conn.releaseHalfOpenSlot();
+            conn.releaseUnvalidatedSlot();
+        }
         return conn;
     }
 
@@ -3875,6 +3878,7 @@ pub const Endpoint = struct {
         } else {
             // Its memory is the application's concern now.
             conn.releaseHalfOpenSlot();
+            conn.releaseUnvalidatedSlot();
         }
     }
 

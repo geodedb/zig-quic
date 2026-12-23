@@ -975,3 +975,38 @@ test "a client whose own connection ID is empty completes the handshake" {
     try testing.expect(c.retry_received);
     try testing.expectEqual(@as(u8, 0), pair.accepted.?.peer_initial_scid.len);
 }
+
+test "closed connections that the application still holds draw no Retry on new clients" {
+    const hooks = @import("quic_endpoint").testing_hooks;
+    // One poll frees 64 closed connections. With twice as many, the
+    // application can still take some from the accept queue after the close.
+    const limit = 128;
+    for ([_]bool{ false, true }) |closed_first| {
+        errdefer std.debug.print("closed before accept {}\n", .{closed_first});
+        var s: Server = undefined;
+        try s.start(.{ .alpn = &.{}, .enable_retry = false, .max_connections = 2 * limit });
+        defer s.stop();
+        for (0..limit) |i| try s.injectInitial(@intCast(5000 + i), .{});
+        try s.expectConnections(limit);
+
+        const past_deadline = (support.nowMs() + 31_000) * std.time.ns_per_ms;
+        var held: usize = 0;
+        if (closed_first) {
+            hooks.sweepConnections(&s.ep, past_deadline);
+            _ = try s.ep.pollWithStats(0);
+        }
+        while (s.ep.popAccepted()) |c| : (held += 1) try testing.expectEqual(closed_first, c.closed);
+        if (!closed_first) {
+            hooks.sweepConnections(&s.ep, past_deadline);
+            _ = try s.ep.pollWithStats(0);
+        }
+        try testing.expect(held > 0);
+        try testing.expectEqual(held, s.ep.retired.items.len);
+        try s.expectConnections(0);
+        try testing.expectEqual(@as(u32, 0), s.ep.unvalidated_count.load(.acquire));
+
+        s.ep.captureClear();
+        try s.injectInitial(6000, .{});
+        try s.expectConnections(1);
+    }
+}
