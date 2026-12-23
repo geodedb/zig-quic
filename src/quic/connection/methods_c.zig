@@ -411,7 +411,8 @@ pub fn bind(comptime Connection: type) type {
             return self.incoming_stream_queue.items.len > 0;
         }
 
-        /// Get the first available stream from received data (for compatibility)
+        /// Get the first available stream from received data (for compatibility).
+        /// The caller holds Connection.mu.
         pub fn getFirstStream(self: *Connection) ?u64 {
             // Check if we have any streams in RX map that are peer-initiated
             if (!self.streams_rx_init) return null;

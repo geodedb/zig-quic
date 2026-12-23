@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A handshake that TLS refuses now ends at once, and the peer receives the reason in CONNECTION_CLOSE. Before, both sides could wait for a timeout.
 - `connect` returns the error when TLS cannot start, for example with a client certificate but no key. Before, it returned a connection that could never complete its handshake.
 - `waitForAccepted` returns a new connection at once also without `defer_accept_until_stream`. Before, a call that already waited returned only after its timeout.
+- `isStreamFinished` and `getFirstStream` may be called while another thread polls.
 - `QuicClient.connect`, `connectInsecure` and `connectEx` free everything when they fail. Before, `connectEx` freed its configuration while the endpoint still used it, and `deinit` freed it again; after a failure of the others, a second call leaked the first endpoint.
 - `QuicTransport` frees its configuration, certificate and private key in `deinit`, and when `listen` fails. Before, they leaked. Private keys loaded from files are wiped before they are freed.
 - A second connect on a connected `QuicClient` fails with `error.AlreadyConnected`, and a second `QuicTransport.listen` with `error.AlreadyListening`. Before, they leaked the first endpoint.

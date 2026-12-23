@@ -460,8 +460,15 @@ pub fn hasIncomingStreams(conn: *const Connection) bool {
     return conn.hasIncomingStreams();
 }
 
-/// Return the lowest numbered stream still open on the connection.
+/// Return a stream that the peer opened and that still has state, or null.
+///
+/// It is the first one in the order of the map, which is not the order of the
+/// stream IDs and can change with each new stream. Other threads may poll or
+/// use the connection meanwhile.
 pub fn getFirstStream(conn: *Connection) ?QuicStreamId {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
     return conn.getFirstStream();
 }
 
@@ -489,7 +496,14 @@ pub fn readStream(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !usi
 ///
 /// RFC 9000 §3.1 defines half-close semantics using FIN bits. This checks
 /// whether the peer's FIN has been received, not whether we have sent ours.
+/// It is true once all data before the FIN has arrived, also if some of it has
+/// not been read yet: `readStream` returns 0 at the end. Other threads may poll
+/// or use the connection meanwhile.
 pub fn isStreamFinished(conn: *Connection, stream_id: QuicStreamId) bool {
+    // One section for the whole answer: the stream can be retired at any time.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
     return conn.isStreamFinished(stream_id);
 }
 

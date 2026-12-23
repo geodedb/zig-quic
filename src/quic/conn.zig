@@ -1256,6 +1256,7 @@ pub const Connection = struct {
     }
 
     /// Return true when the receive side of the stream has reached FIN.
+    /// The caller holds `mu`.
     pub fn isStreamFinished(self: *Connection, id: u64) bool {
         if (self.streams_rx_init) {
             if (self.streams_rx.getPtr(id)) |rx| return rx.isFinished();

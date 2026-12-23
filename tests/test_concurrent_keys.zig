@@ -3,7 +3,8 @@
 //
 //! Several threads use the 1-RTT keys of a connection while others install and
 //! update them. Real endpoints over loopback UDP, each with several poll
-//! workers. Without the sanitizer the tests check that every packet opens. The
+//! workers. One test asks for the state of streams while they come and go.
+//! Without the sanitizer the tests check that every packet opens. The
 //! order of the memory accesses is checked only with it:
 //!
 //!     zig build test-concurrent-keys -Dsanitize-thread=true
@@ -441,4 +442,156 @@ test "threads read the negotiated values as soon as the handshake is complete" {
         try testing.expect(!c_watcher.wrong.load(.acquire) and !s_watcher.wrong.load(.acquire));
         try testing.expect(!client.failed.load(.acquire) and !server.failed.load(.acquire));
     }
+}
+
+/// Fewer than the server's limit, enough for its stream map to grow often.
+const asked_streams = 400;
+const request_len = 300;
+
+/// The server's threads read the client's streams to the end, which retires
+/// them, while others ask for the state of all of them.
+const StreamWatch = struct {
+    client: *api.Connection,
+    server: *api.Connection,
+    done: Flag = .init(false),
+    opened: Count = .init(0),
+    ended: Count = .init(0),
+    /// Set before the client writes to the stream.
+    written: [asked_streams]Flag = @splat(.init(false)),
+    /// acceptStream returns a stream again when more data arrives. The thread
+    /// that gets it first reads it.
+    taken: [asked_streams]Flag = @splat(.init(false)),
+    /// Set once the stream was reported as finished.
+    reported: [asked_streams]Flag = @splat(.init(false)),
+    finished_early: Flag = .init(false),
+    unfinished_again: Flag = .init(false),
+    strange_stream: Flag = .init(false),
+
+    fn opener(self: *StreamWatch) void {
+        const request: [request_len]u8 = @splat(0x5a);
+        for (0..asked_streams) |_| {
+            // Both calls fail while there is no credit; the test has a deadline.
+            const id = while (!self.done.load(.acquire)) {
+                break api.openStream(self.client, true) catch {
+                    pause(100);
+                    continue;
+                };
+            } else return;
+            const num = id >> 2;
+            if (num >= asked_streams) {
+                self.strange_stream.store(true, .release);
+                return;
+            }
+            self.written[num].store(true, .release);
+            var sent: usize = 0;
+            while (sent < request.len and !self.done.load(.acquire)) {
+                const n = api.writeStream(self.client, id, request[sent..], true) catch 0;
+                if (n == 0) pause(100);
+                sent += n;
+            }
+            _ = self.opened.fetchAdd(1, .release);
+        }
+    }
+
+    fn reader(self: *StreamWatch) void {
+        var buf: [128]u8 = undefined;
+        while (!self.done.load(.acquire)) {
+            const id = api.acceptStream(self.server) catch {
+                pause(100);
+                continue;
+            };
+            const num = id >> 2;
+            if (id & 3 != 0 or num >= asked_streams) {
+                self.strange_stream.store(true, .release);
+                return;
+            }
+            if (self.taken[num].swap(true, .acq_rel)) continue;
+            var got: usize = 0;
+            while (!self.done.load(.acquire)) {
+                const n = api.readStream(self.server, id, &buf) catch 0;
+                got += n;
+                if (api.isStreamFinished(self.server, id)) {
+                    self.reported[num].store(true, .release);
+                    // All of it has arrived, so no read has to wait.
+                    while (api.readStream(self.server, id, &buf)) |more| {
+                        if (more == 0) break;
+                        got += more;
+                    } else |_| self.finished_early.store(true, .release);
+                    if (got != request_len) self.finished_early.store(true, .release);
+                    // The end of the other direction, so that the stream retires.
+                    _ = api.writeStream(self.server, id, "bye", true) catch 0;
+                    _ = self.ended.fetchAdd(1, .release);
+                    break;
+                }
+                if (n == 0) pause(50);
+            }
+        }
+    }
+
+    fn asker(self: *StreamWatch) void {
+        while (!self.done.load(.acquire)) : (pause(20)) {
+            if (api.getFirstStream(self.server)) |id| {
+                if (id & 3 != 0 or id >> 2 >= asked_streams) self.strange_stream.store(true, .release);
+            }
+            for (&self.written, &self.reported, 0..) |*written, *reported, num| {
+                const was_reported = reported.load(.acquire);
+                const finished = api.isStreamFinished(self.server, num << 2);
+                if (finished and !written.load(.acquire)) self.finished_early.store(true, .release);
+                if (!finished and was_reported) self.unfinished_again.store(true, .release);
+            }
+        }
+    }
+
+    fn waitFor(self: *StreamWatch, count: *Count, n: u64) !void {
+        const deadline = nowMs() + patience_ms;
+        while (count.load(.acquire) < n) {
+            if (self.strange_stream.load(.acquire)) return error.StrangeStream;
+            if (nowMs() > deadline) return error.StreamsNotDone;
+            pause(1_000);
+        }
+    }
+};
+
+test "threads ask for the state of streams while others open, read and retire them" {
+    var server: Side = .{ .config = serverConfig() };
+    try server.start();
+    defer server.stop();
+    var client: Side = .{ .config = clientConfig() };
+    try client.start();
+    defer client.stop();
+
+    const cc = try connectTo(&client, &server);
+    const sc = api.waitForAccepted(&server.ep, patience_ms) orelse return error.NotAccepted;
+    try waitConfirmed(cc);
+    try waitConfirmed(sc);
+
+    var watch: StreamWatch = .{ .client = cc, .server = sc };
+    {
+        var threads: [5]std.Thread = undefined;
+        var n: usize = 0;
+        defer {
+            watch.done.store(true, .release);
+            for (threads[0..n]) |t| t.join();
+        }
+        inline for (.{ StreamWatch.asker, StreamWatch.asker, StreamWatch.opener }) |f| {
+            threads[n] = try std.Thread.spawn(.{}, f, .{&watch});
+            n += 1;
+        }
+        // The map grows first, and then streams leave it while others come.
+        try watch.waitFor(&watch.opened, asked_streams / 2);
+        for (0..2) |_| {
+            threads[n] = try std.Thread.spawn(.{}, StreamWatch.reader, .{&watch});
+            n += 1;
+        }
+        try watch.waitFor(&watch.ended, asked_streams);
+    }
+    try testing.expect(!watch.finished_early.load(.acquire));
+    try testing.expect(!watch.unfinished_again.load(.acquire));
+    try testing.expect(!watch.strange_stream.load(.acquire));
+    {
+        sc.mu.lockUncancelable(io);
+        defer sc.mu.unlock(io);
+        try testing.expect(sc.streams_retired > 0);
+    }
+    try testing.expect(!client.failed.load(.acquire) and !server.failed.load(.acquire));
 }
