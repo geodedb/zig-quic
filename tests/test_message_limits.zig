@@ -277,6 +277,10 @@ fn expectExtensionHandled(kind: u16, data: []const u8) !void {
 }
 
 // One test per input: a stopped process then names the input.
+//
+// TLS v0.1.32 reads a server_name with a wrong name length as no server_name,
+// and an ALPN with a wrong list length in EncryptedExtensions as no ALPN. Both
+// may become a decode_error (RFC 8446 §6.2); these tests accept either.
 test "server_name with name length fffb" {
     try expectExtensionHandled(ext.server_name, &.{ 0, 3, 0, 0xff, 0xfb });
 }
@@ -493,7 +497,8 @@ fn changes(comptime value: u16) type {
     const hi: u8 = value >> 8;
     const lo: u8 = value & 0xff;
     return struct {
-        /// EncryptedExtensions with ALPN alone.
+        /// EncryptedExtensions with ALPN alone. Refused in any case, because
+        /// the transport parameters are missing.
         fn alpnList(m: *Bytes) anyerror!void {
             m.shrinkRetainingCapacity(4);
             try m.appendSlice(a, &.{ 0, 6, 0, 0x10, 0, 2, hi, lo });

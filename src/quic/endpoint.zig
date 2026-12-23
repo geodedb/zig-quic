@@ -635,6 +635,9 @@ pub const EndpointRole = enum {
 /// (raft opts in at tens of seconds), so recovery latency is unaffected.
 const dead_conn_reap_sweep_interval_ms: i64 = 1000;
 
+/// Connections that freeUnaccepted frees at once; bounds its stack array.
+const max_unaccepted_frees_per_batch: usize = 64;
+
 pub const Endpoint = struct {
 
     // GAP-0200: Fine-grained locking for concurrent poll + handler throughput.
@@ -753,6 +756,8 @@ pub const Endpoint = struct {
     // code (e.g., server CLI loop) holding an opaque pointer to observe closed state
     // without risking use-after-free. (protected by mu)
     retired: std.ArrayList(*conn_mod.Connection),
+    // Set when a server connection is retired; see freeUnaccepted.
+    unaccepted_closed: std.atomic.Value(bool) = .init(false),
     // Epoll file descriptor for Linux
     epoll_fd: ?posix.fd_t = null,
     // Endpoint role (Client or Server)
@@ -1306,37 +1311,53 @@ pub const Endpoint = struct {
                 .consumed => return,
             }
         };
-        var refused = false;
-        // Runs last: it must not hold the RX ref or a connection lock.
-        defer if (refused) self.discardRefusedConnection(conn);
         defer conn.releaseEndpointRxRef();
 
         conn.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
         incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn);
-        refused = conn.closed and conn.handshake_failed and conn.role == .Server;
     }
 
-    /// Free a server connection whose handshake failed before the application
-    /// saw it. Nobody else would: closed connections wait for the application
-    /// to destroy them, and anyone can send ClientHellos that TLS refuses. One
-    /// that the application has accepted belongs to it.
+    /// Free closed server connections that the application has not seen.
+    /// Nobody else would: closed connections wait for the application to
+    /// destroy them, and any peer can start a handshake that fails. A batch
+    /// costs one scan of the connection map, not one per connection.
     ///
-    /// The caller holds no lock and no RX ref, so another thread may have
-    /// destroyed `conn` already: look it up before reading it.
-    fn discardRefusedConnection(self: *Endpoint, conn: *conn_mod.Connection) void {
+    /// The caller holds no lock and no RX ref (see destroyConnections).
+    fn freeUnaccepted(self: *Endpoint) void {
+        if (!self.unaccepted_closed.swap(false, .acq_rel)) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         self.pto_lifetime_mu.lockUncancelable(io);
         defer self.pto_lifetime_mu.unlock(io);
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        const queued = std.mem.indexOfScalar(*conn_mod.Connection, self.accepted.items, conn) != null;
-        if (!queued) {
-            if (!self.isConnectionLive(conn) or conn.accepted_enqueued) return;
+
+        var batch: [max_unaccepted_frees_per_batch]*conn_mod.Connection = undefined;
+        while (true) {
+            var n: usize = 0;
+            for (self.retired.items) |c| {
+                if (n == batch.len) break;
+                // Once queued, the queue or the application has it.
+                if (c.accepted_enqueued or !isClosedServerConnection(c)) continue;
+                batch[n] = c;
+                n += 1;
+            }
+            for (self.accepted.items) |c| {
+                if (n == batch.len) break;
+                // After the peer's Finished, it may hold data to read.
+                if (c.peer_finished_verified or !isClosedServerConnection(c)) continue;
+                batch[n] = c;
+                n += 1;
+            }
+            self.destroyConnections(batch[0..n]);
+            if (n < batch.len) return;
         }
-        if (!conn.closed or !conn.handshake_failed or conn.endpoint_destroying.load(.acquire)) return;
-        self.destroyConnections(&.{conn});
+    }
+
+    /// Caller holds `mu`. `endpoint_destroying`: another thread frees it.
+    fn isClosedServerConnection(c: *const conn_mod.Connection) bool {
+        return c.role == .Server and c.closed and !c.endpoint_destroying.load(.acquire);
     }
 
     // CANARY: REQ=REQ-QUIC-HC-066; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -2406,6 +2427,7 @@ pub const Endpoint = struct {
             self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
             self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         }
+        self.freeUnaccepted();
 
         // Phase 5.5: dead-connection reaper (opt-in via cfg.dead_conn_reap_ms).
         // Throttled to one sweep per dead_conn_reap_sweep_interval_ms so the
@@ -3563,6 +3585,7 @@ pub const Endpoint = struct {
         var closed_it = closed_set.iterator();
         while (closed_it.next()) |entry| {
             const conn = entry.key_ptr.*;
+            if (conn.role == .Server) self.unaccepted_closed.store(true, .release);
             if (use_retired_seen) {
                 if (retired_seen.contains(conn)) continue;
                 self.retired.append(self.allocator, conn) catch |err| {
