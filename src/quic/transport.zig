@@ -387,7 +387,8 @@ pub const QuicTransport = struct {
     pending_destroy_mutex: std.Io.Mutex = std.Io.Mutex.init,
     /// Wrapped connections that are not destroyed yet. `pending_destroy` has
     /// room for all of them, so that queueing one cannot fail. Protected by
-    /// `pending_destroy_mutex`.
+    /// `pending_destroy_mutex`, which nobody may hold while entering
+    /// `poll_sync` or destroying a connection; see `drainPendingDestroy`.
     destroy_slots: usize = 0,
     poll_sync: PollSync = .{},
     /// Path to the TLS certificate file.
@@ -696,24 +697,44 @@ pub const QuicTransport = struct {
     }
 
     /// Process deferred connection destructions queued by worker threads.
-    /// Must be called by the polling thread.
+    /// Must be called by the polling thread, but not in a callback of the
+    /// endpoint: it can wait for the callback that runs.
+    ///
+    /// Order: `PollSync` first, then `pending_destroy_mutex`, and that one is
+    /// free again before a connection is destroyed. Both waiting for a turn and
+    /// `destroyUnderEndpointLock` wait for running polls, whose callbacks may
+    /// take the mutex (`tryAccept`).
     pub fn drainPendingDestroy(self: *QuicTransport) void {
-        self.pending_destroy_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer self.pending_destroy_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        if (self.pending_destroy.items.len == 0) return;
+        // Without work, do not hold up stream calls.
+        if (!self.hasPendingDestroy()) return;
 
         self.poll_sync.enterPoll();
         defer self.poll_sync.leavePoll();
 
-        for (self.pending_destroy.items) |inner_conn| {
+        while (self.takePendingDestroy()) |inner_conn| {
             if (self.endpoint) |ep| {
                 destroyUnderEndpointLock(ep, inner_conn);
             } else {
                 inner_conn.deinit();
             }
         }
-        self.destroy_slots -|= self.pending_destroy.items.len;
-        self.pending_destroy.clearRetainingCapacity();
+    }
+
+    fn hasPendingDestroy(self: *QuicTransport) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pending_destroy_mutex.lockUncancelable(io);
+        defer self.pending_destroy_mutex.unlock(io);
+        return self.pending_destroy.items.len != 0;
+    }
+
+    /// The next connection to destroy. Gives its slot back.
+    fn takePendingDestroy(self: *QuicTransport) ?*api.QuicConnection {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pending_destroy_mutex.lockUncancelable(io);
+        defer self.pending_destroy_mutex.unlock(io);
+        const inner_conn = self.pending_destroy.pop() orelse return null;
+        self.destroy_slots -|= 1;
+        return inner_conn;
     }
 
     fn reserveDestroySlot(self: *QuicTransport) !void {

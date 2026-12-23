@@ -12,6 +12,7 @@ const transport = @import("transport");
 const support = @import("peer_auth_support.zig");
 const frame = @import("quic_frame");
 const packet = @import("quic_packet");
+const logger = @import("quic_logger");
 
 const api = support.api;
 const nowMs = support.nowMs;
@@ -1602,10 +1603,16 @@ test "a server call inside an endpoint callback is refused instead of hanging" {
     defer net.stop();
     const s = try net.open("a");
     var reentrant = Reentrant{ .net = &net, .stream = s.server };
-    net.conn.inner.setRxReadyNotifier(&reentrant, Reentrant.callback);
-    try net.sendPart(s.client, "b");
-    net.conn.inner.clearRxReadyNotifier();
+    var logged: usize = 0;
+    {
+        logger.expected_errors = &logged;
+        defer logger.expected_errors = null;
+        net.conn.inner.setRxReadyNotifier(&reentrant, Reentrant.callback);
+        try net.sendPart(s.client, "b");
+        net.conn.inner.clearRxReadyNotifier();
+    }
     try testing.expect(reentrant.calls > 0);
+    try testing.expectEqual(4 * reentrant.calls, logged);
     for (reentrant.errors) |err| try testing.expectEqual(@as(?anyerror, error.CalledFromPoll), err);
 
     // Outside of the callback everything still works.
@@ -1618,4 +1625,59 @@ test "a server call inside an endpoint callback is refused instead of hanging" {
     var answer: [16]u8 = undefined;
     const n = try readPolling(&net, s.client, &answer);
     try testing.expectEqualStrings("answer", answer[0..n]);
+}
+
+/// Whether a callback that runs now could take the mutex, as `tryAccept` does.
+fn pendingDestroyIsFree(server: *transport.QuicTransport) bool {
+    if (!server.pending_destroy_mutex.tryLock()) return false;
+    server.pending_destroy_mutex.unlock(testing.io);
+    return true;
+}
+
+test "destroying connections does not lock out tryAccept while it waits for its turn" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    net.server.destroyConnection(net.conn);
+
+    const sync = &net.server.poll_sync;
+    var clock = std.atomic.Value(u32).init(0);
+    var running = Turn{ .sync = sync, .kind = .poll, .clock = &clock };
+    var call = Turn{ .sync = sync, .kind = .io, .clock = &clock };
+    var drain: ?std.Thread = null;
+    defer if (drain) |t| t.join();
+    defer Turn.endAll(&.{ &running, &call });
+    try running.start();
+    try call.start();
+    drain = try std.Thread.spawn(.{}, transport.QuicTransport.drainPendingDestroy, .{&net.server});
+    // The drain waits behind the call, and the call for the running poll.
+    const deadline = expiry();
+    while (call.waiting() != 2) {
+        try failAfter(deadline);
+        std.Thread.yield() catch {};
+    }
+    try testing.expect(pendingDestroyIsFree(&net.server));
+}
+
+test "destroying a connection does not lock out tryAccept while it waits for a callback" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const inner = net.conn.inner;
+    net.server.destroyConnection(net.conn);
+
+    // As a thread that runs a callback of this connection.
+    try testing.expect(inner.acquireEndpointRxRef());
+    const drain = std.Thread.spawn(.{}, transport.QuicTransport.drainPendingDestroy, .{&net.server}) catch |err| {
+        inner.releaseEndpointRxRef();
+        return err;
+    };
+    defer drain.join();
+    defer inner.releaseEndpointRxRef();
+    const deadline = expiry();
+    while (!inner.endpoint_destroying.load(.acquire)) {
+        try failAfter(deadline);
+        std.Thread.yield() catch {};
+    }
+    try testing.expect(pendingDestroyIsFree(&net.server));
 }

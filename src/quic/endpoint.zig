@@ -1532,7 +1532,8 @@ pub const Endpoint = struct {
     /// therefore not rely on `mu` staying held across this call: anything they
     /// snapshotted under `mu` before the call must be re-validated after it.
     /// Other locks the caller holds (geode: `pto_lifetime_mu`,
-    /// its pending-destroy mutex) stay held; no RX-ref holder takes those.
+    /// its pending-destroy mutex) stay held, so no RX-ref holder may take
+    /// those, not even in an RX-ready callback.
     pub fn destroyConnections(self: *Endpoint, batch: []const *conn_mod.Connection) void {
         if (batch.len == 0) return;
         const io = std.Io.Threaded.global_single_threaded.io();

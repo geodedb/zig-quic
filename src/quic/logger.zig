@@ -114,9 +114,20 @@ fn levelToken(l: Level) []const u8 {
     };
 }
 
+/// Only in test builds: while set, errors that this thread logs are counted
+/// here and not written. For tests that expect them, because the build runner
+/// prints "failed command:" for a passing test that writes to stderr.
+pub threadlocal var expected_errors: ?*usize = null;
+
 /// Core logging function
 pub fn log(comptime level: Level, comptime fmt: []const u8, args: anytype) void {
     if (!levelEnabled(level)) return;
+    if (builtin.is_test and level == .err) {
+        if (expected_errors) |count| {
+            count.* += 1;
+            return;
+        }
+    }
 
     // Build the log message in a buffer using bufPrint
     var buf: [2048]u8 = undefined;

@@ -3178,6 +3178,7 @@ pub fn build(b: *std.Build) void {
     transport_stream_tests.root_module.addImport("quic_frame", quic_frame_mod);
     transport_stream_tests.root_module.addImport("quic_packet", quic_packet_mod);
     transport_stream_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    transport_stream_tests.root_module.addImport("quic_logger", quic_logger_mod);
     transport_stream_tests.root_module.addImport("quic_build_options", build_options_mod);
     const run_transport_streams = b.addRunArtifact(transport_stream_tests);
     b.step("test-transport-streams", "Verify complete stream transfers and clean closes in the transport API").dependOn(&run_transport_streams.step);

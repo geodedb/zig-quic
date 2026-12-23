@@ -127,7 +127,8 @@ delays the stream calls of other threads by up to that time.
 Endpoint callbacks run inside a poll, so they must not use server streams or
 connections; hand the work to another thread. Such calls return
 `error.CalledFromPoll`. `close`, `destroyStream` and `destroyConnection` only log
-an error and do nothing.
+an error and do nothing. A callback may call `tryAccept`, but not `accept`,
+`waitForAccepted`, `poll` or `drainPendingDestroy`.
 
 ### Closing and Ownership
 
