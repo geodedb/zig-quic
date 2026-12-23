@@ -116,6 +116,8 @@ must not be held across callbacks that may re-enter timer scheduling.
 Public API methods (e.g., `writeStream`, `readStream`) acquire `Connection.mu`
 internally.  Endpoint methods that iterate the connection map hold
 `Endpoint.mu` and may then acquire `Connection.mu` on individual connections.
+Before the application destroys a connection, all its other calls on that
+connection must have returned.
 
 ## Key Data Flows
 

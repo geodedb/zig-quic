@@ -1940,7 +1940,9 @@ pub fn bind(comptime Connection: type) type {
         /// HANDSHAKE_DONE) from the step that completes the handshake, while
         /// the application may already be writing; every 1-RTT packet number,
         /// and so AEAD nonce, is allocated under the mutex (RFC 9000 §12.3,
-        /// RFC 9001 §5.3; SONNY-6654). Callers hold tls_context_mu or no lock.
+        /// RFC 9001 §5.3; SONNY-6654). Callers hold
+        /// endpoint_rx_serial_mu (see discardSpaceRecovery), and tls_context_mu
+        /// or no other lock.
         pub fn deriveAppKeys(self: *Connection, client_app: ks.Secret, server_app: ks.Secret, version_v2: bool) void {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.lockForEndpoint();

@@ -512,6 +512,8 @@ pub fn resetStream(conn: *Connection, stream_id: QuicStreamId, app_error_code: u
 /// so state read under `ep.mu` before the call must be re-validated after it.
 /// Single-threaded callers that poll and destroy on one thread never hold a
 /// pin at this point and need no lock.
+///
+/// All other calls of the application on `conn` must have returned before.
 pub fn destroy(ep: *QuicEndpoint, conn: *Connection) void {
     // Single-element batch — identical teardown to the historical inline body
     // (mark + route-cache clear → remove from accepted/retired/conns → timers →
