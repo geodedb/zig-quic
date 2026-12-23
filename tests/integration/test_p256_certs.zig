@@ -4,6 +4,9 @@
 //! Self-signed ECDSA P-256 certificate for the loopback test servers, with its
 //! key. For tests only: the key is public. Valid until December 2036.
 //!
+//! Not Ed25519: until TLS chooses the scheme by the key type, a server needs a
+//! P-256 certificate (SONNY-8386).
+//!
 //! openssl ecparam -name prime256v1 -genkey -noout -out k.pem
 //! openssl req -x509 -new -key k.pem -sha256 -days 3650 -subj "/CN=localhost" \
 //!     -addext "subjectAltName=DNS:localhost" -addext "basicConstraints=critical,CA:TRUE"
