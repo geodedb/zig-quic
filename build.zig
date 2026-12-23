@@ -3324,6 +3324,7 @@ pub fn build(b: *std.Build) void {
     expiry_tests.root_module.addImport("quic_frame", quic_frame_mod);
     expiry_tests.root_module.addImport("quic_packet", quic_packet_mod);
     expiry_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    expiry_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
     expiry_tests.root_module.addImport("quic_build_options", build_options_mod);
     expiry_tests.root_module.addImport("test_certs", test_certs_mod);
     expiry_tests.root_module.addImport("transport", transport_public);

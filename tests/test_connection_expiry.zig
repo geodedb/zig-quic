@@ -11,6 +11,7 @@ const test_certs = @import("test_certs");
 const hooks = @import("quic_endpoint").testing_hooks;
 const packet = @import("quic_packet");
 const ks = @import("quic_tls");
+const TransportParams = @import("quic_transport_params").TransportParams;
 const transport = @import("transport");
 
 const api = support.api;
@@ -77,7 +78,9 @@ fn expectEmpty(ep: *Endpoint) !void {
     try testing.expectEqual(@as(usize, 0), ep.accepted.items.len);
     try testing.expectEqual(@as(usize, 0), ep.retired.items.len);
     try testing.expectEqual(@as(usize, 0), ep.unowned_retired);
-    try testing.expectEqual(@as(u32, 0), ep.half_open_count.load(.acquire));
+    for ([_]*std.atomic.Value(u32){ &ep.open_count, &ep.half_open_count, &ep.unvalidated_count }) |count| {
+        try testing.expectEqual(@as(u32, 0), count.load(.acquire));
+    }
     for (ep.timers.items) |t| try testing.expect(t.conn == null);
     for (ep.short_header_route_cache) |slot| try testing.expect(slot.conn == null);
     for ([_]usize{ ep.pto_dirty_set.count(), ep.closed_conn_set.count(), ep.pending_hs_send_set.count() }) |n|
@@ -195,7 +198,9 @@ fn closesAfter(ep: *Endpoint, conn: *Connection, rtt_ms: u64) !?i64 {
 test "both roles apply the smaller non-zero idle timeout and at least three PTOs" {
     try support.skipUnsupported();
     const Case = struct { server: u32, client: u32, expect: ?i64, rtt_ms: u64 = 1 };
+    const default = (support.cfg.QuicConfig{ .alpn = &support.alpn }).max_idle_timeout_ms;
     for ([_]Case{
+        .{ .server = default, .client = default, .expect = 30_000 },
         .{ .server = 60_000, .client = 20_000, .expect = 20_000 },
         .{ .server = 20_000, .client = 60_000, .expect = 20_000 },
         .{ .server = 0, .client = 20_000, .expect = 20_000 },
@@ -224,6 +229,38 @@ test "both roles apply the smaller non-zero idle timeout and at least three PTOs
             try testing.expect(got != null and got.? <= expect + 1000 and got.? >= expect - 5000);
         }
     }
+}
+
+test "a huge idle timeout of the peer neither extends nor shortens our own" {
+    try support.skipUnsupported();
+    const largest = (1 << 62) - 1; // of a variable-length integer
+    // In nanoseconds, 2^58 ms is a multiple of 2^64: without a check for
+    // overflow this would be 20 s.
+    const wraps = (1 << 58) + 20_000;
+    for ([_]u32{ 30_000, 0 }) |local_ms| for ([_]u64{ largest, wraps }) |peer_ms| {
+        errdefer std.debug.print("server {d}, client {d}\n", .{ local_ms, peer_ms });
+        var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+        pair.server_cfg.max_idle_timeout_ms = local_ms;
+        try pair.start();
+        defer pair.stop();
+        try finishHandshake(&pair);
+        const server = pair.accepted.?;
+
+        // As if the client had sent it: the configuration has only 32 bits.
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var params = try TransportParams.decode(arena.allocator(), pair.conn.local_transport_params_raw.?);
+        params.max_idle_timeout = peer_ms;
+        server.transport_params_applied = false;
+        try server.applyPeerTransportParameters(try params.encode(arena.allocator()));
+        try testing.expectEqual(peer_ms, server.idle.peer_timeout_ms.load(.acquire));
+
+        const got = try closesAfter(&pair.server, server, 1);
+        if (local_ms == 0) {
+            // Only the peer has one, so the connection may stay.
+            try testing.expect(got == null);
+        } else try testing.expect(got != null and got.? <= local_ms + 1000 and got.? >= local_ms - 5000);
+    };
 }
 
 test "a new packet in any number space restarts the idle timer, a replayed one does not" {
@@ -687,6 +724,9 @@ test "an established connection is freed whether or not the application accepted
         }
         try testing.expectEqual(@as(usize, 0), pair.server.conns.count());
         try testing.expectEqual(@as(usize, 1), pair.server.retired.items.len);
+        // It takes no place from new clients, although it still has its memory.
+        try testing.expectEqual(@as(u32, 0), pair.server.open_count.load(.acquire));
+        try testing.expectEqual(@as(u32, 0), pair.server.unvalidated_count.load(.acquire));
         // A connection that is not accepted yet can still be, for a while.
         try testing.expectEqual(@as(usize, if (accept) 0 else 1), pair.server.accepted.items.len);
         try sweepAfter(&pair.server, 100_000);
