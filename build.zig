@@ -3023,6 +3023,47 @@ pub fn build(b: *std.Build) void {
         const run_test_client_finished_wouldblock = b.addRunArtifact(test_client_finished_wouldblock);
         test_step.dependOn(&run_test_client_finished_wouldblock.step);
 
+        // Handshake completion, flow control, ACK credit and migration
+        // parameters: neither graph ran these files before.
+        const test_conn_peer_finished = addTst(b, testlog_mod, compat_mod, "tests/test_conn_peer_finished.zig", target, optimize);
+        test_conn_peer_finished.root_module.addImport("quic_conn", quic_conn_mod);
+        test_conn_peer_finished.root_module.addImport("quic_packet", quic_packet_legacy_mod);
+        const run_test_conn_peer_finished = b.addRunArtifact(test_conn_peer_finished);
+        test_step.dependOn(&run_test_conn_peer_finished.step);
+
+        const test_handshake_error_propagation = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_error_propagation.zig", target, optimize);
+        test_handshake_error_propagation.root_module.addImport("quic_conn", quic_conn_mod);
+        const run_test_handshake_error_propagation = b.addRunArtifact(test_handshake_error_propagation);
+        test_step.dependOn(&run_test_handshake_error_propagation.step);
+
+        const test_tx_credit_generation = addTst(b, testlog_mod, compat_mod, "tests/test_tx_credit_generation.zig", target, optimize);
+        test_tx_credit_generation.root_module.addImport("quic_conn", quic_conn_mod);
+        const run_test_tx_credit_generation = b.addRunArtifact(test_tx_credit_generation);
+        test_step.dependOn(&run_test_tx_credit_generation.step);
+
+        const test_stream_edge_cases = addTst(b, testlog_mod, compat_mod, "tests/test_stream_edge_cases.zig", target, optimize);
+        test_stream_edge_cases.root_module.addImport("quic_conn", quic_conn_mod);
+        const run_test_stream_edge_cases = b.addRunArtifact(test_stream_edge_cases);
+        test_step.dependOn(&run_test_stream_edge_cases.step);
+
+        const test_stream_flow_control = addTst(b, testlog_mod, compat_mod, "tests/test_stream_flow_control.zig", target, optimize);
+        test_stream_flow_control.root_module.addImport("quic_api", quic_api_mod);
+        test_stream_flow_control.root_module.addImport("quic_conn", quic_conn_mod);
+        test_stream_flow_control.root_module.addImport("quic_packet", quic_packet_mod);
+        test_stream_flow_control.root_module.addImport("quic_frame", quic_frame_mod);
+        test_stream_flow_control.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+        const run_test_stream_flow_control = b.addRunArtifact(test_stream_flow_control);
+        test_step.dependOn(&run_test_stream_flow_control.step);
+
+        const test_disable_active_migration = addTst(b, testlog_mod, compat_mod, "tests/test_disable_active_migration.zig", target, optimize);
+        test_disable_active_migration.root_module.addImport("quic_api", quic_api_mod);
+        test_disable_active_migration.root_module.addImport("quic_conn", quic_conn_mod);
+        test_disable_active_migration.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+        test_disable_active_migration.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+        test_disable_active_migration.root_module.addImport("transport_params", quic_transport_params_mod);
+        const run_test_disable_active_migration = b.addRunArtifact(test_disable_active_migration);
+        test_step.dependOn(&run_test_disable_active_migration.step);
+
         const test_high_parallel_stream_progress = addTst(
             b,
             testlog_mod,
