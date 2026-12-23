@@ -146,11 +146,11 @@ test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC
     try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
-    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
-    defer {
+    var relay_thread: ?std.Thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer if (relay_thread) |t| {
         relay.done.store(true, .release);
-        relay_thread.join();
-    }
+        t.join();
+    };
 
     var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
     var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
@@ -165,17 +165,31 @@ test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC
     const cap_deadline = nowMs() + 2_000;
     while (nowMs() < cap_deadline and relay.up.capturedDatagram() == null) _ = client_ep.pollWithStats(1) catch {};
     const template = relay.up.capturedDatagram() orelse return error.NothingCaptured;
-    // The client is not polled while the forgeries arrive, so every 1-RTT
-    // packet the server receives meanwhile is one of them.
-    sleepUs(100_000);
+    // Only the forgeries are counted. The client is not polled while they
+    // arrive, but packets it sent before can still wait in the relay or in
+    // the server's socket, for any time on a loaded host. So stop the relay:
+    // what it forwarded is then in the server's socket, ahead of all that is
+    // sent from here on. Once the server has rejected a first forgery, it has
+    // handled every packet before it.
+    relay.done.store(true, .release);
+    relay_thread.?.join();
+    relay_thread = null;
+    var forged: [relay_mod.capture_capacity]u8 = undefined;
+    @memcpy(forged[0..template.len], template);
+    // A wrong authentication tag.
+    forged[template.len - 1] ^= 0x5a;
+    try testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic));
+    relay.sendToServer(forged[0..template.len]);
+    const drain_deadline = nowMs() + 5_000;
+    while (nowMs() < drain_deadline and @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic) == 0) sleepUs(1_000);
 
     sc.mu.lockUncancelable(io);
     const rx_gen_before = sc.rx_key_gen;
     sc.mu.unlock(io);
     const attempts_before = sc.rx_short_decrypt_attempts.load(.monotonic);
     const invalid_before = @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic);
+    try testing.expectEqual(@as(u64, 1), invalid_before);
 
-    var forged: [relay_mod.capture_capacity]u8 = undefined;
     for (0..forged_count) |i| {
         @memcpy(forged[0..template.len], template);
         // A wrong authentication tag; every other one also claims the other
@@ -201,6 +215,8 @@ test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC
     try testing.expectEqual(rx_gen_before, rx_gen_after);
 
     // The connection still works.
+    relay.done.store(false, .release);
+    relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
     _ = try api.writeStream(conn, sid, "pong", true);
     const done_deadline = nowMs() + 5_000;
     while (nowMs() < done_deadline and !server.finished.load(.acquire)) _ = client_ep.pollWithStats(1) catch {};
