@@ -1346,3 +1346,276 @@ test "ending only the sending side keeps the answer" {
         try testing.expectEqualSlices(u8, &data, received[0..n]);
     }
 }
+
+/// A thread that takes one turn in a PollSync and notes when it got it.
+const Turn = struct {
+    sync: *transport.PollSync,
+    kind: enum { io, poll },
+    /// Counts all turns of the test.
+    clock: *std.atomic.Value(u32),
+    /// When this one began, from 1; 0 while it waits.
+    began: std.atomic.Value(u32) = .init(0),
+    release: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn main(self: *Turn) void {
+        switch (self.kind) {
+            .io => self.sync.enterIo(),
+            .poll => self.sync.enterPoll(),
+        }
+        self.began.store(self.clock.fetchAdd(1, .acq_rel) + 1, .release);
+        while (!self.release.load(.acquire)) std.Thread.yield() catch {};
+        switch (self.kind) {
+            .io => self.sync.leaveIo(),
+            .poll => self.sync.leavePoll(),
+        }
+    }
+
+    /// Start it and return once it has its turn or waits for it.
+    fn start(self: *Turn) !void {
+        const before = self.waiting();
+        self.thread = try std.Thread.spawn(.{}, main, .{self});
+        const deadline = expiry();
+        while (self.began.load(.acquire) == 0 and self.waiting() == before) {
+            try failAfter(deadline);
+            std.Thread.yield() catch {};
+        }
+    }
+
+    fn waiting(self: *Turn) u32 {
+        const io = std.testing.io;
+        self.sync.mu.lockUncancelable(io);
+        defer self.sync.mu.unlock(io);
+        return self.sync.waiting_ios + self.sync.waiting_polls;
+    }
+
+    fn waitBegan(self: *Turn) !u32 {
+        const deadline = expiry();
+        while (self.began.load(.acquire) == 0) {
+            try failAfter(deadline);
+            std.Thread.yield() catch {};
+        }
+        return self.began.load(.acquire);
+    }
+
+    fn end(self: *Turn) void {
+        self.release.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.thread = null;
+    }
+
+    /// Also after a failure: the threads use the memory of the test.
+    fn endAll(turns: []const *Turn) void {
+        for (turns) |t| t.release.store(true, .release);
+        for (turns) |t| t.end();
+    }
+};
+
+test "PollSync: a waiting call goes before new polls, and those before newer calls" {
+    var sync = transport.PollSync{};
+    var clock = std.atomic.Value(u32).init(0);
+    var first = Turn{ .sync = &sync, .kind = .poll, .clock = &clock };
+    var beside = first;
+    var call_a = Turn{ .sync = &sync, .kind = .io, .clock = &clock };
+    var call_b = call_a;
+    var late_call = call_a;
+    var new_polls = [_]Turn{ first, first, first };
+    defer Turn.endAll(&.{ &first, &beside, &call_a, &call_b, &late_call, &new_polls[0], &new_polls[1], &new_polls[2] });
+
+    try first.start();
+    // Nobody waits yet, so polls may overlap.
+    try beside.start();
+    try testing.expectEqual(@as(u32, 2), beside.began.load(.acquire));
+    try call_a.start();
+    try call_b.start();
+    for (&new_polls) |*p| try p.start();
+    for (&new_polls) |*p| try testing.expectEqual(@as(u32, 0), p.began.load(.acquire));
+    first.end();
+    try testing.expectEqual(@as(u32, 0), call_a.began.load(.acquire));
+    beside.end();
+    // Turns 3 and 4: both calls, together.
+    try testing.expectEqual(@as(u32, 7), try call_a.waitBegan() + try call_b.waitBegan());
+
+    // The polls are next, not a call that comes now.
+    try late_call.start();
+    try testing.expectEqual(@as(u32, 0), late_call.began.load(.acquire));
+    call_a.end();
+    call_b.end();
+    for (&new_polls) |*p| try testing.expect(try p.waitBegan() <= 7);
+    for (&new_polls) |*p| p.end();
+    try testing.expectEqual(@as(u32, 8), try late_call.waitBegan());
+    late_call.end();
+    try testing.expect(!sync.poll_requested);
+}
+
+test "PollSync: a poll inside a poll goes on although a call waits" {
+    var sync = transport.PollSync{};
+    var clock = std.atomic.Value(u32).init(0);
+    var call = Turn{ .sync = &sync, .kind = .io, .clock = &clock };
+    defer call.end();
+    const waited = blk: {
+        sync.enterPoll();
+        defer sync.leavePoll();
+        try call.start();
+        sync.enterPoll();
+        sync.leavePoll();
+        // Only the outer poll makes room.
+        break :blk call.began.load(.acquire) == 0 and call.waiting() == 1;
+    };
+    try testing.expect(waited);
+    _ = try call.waitBegan();
+}
+
+/// Threads that poll or call without a pause until the other side had
+/// `wanted` turns.
+const Crowd = struct {
+    sync: transport.PollSync = .{},
+    polls: std.atomic.Value(u32) = .init(0),
+    calls: std.atomic.Value(u32) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+
+    fn poller(self: *Crowd) void {
+        while (!self.stopping.load(.acquire)) {
+            self.sync.enterPoll();
+            const mine = self.polls.fetchAdd(1, .acq_rel) + 1;
+            // Stay until the next poll has begun, so that polls overlap for
+            // as long as they are let in.
+            for (0..1000) |_| {
+                if (self.polls.load(.acquire) > mine or self.stopping.load(.acquire)) break;
+                std.Thread.yield() catch {};
+            }
+            self.sync.leavePoll();
+        }
+    }
+
+    fn caller(self: *Crowd) void {
+        while (!self.stopping.load(.acquire)) {
+            self.sync.enterIo();
+            const mine = self.calls.fetchAdd(1, .acq_rel) + 1;
+            for (0..1000) |_| {
+                if (self.calls.load(.acquire) > mine or self.stopping.load(.acquire)) break;
+                std.Thread.yield() catch {};
+            }
+            self.sync.leaveIo();
+        }
+    }
+};
+
+test "PollSync: crowds of polls and calls do not starve each other" {
+    const wanted = 50;
+    var crowd = Crowd{};
+    var threads: [8]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        crowd.stopping.store(true, .release);
+        for (threads[0..started]) |t| t.join();
+    }
+    for (&threads, 0..) |*t, i| {
+        t.* = if (i % 2 == 0)
+            try std.Thread.spawn(.{}, Crowd.poller, .{&crowd})
+        else
+            try std.Thread.spawn(.{}, Crowd.caller, .{&crowd});
+        started += 1;
+    }
+    const deadline = expiry();
+    while (crowd.polls.load(.acquire) < wanted or crowd.calls.load(.acquire) < wanted) {
+        try failAfter(deadline);
+        std.Thread.yield() catch {};
+    }
+}
+
+test "stream calls get their turn beside four threads that poll" {
+    const Poller = struct {
+        fn main(server: *transport.QuicTransport, stopping: *std.atomic.Value(bool)) void {
+            while (!stopping.load(.acquire)) server.poll(10) catch return;
+        }
+    };
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    var stopping = std.atomic.Value(bool).init(false);
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        stopping.store(true, .release);
+        for (threads[0..started]) |t| t.join();
+    }
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Poller.main, .{ &net.server, &stopping });
+        started += 1;
+    }
+    const deadline = expiry();
+    for (0..10) |_| {
+        const c = try net.client.openStream(true);
+        defer c.deinit();
+        c.io_timeout_ms = patience_ms;
+        try c.writeAll("request");
+        try c.finish();
+        const s = while (true) {
+            break net.conn.acceptStream() catch |err| {
+                if (err != error.WouldBlock) return err;
+                try net.client.poll(1);
+                try failAfter(deadline);
+                continue;
+            };
+        };
+        s.io_timeout_ms = patience_ms;
+        var buf: [8]u8 = undefined;
+        try testing.expectEqual(@as(usize, 7), try s.readAll(&buf));
+        try s.writeAll("answer");
+        s.close();
+        net.conn.destroyStream(s);
+        try testing.expectEqual(@as(usize, 6), try c.readAll(&buf));
+    }
+}
+
+/// Uses the server from a callback of its own endpoint.
+const Reentrant = struct {
+    net: *Net,
+    stream: *transport.QuicStream,
+    calls: usize = 0,
+    errors: [6]?anyerror = @splat(null),
+
+    fn callback(raw: *anyopaque, _: *api.Connection) void {
+        const self: *Reentrant = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        var buf: [8]u8 = undefined;
+        self.errors = .{
+            if (self.stream.read(&buf)) |_| null else |err| err,
+            if (self.stream.write("x")) |_| null else |err| err,
+            if (self.stream.writeAll("x")) |_| null else |err| err,
+            if (self.stream.finish()) |_| null else |err| err,
+            if (self.net.conn.acceptStream()) |_| null else |err| err,
+            if (self.net.conn.openStream(true)) |_| null else |err| err,
+        };
+        // These cannot return an error. They must change nothing.
+        self.stream.close();
+        self.net.conn.destroyStream(self.stream);
+        self.net.conn.close();
+        self.net.server.destroyConnection(self.net.conn);
+    }
+};
+
+test "a server call inside an endpoint callback is refused instead of hanging" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("a");
+    var reentrant = Reentrant{ .net = &net, .stream = s.server };
+    net.conn.inner.setRxReadyNotifier(&reentrant, Reentrant.callback);
+    try net.sendPart(s.client, "b");
+    net.conn.inner.clearRxReadyNotifier();
+    try testing.expect(reentrant.calls > 0);
+    for (reentrant.errors) |err| try testing.expectEqual(@as(?anyerror, error.CalledFromPoll), err);
+
+    // Outside of the callback everything still works.
+    var buf: [2]u8 = undefined;
+    try testing.expectEqual(buf.len, try s.server.readAll(&buf));
+    try testing.expectEqualStrings("ab", &buf);
+    try s.server.writeAll("answer");
+    s.server.close();
+    net.conn.destroyStream(s.server);
+    var answer: [16]u8 = undefined;
+    const n = try readPolling(&net, s.client, &answer);
+    try testing.expectEqualStrings("answer", answer[0..n]);
+}

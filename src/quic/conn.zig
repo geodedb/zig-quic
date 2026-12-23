@@ -2141,6 +2141,9 @@ pub const Connection = struct {
     /// Install an optional readable-stream callback. The callback is invoked
     /// after `pushStreamFrame()` releases `Connection.mu`, so it can enqueue
     /// application work without participating in QUIC's connection lock order.
+    /// It runs inside the poll of the endpoint: only hand over the work, and do
+    /// not use the server objects of `transport.zig`, which wait for polls and
+    /// return `error.CalledFromPoll` here.
     pub fn setRxReadyNotifier(
         self: *Connection,
         ctx: *anyopaque,

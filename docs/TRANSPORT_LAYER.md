@@ -118,8 +118,16 @@ wait for data, flow control and congestion control. Without any progress for
 then keeps `readAll` waiting, so a server needs its own limit for a request.
 
 A server stream polls the transport while it waits, unless another thread does.
-Endpoint callbacks then run on the thread that uses the stream. They must not
-use a server stream themselves.
+Endpoint callbacks then run on the thread that uses the stream.
+
+Several threads may call `poll`. Polls and stream calls take turns: a call waits
+for the polls that run, and new polls wait for the call. A long poll timeout
+delays the stream calls of other threads by up to that time.
+
+Endpoint callbacks run inside a poll, so they must not use server streams or
+connections; hand the work to another thread. Such calls return
+`error.CalledFromPoll`. `close`, `destroyStream` and `destroyConnection` only log
+an error and do nothing.
 
 ### Closing and Ownership
 

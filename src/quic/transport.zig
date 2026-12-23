@@ -79,6 +79,10 @@ pub const QuicError = error{
     /// The stream is over, but whether the peer finished or reset it was
     /// forgotten: see `api.readStreamResult`.
     StreamEndUnknown,
+    /// A callback of the endpoint used a server stream or connection. That
+    /// would wait for the poll that runs the callback. Do it on another
+    /// thread, or after the poll.
+    CalledFromPoll,
 };
 
 /// How long a stream helper waits without any progress before it returns
@@ -146,7 +150,7 @@ const stream_ops = struct {
     }
 
     fn write(stream: anytype, data: []const u8) !usize {
-        stream.enterIo();
+        try stream.enterIo();
         defer stream.leaveIo();
         const sid = stream.quic_stream_id orelse return QuicError.StreamFailed;
         const qc = try stream.connection();
@@ -190,7 +194,7 @@ const stream_ops = struct {
     }
 
     fn readNew(stream: anytype, sid: api.QuicStreamId, buf: []u8) !usize {
-        stream.enterIo();
+        try stream.enterIo();
         defer stream.leaveIo();
         const qc = try stream.connection();
         switch (stream.recv_end) {
@@ -276,7 +280,7 @@ const stream_ops = struct {
     }
 
     fn sendEnd(stream: anytype, end: enum { fin, reset }) !void {
-        stream.enterIo();
+        try stream.enterIo();
         defer stream.leaveIo();
         const sid = stream.quic_stream_id orelse return QuicError.StreamFailed;
         const qc = try stream.connection();
@@ -302,7 +306,7 @@ const stream_ops = struct {
 
     /// Drop what the peer sends, so that the stream can end without us.
     fn stopReading(stream: anytype) void {
-        stream.enterIo();
+        stream.enterIo() catch return refuseInPoll("close");
         defer stream.leaveIo();
         const sid = stream.quic_stream_id orelse return;
         const qc = stream.connection() catch return;
@@ -313,6 +317,7 @@ const stream_ops = struct {
     }
 
     fn close(stream: anytype) void {
+        if (stream.insidePoll()) return refuseInPoll("close");
         const sid = stream.quic_stream_id orelse return;
         defer stream.quic_stream_id = null;
         const qc = stream.connection() catch return;
@@ -342,6 +347,11 @@ const stream_ops = struct {
     }
 };
 
+/// For calls that cannot return `error.CalledFromPoll`.
+fn refuseInPoll(comptime call: []const u8) void {
+    logger.err(call ++ " did nothing: a callback of the endpoint must not use server objects", .{});
+}
+
 /// Close the connection and tell the peer. Retries for a short time while the
 /// socket is full, without `poll_sync`, so that other threads go on.
 fn closeInner(qc: *api.QuicConnection, poll_sync: ?*PollSync) void {
@@ -364,116 +374,7 @@ fn closeInner(qc: *api.QuicConnection, poll_sync: ?*PollSync) void {
     }
 }
 
-/// Readers-writer synchronization for endpoint poll() vs concurrent stream I/O.
-///
-/// Endpoint poll mutates connection stream state for all active connections.
-/// Handler threads doing read/write on the same connection tree must not race
-/// with poll's mutable map access.
-pub const PollSync = struct {
-    mu: std.Io.Mutex = std.Io.Mutex.init,
-    cv: std.Io.Condition = .init,
-    /// True while `active_polls` is not 0.
-    poll_requested: bool = false,
-    /// Threads that poll or wait to poll. A stream helper may poll beside
-    /// the thread that calls `QuicTransport.poll`.
-    active_polls: u32 = 0,
-    active_io_count: u32 = 0,
-
-    pub fn enterIo(self: *PollSync) void {
-        if (pollSyncIsEntered(self)) {
-            pollSyncPush(self, false);
-            return;
-        }
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        while (self.poll_requested) {
-            self.cv.wait(io, &self.mu) catch break;
-        }
-        self.active_io_count += 1;
-        pollSyncPush(self, true);
-    }
-
-    pub fn leaveIo(self: *PollSync) void {
-        if (!pollSyncPop(self)) return;
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        if (self.active_io_count > 0) self.active_io_count -= 1;
-        // Not signal: that may wake a reader, which waits for the poll to
-        // end, instead of the poller that waits for this.
-        if (self.active_io_count == 0) self.cv.broadcast(io);
-    }
-
-    pub fn enterPoll(self: *PollSync) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        self.waitForReaders();
-    }
-
-    /// As enterPoll, but return false if another thread polls already, or if
-    /// this thread is inside enterIo and would wait for itself.
-    fn tryEnterPoll(self: *PollSync) bool {
-        if (pollSyncIsEntered(self)) return false;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        if (self.poll_requested) return false;
-        self.waitForReaders();
-        return true;
-    }
-
-    /// Register a poller. Caller holds `mu`.
-    fn waitForReaders(self: *PollSync) void {
-        self.active_polls += 1;
-        self.poll_requested = true;
-        while (self.active_io_count > 0) {
-            self.cv.wait(std.Io.Threaded.global_single_threaded.io(), &self.mu) catch break;
-        }
-    }
-
-    pub fn leavePoll(self: *PollSync) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        self.active_polls -|= 1;
-        self.poll_requested = self.active_polls != 0;
-        self.cv.broadcast(io);
-    }
-};
-
-const PollSyncFrame = struct {
-    sync: *PollSync,
-    counted: bool,
-};
-
-threadlocal var poll_sync_stack: [16]PollSyncFrame = undefined;
-threadlocal var poll_sync_stack_len: usize = 0;
-
-fn pollSyncIsEntered(sync: *PollSync) bool {
-    var i: usize = 0;
-    while (i < poll_sync_stack_len) : (i += 1) {
-        if (poll_sync_stack[i].sync == sync) return true;
-    }
-    return false;
-}
-
-fn pollSyncPush(sync: *PollSync, counted: bool) void {
-    std.debug.assert(poll_sync_stack_len < poll_sync_stack.len);
-    poll_sync_stack[poll_sync_stack_len] = .{ .sync = sync, .counted = counted };
-    poll_sync_stack_len += 1;
-}
-
-fn pollSyncPop(sync: *PollSync) bool {
-    std.debug.assert(poll_sync_stack_len > 0);
-    poll_sync_stack_len -= 1;
-    const frame = poll_sync_stack[poll_sync_stack_len];
-    std.debug.assert(frame.sync == sync);
-    return frame.counted;
-}
+pub const PollSync = @import("poll_sync.zig").PollSync;
 
 /// High-level QUIC transport for managing endpoints and connections.
 pub const QuicTransport = struct {
@@ -932,8 +833,10 @@ pub const QuicTransport = struct {
 
     /// Remove, close, and reclaim a connection wrapper and its streams. They
     /// must not be used any more. A connection that this transport does not
-    /// own, for example one that was destroyed already, is ignored.
+    /// own, for example one that was destroyed already, is ignored. Does
+    /// nothing but log an error in a callback of the endpoint.
     pub fn destroyConnection(self: *QuicTransport, conn: *QuicConnection) void {
+        if (self.poll_sync.isPolling()) return refuseInPoll("destroyConnection");
         if (!self.untrackConnection(conn)) {
             logger.warn("destroyConnection: the transport does not own this connection", .{});
             return;
@@ -952,6 +855,10 @@ pub const QuicTransport = struct {
     ///
     /// RFC 9000 §6 mandates timers for loss detection and idle timeout. We feed
     /// the endpoint so that PTO/idle timers managed by recovery (RFC 9002) fire.
+    ///
+    /// Several threads may poll. Polls and stream calls take turns: a call
+    /// waits for the polls that run, new polls wait for the call. So a long
+    /// `timeout_ms` delays stream calls of other threads by up to that time.
     pub fn poll(self: *QuicTransport, timeout_ms: u32) !void {
         if (self.endpoint) |ep| {
             const timeout_i32: i32 = if (timeout_ms > std.math.maxInt(i32))
@@ -988,7 +895,10 @@ pub const QuicConnection = struct {
     ///
     /// The streams stay valid and return `error.StreamFailed` until the
     /// transport frees this connection.
+    ///
+    /// Does nothing but log an error in a callback of the endpoint.
     pub fn close(self: *QuicConnection) void {
+        if (self.insidePoll()) return refuseInPoll("QuicConnection.close");
         const qc = blk: {
             if (self.poll_sync) |ps| ps.enterIo();
             defer if (self.poll_sync) |ps| ps.leaveIo();
@@ -1002,6 +912,16 @@ pub const QuicConnection = struct {
         };
         // The endpoint keeps the connection until the transport destroys it.
         closeInner(qc, self.poll_sync);
+    }
+
+    /// Whether this thread runs a callback of the endpoint.
+    fn insidePoll(self: *QuicConnection) bool {
+        return if (self.poll_sync) |ps| ps.isPolling() else false;
+    }
+
+    fn enterIo(self: *QuicConnection) QuicError!void {
+        const ps = self.poll_sync orelse return;
+        if (!ps.tryEnterIo()) return QuicError.CalledFromPoll;
     }
 
     fn lockStreams(self: *QuicConnection) void {
@@ -1036,7 +956,7 @@ pub const QuicConnection = struct {
         const stream = try self.allocator.create(QuicStream);
         errdefer self.allocator.destroy(stream);
 
-        if (self.poll_sync) |ps| ps.enterIo();
+        try self.enterIo();
         defer {
             if (self.poll_sync) |ps| ps.leaveIo();
         }
@@ -1072,7 +992,7 @@ pub const QuicConnection = struct {
         const stream = try self.allocator.create(QuicStream);
         errdefer self.allocator.destroy(stream);
 
-        if (self.poll_sync) |ps| ps.enterIo();
+        try self.enterIo();
         defer {
             if (self.poll_sync) |ps| ps.leaveIo();
         }
@@ -1138,7 +1058,12 @@ pub const QuicConnection = struct {
     /// `close` or `finish` first, or the peer waits for the end of the stream,
     /// which stays open. A stream that this connection does not own, for example one
     /// that was destroyed already, is ignored.
+    ///
+    /// Waits for running polls. In a callback of the endpoint, which runs
+    /// inside a poll, this does nothing but log an error; the stream is then
+    /// still valid, and freed with its connection at the latest.
     pub fn destroyStream(self: *QuicConnection, stream: *QuicStream) void {
+        if (self.insidePoll()) return refuseInPoll("destroyStream");
         if (!self.untrackStream(stream)) {
             logger.warn("destroyStream: the connection does not own this stream", .{});
             return;
@@ -1196,8 +1121,13 @@ pub const QuicStream = struct {
         return self.parent_connection.quic_connection orelse QuicError.StreamFailed;
     }
 
-    fn enterIo(self: *QuicStream) void {
-        if (self.poll_sync) |ps| ps.enterIo();
+    fn insidePoll(self: *QuicStream) bool {
+        return if (self.poll_sync) |ps| ps.isPolling() else false;
+    }
+
+    fn enterIo(self: *QuicStream) QuicError!void {
+        const ps = self.poll_sync orelse return;
+        if (!ps.tryEnterIo()) return QuicError.CalledFromPoll;
     }
 
     fn leaveIo(self: *QuicStream) void {
@@ -1231,7 +1161,8 @@ pub const QuicStream = struct {
     ///
     /// If no other thread polls the transport, this does, and the callbacks
     /// of the endpoint then run on this thread, for all connections. They must
-    /// not use a server stream, which would wait for the poll they run in.
+    /// not use a server stream, which would wait for the poll they run in:
+    /// that returns `error.CalledFromPoll`.
     ///
     /// This cannot make progress while the calling thread is inside
     /// `PollSync.enterIo`. While another thread stays there, this waits for it
@@ -1543,7 +1474,10 @@ pub const QuicClientStream = struct {
     }
 
     /// `QuicClient` has no PollSync; `api` locks the connection.
-    fn enterIo(_: *QuicClientStream) void {}
+    fn insidePoll(_: *QuicClientStream) bool {
+        return false;
+    }
+    fn enterIo(_: *QuicClientStream) QuicError!void {}
     fn leaveIo(_: *QuicClientStream) void {}
 
     fn waitForNetwork(self: *QuicClientStream) void {
