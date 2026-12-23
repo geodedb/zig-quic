@@ -66,9 +66,15 @@ pub const QuicConfig = struct {
     // Transport idle timeout (RFC 9000 §10.1) and UDP payload limit (RFC 9000 §14.1)
     max_idle_timeout_ms: u32 = 30000,
     max_udp_payload: u16 = 1350,
-    // TLS certificate chain/key (server) and trust anchors (client) (RFC 9001 §4.4)
+    // Paths of TLS files. The endpoint does NOT read these files; use the
+    // inline_* fields below. `cert_path` has one effect: when it is set,
+    // Endpoint.init gives the endpoint the server role. QuicTransport loads
+    // the files at its own cert_path and key_path into the inline fields.
     cert_path: ?[]const u8 = null,
     key_path: ?[]const u8 = null,
+    /// Has no effect. Trust anchors come from `inline_ca_chain_der` (client)
+    /// and `inline_client_ca_der` (server), or else from the process-wide
+    /// trust store. Only `require_client_cert` requires client certificates.
     ca_path: ?[]const u8 = null,
     /// Controls TLS certificate validation only. When true, self-signed and
     /// expired certificates are accepted. Does NOT affect Retry integrity
@@ -112,8 +118,9 @@ pub const QuicConfig = struct {
     inline_client_priv_key: ?[]const u8 = null,
     // Client trust anchors: DER-encoded CA certificate chain (RFC 9001 §4.4, RFC 5280 §6.1).
     // When set, the client adds these to its trust store AND completes a leaf-only
-    // server chain with them before path validation. Loaded from `ca_path` by the
-    // caller (e.g. geode cluster TLS) so the api-client path actually honors the CA.
+    // server chain with them before path validation. The caller has to load them
+    // (geode's cluster TLS does); `ca_path` is not read. null leaves only the
+    // process-wide trust store, which trusts nothing unless the application sets it.
     // Backing memory must outlive every TLS context created from this config.
     inline_ca_chain_der: ?[]const []const u8 = null,
     // mTLS server: DER CA certificates trusted for CLIENT certificates (RFC 8446

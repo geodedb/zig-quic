@@ -175,7 +175,11 @@ pub const QuicTransport = struct {
         /// Path to the TLS private key file.
         /// Required for secure server operation.
         key_path: ?[]const u8 = null,
-        /// Optional path to CA certificate for client authentication (RFC 9001 §4.4.2).
+        /// Has no effect: the file is not read, and client certificates are
+        /// not required because of it. Set `require_client_cert` for that.
+        /// Client certificates are then checked against the process-wide trust
+        /// store. To give the CA certificates directly, create the endpoint
+        /// through `api` with `QuicConfig.inline_client_ca_der`.
         ca_path: ?[]const u8 = null,
         /// Controls TLS certificate validation only. When true, self-signed and
         /// expired certificates are accepted. Does NOT affect Retry integrity
@@ -187,6 +191,7 @@ pub const QuicTransport = struct {
         /// Auto-generate a self-signed certificate if cert/key are missing. Off by default.
         auto_generate_certs: bool = false,
         /// Require client certificate authentication (mTLS). Server only.
+        /// This alone decides it; see `ca_path` for the trusted CAs.
         require_client_cert: bool = false,
     };
 
@@ -375,8 +380,10 @@ pub const QuicTransport = struct {
         logger.debugPrint("{{\"level\":\"DEBUG\",\"component\":\"quic_server\",\"msg\":\"endpoint initialized successfully\"}}\n", .{});
 
         // Print startup log in JSON format
-        if (self.config.ca_path != null) {
+        if (self.config.require_client_cert) {
             logger.debugPrint("{{\"level\":\"INFO\",\"msg\":\"mTLS: client certs required\"}}\n", .{});
+        } else if (self.config.ca_path != null) {
+            logger.err("quic_server: ca_path is set but require_client_cert is not: clients are NOT authenticated", .{});
         }
         logger.debugPrint("{{\"component\":\"transport\",\"transport\":\"quic\",\"tls\":\"true\",\"port\":{d}}}\n", .{self.config.port});
     }
@@ -973,7 +980,14 @@ pub const QuicClient = struct {
         self.server_port = port;
     }
 
-    /// Extended connection with custom CA, certificate, and key paths for mutual TLS authentication.
+    /// Connect with certificate validation. `ca` is mandatory, but the files at
+    /// `ca`, `cert` and `key` are NOT loaded: the server is checked against the
+    /// process-wide trust store, and no client certificate is sent. A `cert`
+    /// also gives the endpoint the server role, so pass null.
+    ///
+    /// To use a CA or a client certificate of your own, connect through `api`
+    /// with `QuicConfig.inline_ca_chain_der`, `inline_client_cert_der` and
+    /// `inline_client_priv_key`.
     pub fn connectEx(self: *QuicClient, address: []const u8, port: u16, ca: ?[]const u8, cert: ?[]const u8, key: ?[]const u8) !void {
         const normalized_address = if (std.mem.eql(u8, address, "localhost"))
             "127.0.0.1"

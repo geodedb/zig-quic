@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Known issues
+
+- `ca_path` in `QuicConfig` and `QuicTransport.Config`, and the paths given to `QuicClient.connectEx`, are not loaded. Trust anchors come from `inline_ca_chain_der` and `inline_client_ca_der`, or else from the process-wide trust store. Client certificates are required only with `require_client_cert`; `QuicTransport` now logs an error when `ca_path` is set without it.
+
 ### Added
 
 - `Connection.peer_close_code` holds the error code of the CONNECTION_CLOSE with which the peer ended the handshake.

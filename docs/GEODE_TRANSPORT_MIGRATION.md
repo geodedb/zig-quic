@@ -111,7 +111,7 @@ defer allocator.free(line);
 2. `destroyConnection` removes wrapper tracking immediately and defers endpoint destruction safely.
 3. `drainPendingDestroy` must run on the thread that drives poll/accept.
 4. `waitForHandshake(timeout_secs)` is required before opening/using streams.
-5. `connectEx` is fail-closed when CA material is missing.
+5. `connectEx` is fail-closed when no CA path is given. It does not load the file; the process-wide trust store decides.
 6. Client idle timeout defaults to 300s for parity with long-running stream workloads.
 
 ## Certificate And TLS Notes
