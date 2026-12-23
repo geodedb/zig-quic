@@ -169,7 +169,7 @@ const Snapshot = struct {
     pending: bool,
     entries: u32,
     rx_credit: u64,
-    last_rx_ns: i128,
+    last_rx_ns: i64,
     ecn: @FieldType(Connection, "ecn_app"),
     largest_received: u64,
     packets_sent: u64,
@@ -180,7 +180,7 @@ const Snapshot = struct {
             .pending = s.conn.path_validation_pending,
             .entries = s.server.conns.count(),
             .rx_credit = s.conn.bytes_rx_unvalidated,
-            .last_rx_ns = s.conn.last_rx_ns,
+            .last_rx_ns = s.conn.idle.last_rx_ns.load(.monotonic),
             .ecn = s.conn.ecn_app,
             .largest_received = s.conn.pn_app.max,
             .packets_sent = s.conn.pn_app_tx,
@@ -383,7 +383,7 @@ test "frames behind CONNECTION_CLOSE are not processed" {
     _ = try s.deliver(s.home, &(.{ 0x1c, 0, 0, 0, 0x1a } ++ "pathdata".* ++ .{ 0x08, 0, 'x' }));
     try testing.expect(s.conn.closed);
     try testing.expectEqual(@as(usize, 0), s.server.captureLen());
-    try testing.expectError(error.WouldBlock, s.conn.acceptStream());
+    try testing.expectError(error.ConnectionClosed, s.conn.acceptStream());
 }
 
 test "many source ports leave a bounded number of map entries" {
@@ -928,14 +928,14 @@ test "a duplicate counts neither for ECN nor for the limit nor as a sign of life
     try testing.expectEqual(marks + 2, s.conn.ecn_app.ce);
     try testing.expectEqual(credit + pkt.len + later.len, s.conn.bytes_rx_unvalidated);
 
-    s.conn.last_rx_ns = 1;
+    s.conn.idle.last_rx_ns.store(1, .monotonic);
     for ([_]SockAddr{ s.home, address(4001) }) |from| {
         s.server.testInjectWithEcn(from, pkt, ce);
         s.server.testInjectWithEcn(from, later, ce);
     }
     try testing.expectEqual(marks + 2, s.conn.ecn_app.ce);
     try testing.expectEqual(credit + pkt.len + later.len, s.conn.bytes_rx_unvalidated);
-    try testing.expectEqual(@as(i128, 1), s.conn.last_rx_ns);
+    try testing.expectEqual(@as(i64, 1), s.conn.idle.last_rx_ns.load(.monotonic));
 }
 
 test "a Handshake packet that does not authenticate has no ECN count" {
@@ -970,19 +970,21 @@ test "an address closes older connections only when it is validated" {
     defer client.deinit();
     const older = try s.acceptFrom(&client);
 
-    // The other connection has had its sweep; this one's is to come.
+    // As if it had been there before this one: a younger one stays open.
+    older.idle.created_ns = s.conn.idle.created_ns - 1;
+    // It has had its sweep; the one of this connection is to come.
     older.stale_swept = true;
     s.conn.stale_swept = false;
     _ = try s.deliver(older.peer, &ping);
     try testing.expect(s.at(older.peer));
     try testing.expect(!s.conn.address_validated);
-    s.server.last_reap_sweep_ms = 0;
+    s.server.last_sweep_ns.store(0, .release);
     try s.pair.pollServer();
     try testing.expect(!older.closed);
     // The sweep waits for the address.
     try s.answerChallenge(older.peer);
     try testing.expect(s.conn.address_validated);
-    s.server.last_reap_sweep_ms = 0;
+    s.server.last_sweep_ns.store(0, .release);
     try s.pair.pollServer();
     try testing.expect(older.closed);
 }
@@ -1078,7 +1080,7 @@ test "a connection that a restarted client left behind is closed" {
     const newer = try s.acceptFrom(&client);
     try testing.expect(newer != left);
     try testing.expect(SockAddr.eq(&newer.peer, &left.peer));
-    s.server.last_reap_sweep_ms = 0;
+    s.server.last_sweep_ns.store(0, .release);
     try s.pair.pollServer();
     try testing.expect(left.closed);
     try testing.expect(!newer.closed);

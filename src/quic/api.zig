@@ -297,6 +297,16 @@ pub fn peerCloseCode(conn: *Connection) ?u64 {
     return if (conn.closed) conn.peer_close_code else null;
 }
 
+pub const CloseReason = conn_mod.CloseReason;
+
+/// Why the connection ended, or null while it is open.
+///
+/// Writes to a connection that ended return `error.ConnectionClosed`. Reads
+/// return what arrived before, and then the same error.
+pub fn closeReason(conn: *const Connection) ?CloseReason {
+    return conn.closeReason();
+}
+
 /// Retrieve the negotiated ALPN protocol string, if any.
 ///
 /// RFC 9001 §4.6 negotiates application protocols via TLS ALPN. QUIC exposes
@@ -336,6 +346,10 @@ pub fn maxDatagramPayload(conn: *Connection) usize {
 ///
 /// Per RFC 9221 §5, DATAGRAM reception is unreliable and unordered. The helper
 /// exposes this by returning the raw payload length without imposing ordering.
+///
+/// After `error.WouldBlock`, wait with a time limit and read again: nothing wakes
+/// the caller when the last packet of a closed connection brings no data.
+/// `error.ConnectionClosed` is final.
 pub fn recvDatagram(conn: *Connection, buf: []u8) !usize {
     return conn.popDatagram(buf);
 }
@@ -422,6 +436,8 @@ pub fn openUni(conn: *Connection) !QuicStreamId {
 ///
 /// Stream acceptance honours the MAX_STREAMS flow control described in RFC 9000
 /// §4.7; if the peer exhausts credit the underlying connection will block.
+///
+/// After `error.WouldBlock`, wait with a time limit and call again; see `readStream`.
 pub fn acceptStream(conn: *Connection) !QuicStreamId {
     return conn.acceptStream();
 }
@@ -451,6 +467,10 @@ pub fn writeStream(conn: *Connection, stream_id: QuicStreamId, data: []const u8,
 ///
 /// Data arrives in-order within a stream per RFC 9000 §2.2. Partial reads follow
 /// from the fragmentation rules and receiver flow control in §4.1.
+///
+/// After `error.WouldBlock`, wait with a time limit and read again: nothing wakes
+/// the caller when the last packet of a closed connection brings no data.
+/// `error.ConnectionClosed` is final.
 pub fn readStream(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !usize {
     return conn.readStream(stream_id, buffer);
 }

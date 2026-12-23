@@ -22,6 +22,7 @@ pub const test_roots = std.StaticStringMap(void).initComptime(.{
     .{"tests/test_concurrent_handshake_race.zig"},
     .{"tests/test_concurrent_load.zig"},
     .{"tests/test_connect_failure.zig"},
+    .{"tests/test_connection_expiry.zig"},
     .{"tests/test_connection_flow_control.zig"},
     .{"tests/test_contention_load.zig"},
     .{"tests/test_control_frame_retransmission.zig"},

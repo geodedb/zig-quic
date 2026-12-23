@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `Connection.peer_close_code` holds the error code of the CONNECTION_CLOSE with which the peer ended the handshake.
+- `api.closeReason` tells why a connection ended: closed by the peer, closed locally, idle timeout, handshake timeout, or a silent peer (`dead_conn_reap_ms`).
+- `QuicTransport.Config.handshake_timeout_ms`, `max_half_open_connections` and `keep_alive_interval_ms`; `QuicClient.handshake_timeout_ms`, `idle_timeout_ms` and `keep_alive_interval_ms`. `QuicClient.waitForHandshake` returns `error.HandshakeTimeout` when the first of them ends a longer wait.
+- `QuicConfig.handshake_timeout_ms`, `max_half_open_connections` (default 1024) and `keep_alive_interval_ms` (default 0, off).
 
 ### Changed
 
@@ -25,24 +28,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** the endpoint API does not load `ca_path` in `QuicConfig`, and no longer ignores it. Creating an endpoint fails with `error.CaPathNotLoaded` if `ca_path` is set without `inline_ca_chain_der` (client) or `inline_client_ca_der` (server), and with `error.CaPathWithoutRequireClientCert` on a server without `require_client_cert`. Before, the process-wide trust store decided.
 - **Breaking:** an empty `inline_ca_chain_der` or `inline_client_ca_der` fails with `error.EmptyTrustAnchors` when the endpoint is created. TLS would treat it like none and use the process-wide trust store.
 - The default build and `zig build cli` no longer install `qns-endpoint`, an interop test program that can skip peer authentication. Build it with `zig build qns-endpoint`.
-- A server with `enable_retry = false` answers new clients with a Retry while 512 of its connections, or half of `max_connections` if that is less, have a client whose address is not validated. Such a client needs one more round trip.
-- `max_connections` counts the open connections of clients. Before, a server with `enable_retry = true`, the default, admitted up to twice the configured value, because a client that answers a Retry took half a place. Raise the value if you relied on that. Closed connections do not count; the application frees them with `destroy`.
+- A server with `enable_retry = false` answers new clients with a Retry while 512 of its connections, or half of `max_connections` or of `max_half_open_connections` if that is less, have a client whose address is not validated. Such a client needs one more round trip.
+- `max_connections` counts the open connections of clients. Before, a server with `enable_retry = true`, the default, admitted up to twice the configured value, because a client that answers a Retry took half a place. Raise the value if you relied on that. A closed connection that the application holds does not count; the application frees it with `destroy`.
 - `token_secret` and `token_expiry_ms` now matter also with `enable_retry = false`.
 - `popAccepted` and `waitForAccepted` return connections in the order of their arrival.
 - A Retry token no longer works between this version and v0.1.60 or older. Upgrade servers that share `token_secret` together.
 - Several servers behind one address need the same `token_secret`, or a load balancer that chooses by the client's address and port. Otherwise the connection fails if the Initial packet that answers a Retry reaches another server. This can now happen with `enable_retry = false` too.
 - A client discards 1-RTT packets from another address than the one it connected to (RFC 9000 §9). A server on a host with several addresses must answer from the address that was contacted; if it did not, the handshake already failed before. An endpoint of this library that is bound to a wildcard address leaves the source address to the operating system, so on such a host bind it to the address that clients use.
+- **The idle timeout is enforced** (RFC 9000 §10.1), by servers and clients. A connection without a packet from the peer for the smaller non-zero `max_idle_timeout` of both sides (default 30 s), but at least three PTOs (30 s at most), closes silently. Before, `max_idle_timeout_ms` was only advertised by servers, and a connection to a peer that had left was probed for ever. A connection that is quiet on purpose needs a larger value on both sides, or `keep_alive_interval_ms` on one of them.
+- Clients advertise their `max_idle_timeout_ms`.
+- A handshake that is not complete after `handshake_timeout_ms` (default 30 s) ends the connection. A client reports `error.HandshakeTimeout` in `last_handshake_error`.
+- The endpoint frees a closed connection that the application never accepted. One that completed its handshake and waits in the accept queue stays until its idle timeout (30 s when neither side has one), so that it can still be accepted and read. Such connections count towards `max_connections` until then. A connection from `accept` or `connect` still belongs to the application, which frees it with `api.destroy`.
+- `dead_conn_reap_ms` counts only authenticated, new packets as a sign of life, and closes older connections of the same address only after the new peer's Finished is verified.
+- `poll` returns after at most one second while the endpoint has connections.
+- Calls that send on a connection that ended return `error.ConnectionClosed`: `writeStream`, `openStream`, `closeStream`, `resetStream` and `sendDatagram`. Before, they succeeded and sent packets to a peer that was gone. `readStream`, `acceptStream` and `recvDatagram` return what arrived before the end, and then this error instead of `error.WouldBlock`.
+- Destroying connections searches the endpoint's route cache once per batch, and not at all for connections without 1-RTT packets. A server searched all 65,536 slots for each connection while it held the endpoint lock.
 
 ### Fixed
 
 - A handshake that TLS refuses now ends at once, and the peer receives the reason in CONNECTION_CLOSE. Before, both sides could wait for a timeout.
-- The endpoint now frees a server connection whose handshake fails before the application has accepted it. A connection that the application holds stays valid until the application destroys it.
 - `connect` returns the error when TLS cannot start, for example with a client certificate but no key. Before, it returned a connection that could never complete its handshake.
 - `QuicClient.connect`, `connectInsecure` and `connectEx` free everything when they fail. Before, `connectEx` freed its configuration while the endpoint still used it, and `deinit` freed it again; after a failure of the others, a second call leaked the first endpoint.
 - `QuicTransport` frees its configuration, certificate and private key in `deinit`, and when `listen` fails. Before, they leaked. Private keys loaded from files are wiped before they are freed.
 - A second connect on a connected `QuicClient` fails with `error.AlreadyConnected`, and a second `QuicTransport.listen` with `error.AlreadyListening`. Before, they leaked the first endpoint.
 - After a TLS error, the endpoint sends no more CRYPTO frames.
-- With `defer_accept_until_stream`, a server connection that ended before the application saw it stayed in memory until the endpoint was destroyed. The endpoint now frees it.
 - With several poll workers, a worker could use a connection that another one had just freed. This concerned short header packets behind a long header packet in the same datagram, and Version Negotiation packets. Both now hold a reference to the connection.
 - Three more cases in which a connection could be freed while the endpoint still used it: a failed `connect` while another thread polls the endpoint, a teardown in a cancelled `std.Io` task, and a new server connection that runs out of memory.
 - A Retry token is valid only for the address, port and connection ID it was issued for.

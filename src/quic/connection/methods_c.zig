@@ -49,6 +49,7 @@ pub fn bind(comptime Connection: type) type {
                 logger.debugPrint("[PHASE51] ERROR in rec.onPacketSent: {s}\n", .{@errorName(err)});
             };
 
+            if (ack_eliciting) self.idle.onAckElicitingSent();
             self.pn_app_tx +%= 1;
             // After counting this packet: it was protected with the current
             // keys, so an update it triggers starts at the next packet
@@ -154,6 +155,7 @@ pub fn bind(comptime Connection: type) type {
         /// Notify recovery of sent packet (per-space) for loss tracking & congestion control.
         pub fn onPacketSent(self: *Connection, space: recovery.PacketNumberSpace, pn: u64, bytes: usize, ack_eliciting: bool) void {
             self.markPtoDirty(); // #182: notify endpoint dirty-set
+            if (ack_eliciting) self.idle.onAckElicitingSent();
             // Record via Recovery (authoritative)
             const now_i = compat.nanoTimestamp();
             const now_ns: u64 = @intCast(if (now_i > 0) now_i else 0);
@@ -372,7 +374,7 @@ pub fn bind(comptime Connection: type) type {
             defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
             if (self.incoming_stream_queue.items.len == 0) {
-                return error.WouldBlock;
+                return self.nothingReceived();
             }
 
             // Remove and return a stream from the queue.
@@ -381,7 +383,7 @@ pub fn bind(comptime Connection: type) type {
             // were read to the end and must not get new state.
             var stream_id = self.incoming_stream_queue.swapRemove(0);
             while (self.isStreamRetired(stream_id)) {
-                if (self.incoming_stream_queue.items.len == 0) return error.WouldBlock;
+                if (self.incoming_stream_queue.items.len == 0) return self.nothingReceived();
                 stream_id = self.incoming_stream_queue.swapRemove(0);
             }
 
@@ -529,6 +531,7 @@ pub fn bind(comptime Connection: type) type {
                 try self.reset_tokens.append(self.allocator.*, .{ .sequence = 0, .token = token });
             }
             try applyPeerLimits(self, &tp_dec);
+            self.idle.peer_timeout_ms.store(tp_dec.max_idle_timeout orelse 0, .monotonic);
             if (tp_dec.ack_delay_exponent) |v| {
                 if (v <= 20) self.ack_delay_exponent = @intCast(v); // cap defensively
             }

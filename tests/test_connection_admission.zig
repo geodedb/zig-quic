@@ -276,6 +276,38 @@ test "clients beyond the limit for unvalidated addresses are admitted after a Re
     }
 }
 
+test "Retry starts before unvalidated clients use up the half-open connections" {
+    for (accept_modes) |defer_accept| {
+        errdefer std.debug.print("deferred accept {}\n", .{defer_accept});
+        // The smallest limit has no room to share: every client gets a Retry.
+        for ([_]usize{ 1, 4 }) |half_open| {
+            var s: Server = undefined;
+            try s.start(.{ .alpn = &.{}, .enable_retry = false, .defer_accept_until_stream = defer_accept, .max_half_open_connections = half_open });
+            defer s.stop();
+            for (0..20) |i| try s.injectInitial(@intCast(5000 + i), .{});
+            try s.expectConnections(half_open / 2);
+            try testing.expectEqual(@as(u32, @intCast(half_open / 2)), s.ep.unvalidated_count.load(.acquire));
+            s.ep.captureClear();
+
+            // A client that answers the Retry still finds room.
+            try s.injectInitial(6000, .{});
+            const retry = try s.takeRetry();
+            defer a.free(retry.bytes);
+            try s.injectInitial(6000, .{ .dcid = retry.scid, .token = retry.token, .pn = 1 });
+            try s.expectConnections(half_open / 2 + 1);
+
+            // Both counts return to 0 when the handshake limit ends them.
+            const hooks = @import("quic_endpoint").testing_hooks;
+            hooks.sweepConnections(&s.ep, (support.nowMs() + 31_000) * std.time.ns_per_ms);
+            _ = try s.ep.pollWithStats(0);
+            try s.expectConnections(0);
+            try testing.expectEqual(@as(usize, 0), s.ep.retired.items.len);
+            try testing.expectEqual(@as(u32, 0), s.ep.unvalidated_count.load(.acquire));
+            try testing.expectEqual(@as(u32, 0), s.ep.half_open_count.load(.acquire));
+        }
+    }
+}
+
 fn completeHandshake(pair: *support.Pair) !void {
     const deadline = support.nowMs() + support.exchange_timeout_ms;
     while (support.nowMs() < deadline) {

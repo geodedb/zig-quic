@@ -329,7 +329,7 @@ pub fn processShortHeaderResolved(
             if (ctx.test_capture_enabled) {
                 logger.debugPrint("stateless-reset: closing connection\n", .{});
             }
-            conn.markClosed();
+            conn.markClosedBecause(.closed_by_peer);
         }
         return;
     };
@@ -441,10 +441,6 @@ pub fn processShortHeaderResolved(
     // from another address counts for that one, if it moves there.
     if (!from_new_address) conn.addRxUnvalidated(bytes.len);
     if (ecn_bits) |e| conn.onEcnMark(.Application, e);
-    // For the dead-connection reaper. Only endpoints that use it pay for
-    // reading the clock.
-    if (ctx.cfg.dead_conn_reap_ms != 0) conn.last_rx_ns = compat.nanoTimestamp();
-
     conn.trackRecvPnApp(pn_full);
 
     // PHASE 42 PART 20: Comprehensive packet number tracking debug logging
@@ -612,7 +608,8 @@ pub fn processShortHeaderResolved(
 
     // Handle CONNECTION_CLOSE frame (RFC 9000 §10.2)
     if (frame_result.saw_close) {
-        conn.markClosed();
+        // Our own close, for a frame that was refused, has its reason already.
+        conn.markClosedBecause(.closed_by_peer);
 
         if (ctx.test_capture_enabled) {
             logger.debugPrint("❌ CONNECTION_CLOSE received, closing connection\n", .{});

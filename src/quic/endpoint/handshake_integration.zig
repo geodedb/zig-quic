@@ -486,6 +486,7 @@ fn onPeerFinished(ctx: *tls13.Context) !void {
 
     // Mark that peer's Finished has been verified
     conn.peer_finished_verified = true;
+    conn.releaseHalfOpenSlot();
     // The error of a packet that was dropped on the way here did not end the
     // handshake. It must not appear as the reason for a later close.
     conn.last_handshake_error = null;
@@ -1425,6 +1426,8 @@ pub fn setupClientTransportParams(
     // This is the SCID the client is using (our_scid), also when it is empty.
     tpp.initial_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
 
+    // We enforce it, so the server must know (RFC 9000 §10.1).
+    tpp.max_idle_timeout = quic_cfg.max_idle_timeout_ms;
     // Encode UDP payload and flow-control limits from local defaults (RFC 9000 §14.1, §4.1, §4.6)
     tpp.max_udp_payload_size = advertisedMaxUdpPayload(quic_cfg);
     tpp.initial_max_data = conn.local_max_data;

@@ -248,6 +248,10 @@ test "transport geode compat: listen applies config and tryAccept is null when i
         .max_connections = 17,
         .max_data = 5000,
         .max_stream_data = 3000,
+        .handshake_timeout_ms = 60_000,
+        .max_half_open_connections = 9,
+        .idle_timeout_ms = 45_000,
+        .keep_alive_interval_ms = 20_000,
         .cert_path = "tests/certs/cert.pem",
         .key_path = "tests/certs/key.pem",
         .allow_insecure = true,
@@ -256,9 +260,14 @@ test "transport geode compat: listen applies config and tryAccept is null when i
 
     try qt.listen();
     try testing.expect(qt.endpoint != null);
+    const cfg = qt.endpoint.?.cfg;
     // tests/test_connection_flow_control.zig checks what the endpoint does with these.
-    try testing.expectEqual(@as(u64, 5000), qt.endpoint.?.cfg.max_data);
-    try testing.expectEqual(@as(u64, 3000), qt.endpoint.?.cfg.max_stream_data);
+    try testing.expectEqual(@as(u64, 5000), cfg.max_data);
+    try testing.expectEqual(@as(u64, 3000), cfg.max_stream_data);
+    try testing.expectEqual(@as(u32, 60_000), cfg.handshake_timeout_ms);
+    try testing.expectEqual(@as(usize, 9), cfg.max_half_open_connections);
+    try testing.expectEqual(@as(u32, 45_000), cfg.max_idle_timeout_ms);
+    try testing.expectEqual(@as(u32, 20_000), cfg.keep_alive_interval_ms);
     try testing.expect(qt.tryAccept() == null);
     try qt.poll(1);
 }

@@ -475,6 +475,7 @@ const Transfer = struct {
         // No data yet, or not even the stream.
         const n = self.receiver.readStream(id, buf[0..self.read_size]) catch |err| switch (err) {
             error.WouldBlock, error.InvalidStream => return false,
+            error.ConnectionClosed => return err,
         };
         if (n == 0) return true;
         self.reads += 1;

@@ -425,18 +425,21 @@ const min_initial_dcid_len: usize = 8;
 /// allocator adds to 256 small allocations and the connections themselves.
 const max_unvalidated_connections: usize = 512;
 
-/// At most half of all connections, so that some are left for the clients that
-/// answer a Retry. With `max_connections = 1` nothing is left: one client that
-/// is not validated then keeps out all others.
-fn unvalidatedLimit(max_connections: usize) usize {
-    if (max_connections == 0) return max_unvalidated_connections;
-    return @max(1, @min(max_unvalidated_connections, max_connections / 2));
+/// At most half of all connections, and of the half-open ones, so that some are
+/// left for the clients that answer a Retry. With `max_connections = 1` nothing
+/// is left: one client that is not validated then keeps out all others.
+fn unvalidatedLimit(max_connections: usize, max_half_open: usize) usize {
+    var limit = max_unvalidated_connections;
+    if (max_connections != 0) limit = @min(limit, @max(1, max_connections / 2));
+    // 0 for a limit of one half-open connection: then every client gets a Retry.
+    if (max_half_open != 0) limit = @min(limit, max_half_open / 2);
+    return limit;
 }
 
 fn needsRetry(ctx: *const RxContext) bool {
     if (ctx.cfg.enable_retry) return true;
     const count = ctx.unvalidated_count orelse return false;
-    return count.load(.acquire) >= unvalidatedLimit(ctx.max_connections);
+    return count.load(.acquire) >= unvalidatedLimit(ctx.max_connections, ctx.cfg.max_half_open_connections);
 }
 
 /// What a Retry token is bound to. The token module authenticates it as the
@@ -593,10 +596,18 @@ pub fn prepareInitialConnection(
         // RFC 9000 §8.1 recommends servers implement rate-limiting to prevent DoS.
         // When at capacity, silently drop the Initial packet (do not send error to avoid amplification).
         const open_count = ctx.open_count orelse return .consumed;
-        if (ctx.max_connections > 0 and open_count.load(.acquire) >= ctx.max_connections) {
+        // Closed connections that the endpoint has not freed yet count too:
+        // they hold the same memory.
+        const unfreed = if (ctx.unowned_retired) |n| n.* else 0;
+        if (ctx.max_connections > 0 and open_count.load(.acquire) + unfreed >= ctx.max_connections) {
             logger.debugPrint("processInitial: Connection limit reached ({}), dropping Initial packet\n", .{ctx.max_connections});
             return .consumed; // Drop packet - do not create connection
         }
+        const half_open_limit = ctx.cfg.max_half_open_connections;
+        if (ctx.half_open_count) |count| if (half_open_limit != 0 and count.load(.acquire) >= half_open_limit) {
+            logger.debugPrint("processInitial: {d} half-open connections, dropping Initial packet\n", .{half_open_limit});
+            return .consumed;
+        };
         // After the checks that cost less, and before anything that lasts.
         if (!authenticated) return .unauthenticated;
 
@@ -698,6 +709,10 @@ pub fn prepareInitialConnection(
             c_new.accepted_enqueued = true;
         }
 
+        if (ctx.half_open_count) |count| {
+            _ = count.fetchAdd(1, .acq_rel);
+            c_new.half_open_slot.store(count, .release);
+        }
         _ = open_count.fetchAdd(1, .acq_rel);
         c_new.open_slot.store(open_count, .release);
         if (!c_new.address_validated) if (ctx.unvalidated_count) |count| {
@@ -763,7 +778,7 @@ fn closeOnInitial(conn: *conn_mod.Connection, peer_code: u64) void {
     defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
     conn.peer_close_code = peer_code;
     conn.last_handshake_error = error.ConnectionClosedByPeer;
-    conn.markClosed();
+    conn.markClosedBecause(.closed_by_peer);
 }
 
 /// `opened` is this packet, if it was decrypted already. It stays the caller's.
@@ -1027,7 +1042,7 @@ pub fn processInitialResolved(
                 // say so (RFC 9000 §10.2.3). Once there are Handshake keys, it
                 // uses those, and this packet may be forged. A server ignores
                 // it: a client that refused ServerHello has no other keys
-                // either, but the idle timeout ends such a connection.
+                // either, but the handshake limit ends such a connection.
                 closeOnInitial(conn, close.error_code);
                 return;
             },

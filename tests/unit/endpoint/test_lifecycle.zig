@@ -6,7 +6,7 @@
 //
 // ROOT CAUSE (k8s Raft cluster strand, iter-3): the QUIC server endpoint never
 // reaped a connection whose peer silently vanished (a churned/rescheduled pod).
-// `IdleTimer` (connection/idle.zig) and `closeStaleConnectionsForPeer` both
+// An idle timer and `closeStaleConnectionsForPeer` both
 // existed but were DEAD CODE -- never wired. A dead pod's connection lingered in
 // `endpoint.conns` forever (the ~12-minute `proto_reader stall idle_ms=706702`
 // symptom) and, when the replacement pod reconnected from a recycled address,
@@ -19,6 +19,9 @@
 //   * same-peer stale close on a fresh server handshake
 //     (`closeStaleConnectionsForPeer` / `samePeerConn`), giving instant recovery
 //     when a churned pod reconnects from a recycled address.
+//
+// The same sweep now also applies the handshake deadline and the RFC 9000 §10.1
+// idle timeout, by default: see tests/test_connection_expiry.zig.
 //
 // These tests pin the PURE decision logic (no sockets/TLS). The end-to-end churn
 // recovery is exercised by geode's k8s gate (owed) -- the in-repo QUIC stub makes

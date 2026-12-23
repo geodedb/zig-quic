@@ -628,12 +628,17 @@ const long_alpn = blk: {
     break :blk protos;
 };
 
-/// How many of `count` polls end early although nothing arrives.
+/// How many of `count` polls end early although nothing arrives. The connection
+/// sweep, which wakes a poll once per second, is always further away.
 fn shortPolls(r: *Run, count: usize) !usize {
-    r.server.count_polls = 1000;
+    const wait_ms = 500;
+    r.server.count_polls = wait_ms;
     defer r.server.count_polls = null;
     r.server.short_polls = 0;
-    for (0..count) |_| _ = try r.pair.server.pollWithStats(1000);
+    for (0..count) |_| {
+        r.pair.server.last_sweep_ns.store(support.nowMs() * std.time.ns_per_ms, .release);
+        _ = try r.pair.server.pollWithStats(wait_ms);
+    }
     return r.server.short_polls;
 }
 
