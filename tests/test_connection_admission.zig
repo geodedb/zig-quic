@@ -755,6 +755,19 @@ test "a Retry token for an IPv6 address is not valid for an IPv4 address" {
     try s.expectConnections(1);
 }
 
+test "a PATH_RESPONSE gives the place of an unvalidated connection back" {
+    var s: Server = undefined;
+    try s.start(.{ .alpn = &.{}, .enable_retry = false });
+    defer s.stop();
+    try s.injectInitial(5000, .{});
+    try testing.expectEqual(@as(u32, 1), s.ep.unvalidated_count.load(.acquire));
+    const c = try s.connection();
+    c.path_validation_pending = true;
+    try testing.expect(c.onPathResponse(c.path_challenge_data));
+    try testing.expect(c.address_validated);
+    try testing.expectEqual(@as(u32, 0), s.ep.unvalidated_count.load(.acquire));
+}
+
 test "client connections of an endpoint do not count for max_connections" {
     const config: support.cfg.QuicConfig = .{ .alpn = &support.alpn };
     var sink = try Endpoint.init(a, "127.0.0.1:0", &config);

@@ -3108,6 +3108,7 @@ pub const Endpoint = struct {
         c.path_validation_deadline_ns = 0;
         c.path_validation_failed = false;
         c.address_validated = true;
+        c.releaseUnvalidatedSlot();
         c.bytes_rx_unvalidated = 0;
         c.bytes_tx_unvalidated = 0;
         logger.debugPrint("path: validated (peer={d} bytes_rx_unval reset)\n", .{c.peer.len});

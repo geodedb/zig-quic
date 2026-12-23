@@ -1299,6 +1299,7 @@ pub fn bind(comptime Connection: type) type {
             self.path_validation_deadline_ns = 0;
             self.path_challenge_data = .{0} ** 8;
             self.address_validated = true;
+            self.releaseUnvalidatedSlot();
             self.bytes_rx_unvalidated = 0;
             self.bytes_tx_unvalidated = 0;
             return true;
