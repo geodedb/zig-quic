@@ -765,10 +765,36 @@ test "a connection that the peer closed still gives out what it received" {
     }
     try testing.expectEqual(@as(?api.CloseReason, .closed_by_peer), api.closeReason(server));
     try testing.expectEqual(stream, try api.acceptStream(server));
+    // Reading frees credit, which only an open connection announces.
+    const rx = server.streams_rx.getPtr(stream).?;
+    rx.initial_window_size = 64;
+    rx.last_sent_max_stream_data = 0;
+    pair.server.test_capture_enabled = true;
     var buf: [8]u8 = undefined;
     try testing.expectEqual(@as(usize, 2), try api.readStream(server, stream, &buf));
+    try testing.expectEqual(@as(usize, 0), dropCaptures(&pair.server));
     try testing.expectError(error.ConnectionClosed, api.readStream(server, stream, &buf));
     try expectRefusesWrites(&pair.server, server, stream);
+
+    // Another worker took a packet before the close and has not delivered its
+    // frames yet: the reader must not take the error for the end.
+    try testing.expect(server.acquireEndpointRxRef());
+    try testing.expectError(error.WouldBlock, api.readStream(server, stream, &buf));
+    try testing.expectError(error.WouldBlock, api.acceptStream(server));
+    try testing.expectError(error.WouldBlock, api.recvDatagram(server, &buf));
+    try server.pushStreamFrame(stream, 2, "late", false);
+    try server.pushStreamFrame(stream + 4, 0, "new", false);
+    try server.pushDatagram("dgram");
+    server.releaseEndpointRxRef();
+    try testing.expectEqual(@as(usize, 4), try api.readStream(server, stream, &buf));
+    // New data queues a stream again.
+    try testing.expectEqual(stream, try api.acceptStream(server));
+    try testing.expectEqual(stream + 4, try api.acceptStream(server));
+    try testing.expectEqual(@as(usize, 5), try api.recvDatagram(server, &buf));
+    try testing.expectError(error.ConnectionClosed, api.readStream(server, stream, &buf));
+    try testing.expectError(error.ConnectionClosed, api.acceptStream(server));
+    try testing.expectError(error.ConnectionClosed, api.recvDatagram(server, &buf));
+    try testing.expectEqual(@as(usize, 0), dropCaptures(&pair.server));
 }
 
 test "a long poll wakes up to expire connections" {

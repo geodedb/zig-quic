@@ -2185,9 +2185,17 @@ pub const Connection = struct {
         _ = count.fetchSub(1, .acq_rel);
     }
 
-    /// The error for a read that finds nothing.
-    pub fn nothingReceived(self: *const Connection) error{ WouldBlock, ConnectionClosed } {
-        return if (self.closed) error.ConnectionClosed else error.WouldBlock;
+    /// The error for a read that finds nothing. Caller holds `mu` since it
+    /// looked, so that nothing was delivered in between.
+    ///
+    /// ConnectionClosed is final. A poll worker may have taken a packet before
+    /// the close and deliver its frames after it, but it holds an RX reference
+    /// until then; workers that come later drop their packet. So the answer is
+    /// WouldBlock while there are references. The add of 0 orders this check
+    /// before the next worker's reference and its look at `closed`.
+    pub fn nothingReceived(self: *Connection) error{ WouldBlock, ConnectionClosed } {
+        if (!self.closed or self.endpoint_rx_refs.fetchAdd(0, .acq_rel) != 0) return error.WouldBlock;
+        return error.ConnectionClosed;
     }
 
     const no_close_reason = std.math.maxInt(u8);

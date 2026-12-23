@@ -1070,6 +1070,8 @@ pub fn bind(comptime Connection: type) type {
             const owned = try self.allocator.alloc(u8, data.len);
             errdefer self.allocator.free(owned);
             @memcpy(owned, data);
+            self.lockForEndpoint();
+            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
             if (self.dgram_inbox.items.len >= max_datagram_inbox) {
                 const evicted = self.dgram_inbox.orderedRemove(0);
                 self.allocator.free(evicted);
@@ -1081,6 +1083,9 @@ pub fn bind(comptime Connection: type) type {
         /// Pop next DATAGRAM payload into provided buffer; returns bytes copied or WouldBlock if none.
         /// Uses swapRemove for O(1) dequeue — datagram delivery order is not guaranteed.
         pub fn popDatagram(self: *Connection, buf: []u8) !usize {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
             if (self.dgram_inbox.items.len == 0) return self.nothingReceived();
             const p = self.dgram_inbox.swapRemove(0);
             const n = @min(buf.len, p.len);
@@ -1255,6 +1260,8 @@ pub fn bind(comptime Connection: type) type {
         }
 
         pub fn sendControlFrames(self: *Connection, frames_bytes: []const u8) void {
+            // Reading what a closed connection had received still frees credit.
+            if (self.closed) return;
             if (!self.hasConfirmedAppTxKeys()) return;
             const tx = self.app_tx_keys.?;
             logger.debugPrint("{s}: Sending control frames ({d} bytes)\n", .{ if (self.role == .Server) "Server" else "Client", frames_bytes.len });
