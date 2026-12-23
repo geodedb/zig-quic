@@ -667,3 +667,57 @@ test "a repeated parameter is refused" {
         try testing.expectError(error.MalformedTransportParams, conn.applyPeerTransportParameters(twice));
     }
 }
+
+/// Counts the datagrams of a connection that has no endpoint.
+const Counter = struct {
+    sent: usize = 0,
+
+    fn send(raw: *anyopaque, _: *Connection, bytes: []const u8) anyerror!usize {
+        const self: *Counter = @ptrCast(@alignCast(raw));
+        self.sent += 1;
+        return bytes.len;
+    }
+};
+
+fn expectWithinWindow(conn: *const Connection) !void {
+    try testing.expect(conn.rec.bytesInFlightSnapshot() <= conn.rec.cwndSnapshot());
+}
+
+test "a resend that an ACK causes stays within the congestion window" {
+    const packets = 16;
+    const chunk = 1000;
+    var allocator = a;
+    var conn: Connection = undefined;
+    conn.init(&allocator, .Server, -1, @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 4433));
+    defer conn.deinit();
+    conn.address_validated = true;
+    conn.hs_tx_keys = .{ .key = @splat(1), .iv = @splat(2), .hp = @splat(3) };
+    var counter: Counter = .{};
+    conn.setSender(@ptrCast(&counter), Counter.send);
+
+    // A flight of 16 packets, of which only the last one arrives.
+    const data = [_]u8{0x11} ** (packets * chunk);
+    try conn.retainFlight(.Handshake, 0, &data);
+    conn.rec.setInitialCongestionWindowPackets(packets);
+    for (0..packets) |pn| {
+        conn.onPacketSent(.Handshake, pn, 1200, true);
+        conn.noteCryptoSent(.Handshake, pn, pn * chunk, chunk);
+    }
+    conn.pn_handshake_tx = packets;
+    try conn.onAckReceivedSpace(.Handshake, packets - 1, 0, &.{}, null);
+    try testing.expect(counter.sent > 0);
+    try expectWithinWindow(&conn);
+
+    // Each further ACK makes room for more, until the whole flight arrived.
+    // The packets go out in order, so every ACK covers one more of them.
+    var next: u64 = packets;
+    while (next < conn.pn_handshake_tx) : (next += 1) {
+        try testing.expect(next < 4 * packets);
+        try conn.onAckReceivedSpace(.Handshake, next, next - packets, &.{}, null);
+        try expectWithinWindow(&conn);
+    }
+    const acked = conn.crypto_recovery.handshake.acked.items;
+    try testing.expectEqual(@as(usize, 1), acked.len);
+    try testing.expectEqual(@as(u64, 0), acked[0].start);
+    try testing.expectEqual(@as(u64, data.len), acked[0].end);
+}
