@@ -120,23 +120,22 @@ test "a server stops sending to a client that left without a close" {
     pair.server.test_capture_enabled = true;
     support.sendAppFrames(server, &.{0x01}); // PING: something to probe for
 
+    // It probes until the idle timeout, 500 ms or three PTOs, whichever is
+    // longer: on a busy host the measured PTO is about a second.
     const left = nowMs();
-    var last_sent: i64 = 0;
-    var trace: std.ArrayList(u8) = .empty;
-    defer trace.deinit(testing.allocator);
-    // One sweep per second, and slack for a slow host.
-    const limit_ms = 8000;
-    while (nowMs() - left < limit_ms) {
-        _ = try pair.server.pollWithStats(20);
-        while (pair.server.capturePop()) |sent| {
-            defer testing.allocator.free(sent.bytes);
-            last_sent = nowMs() - left;
-            try trace.print(testing.allocator, " {d}ms:{d}B:{x:0>2}", .{ last_sent, sent.bytes.len, sent.bytes[0] & 0xc0 });
+    var sent_before: usize = 0;
+    while (!server.closed) {
+        if (nowMs() - left > support.exchange_timeout_ms) {
+            std.debug.print("still open after {d} ms, {d} packets sent\n", .{ nowMs() - left, sent_before });
+            return error.StillOpen;
         }
+        _ = try pair.server.pollWithStats(20);
+        sent_before += dropCaptures(&pair.server);
     }
-    errdefer std.debug.print("sent after the client left:{s}\n", .{trace.items});
-    try testing.expect(server.closed);
-    try testing.expect(last_sent < limit_ms / 2);
+    try testing.expect(sent_before > 0);
+    pair.server.forceExpireAllTimers();
+    for (0..20) |_| _ = try pair.server.pollWithStats(20);
+    try testing.expectEqual(@as(usize, 0), dropCaptures(&pair.server));
 }
 
 const both = [_]bool{ false, true };
