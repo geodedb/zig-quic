@@ -3382,6 +3382,7 @@ pub fn build(b: *std.Build) void {
     concurrent_keys_tests.root_module.addImport("transport", transport_public);
     concurrent_keys_tests.root_module.addImport("quic_frame", quic_frame_mod);
     concurrent_keys_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    concurrent_keys_tests.root_module.addImport("packet", quic_packet_legacy_mod);
     concurrent_keys_tests.root_module.addImport("quic_tls", quic_tls_mod);
     concurrent_keys_tests.root_module.addImport("quic_build_options", build_options_mod);
     const run_concurrent_keys = b.addRunArtifact(concurrent_keys_tests);
