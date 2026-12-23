@@ -30,6 +30,12 @@ const Link = struct {
     /// Refuse every datagram from this one on.
     fail_from: ?usize = null,
     failure: anyerror = error.SendFailed,
+    /// Lose the datagram with this number.
+    lose_at: ?usize = null,
+    /// Do not wait in a poll. Count the polls that would have waited for less
+    /// than they were asked to.
+    count_polls: ?i32 = null,
+    short_polls: usize = 0,
     attempts: usize = 0,
     failed: usize = 0,
     delivered: std.ArrayList([]u8) = .empty,
@@ -75,6 +81,7 @@ const Link = struct {
         const copy = try a.dupe(u8, data);
         errdefer a.free(copy);
         try self.delivered.append(a, copy);
+        if (self.lose_at == index) return data.len;
         return self.inner.send(peer, data);
     }
 
@@ -83,7 +90,9 @@ const Link = struct {
     }
 
     fn poll(raw: *anyopaque, timeout_ms: i32) anyerror!void {
-        return from(raw).inner.poll(timeout_ms);
+        const self = from(raw);
+        const asked = self.count_polls orelse return self.inner.poll(timeout_ms);
+        if (timeout_ms >= 0 and timeout_ms < asked) self.short_polls += 1;
     }
 
     fn localAddr(raw: *anyopaque) anyerror!SockAddr {
@@ -99,6 +108,7 @@ const Setup = struct {
     exempt_localhost: bool = true,
     server: Link = .{},
     client: Link = .{},
+    client_alpn: []const []const u8 = &support.alpn,
 };
 
 const Run = struct {
@@ -118,7 +128,7 @@ const Run = struct {
                 .exempt_localhost = s.exempt_localhost,
                 .enable_retry = false,
             },
-            .client_cfg = .{ .alpn = &support.alpn, .exempt_localhost = s.exempt_localhost, .inline_ca_chain_der = &self.anchors },
+            .client_cfg = .{ .alpn = s.client_alpn, .exempt_localhost = s.exempt_localhost, .inline_ca_chain_der = &self.anchors },
         };
         if (s.client_id) |id| {
             self.pair.server_cfg.require_client_cert = true;
@@ -358,6 +368,9 @@ test "a HelloRetryRequest is sent again after a failed send" {
         }
         try testing.expect(r.server.failed > 0);
         try testing.expect(r.pair.accepted.?.hs_tx_keys == null);
+        // The second ClientHello is next. Until then nothing is tried again.
+        try testing.expectEqual(@as(u32, 0), r.pair.server.pending_hs_send_count.load(.acquire));
+        try testing.expect(!r.pair.accepted.?.hs_send_deferred.load(.acquire));
     };
 }
 
@@ -606,4 +619,74 @@ test "a long poll does not delay output that waits for the socket" {
     try r.pair.server.poll(10_000);
     try testing.expect(support.nowMs() - began < 5000);
     try testing.expect(r.server.delivered.items.len > 0);
+}
+
+/// Makes a ClientHello of two datagrams.
+const long_alpn = blk: {
+    var protos: [40][]const u8 = @splat("an-application-protocol-name-of-some-length");
+    protos[0] = support.alpn[0];
+    break :blk protos;
+};
+
+/// How many of `count` polls end early although nothing arrives.
+fn shortPolls(r: *Run, count: usize) !usize {
+    r.server.count_polls = 1000;
+    defer r.server.count_polls = null;
+    r.server.short_polls = 0;
+    for (0..count) |_| _ = try r.pair.server.pollWithStats(1000);
+    return r.server.short_polls;
+}
+
+test "a server that waits for the rest of a ClientHello sleeps until it arrives" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id, .client = .{ .lose_at = 1 }, .client_alpn = &long_alpn });
+    defer r.stop();
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    const ep = &r.pair.server;
+    while (ep.conns.count() == 0) {
+        try testing.expect(support.nowMs() < deadline);
+        try r.pair.pollServer();
+    }
+    try testing.expectEqual(@as(u32, 0), ep.pending_hs_send_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), try shortPolls(&r, 20));
+
+    // The probe timeout of the client brings the rest.
+    try r.complete();
+    try testing.expectEqual(@as(usize, 1200), r.client.delivered.items[1].len);
+}
+
+test "many partial ClientHellos neither wake the server nor delay a connection that waits for the socket" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id, .client = .{ .lose_at = 1 }, .client_alpn = &long_alpn });
+    defer r.stop();
+    const ep = &r.pair.server;
+    const part = r.client.delivered.items[0];
+    // More than one drain of the retry set takes.
+    const count = 200;
+    for (0..count) |i| ep.testInject(SockAddr.ipv4(127, 0, 0, 1, @intCast(20_000 + i)), part);
+    // Each connection is listed under two connection IDs.
+    try testing.expectEqual(@as(usize, 2 * count), ep.conns.count());
+    try testing.expectEqual(@as(u32, 0), ep.pending_hs_send_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), try shortPolls(&r, 20));
+
+    // One of them gets the rest while the socket is full.
+    r.server.fail_from = r.server.attempts;
+    r.server.failure = error.WouldBlock;
+    const peer = SockAddr.ipv4(127, 0, 0, 1, 20_000 + count / 2);
+    ep.testInject(peer, r.client.delivered.items[1]);
+    try testing.expectEqual(@as(u32, 1), ep.pending_hs_send_count.load(.acquire));
+    // Each poll wakes early for it, and each one tries.
+    const before = r.server.failed;
+    try testing.expectEqual(@as(usize, 5), try shortPolls(&r, 5));
+    try testing.expectEqual(before + 5, r.server.failed);
+    // Once the output is out, nothing waits any more.
+    r.server.fail_from = null;
+    _ = try shortPolls(&r, 1);
+    try testing.expectEqual(@as(u32, 0), ep.pending_hs_send_count.load(.acquire));
 }

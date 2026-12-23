@@ -605,14 +605,10 @@ pub const Connection = struct {
     /// Deferred handshake output. A client sets it while its Finished waits in
     /// pending_hs_messages, a server while HANDSHAKE_DONE could not be sent.
     /// On the server, also set when `flushServerFlight` could not send the
-    /// flight, or gets `error.NoHandshakeKeys` — i.e.,
-    /// `pollCrypto(.Handshake)` did not derive `hs_tx_keys` in time. The
-    /// endpoint poll loop drains this flag on subsequent ticks (after the TLS
-    /// state machine has had more cycles via the next inbound CRYPTO frame or
-    /// a follow-up `pollCrypto`) and retries the flush. Without this retry,
-    /// a transient first-tick race strands the connection until the QUIC
-    /// idle timeout expires (the production msft-graph --workers 16
-    /// reproducer that surfaced this bug).
+    /// flight because the socket or an allocator was short of buffers. The
+    /// endpoint poll loop then tries again on each poll, and sleeps for a few
+    /// milliseconds at most meanwhile. So it is not set for a connection that
+    /// waits for the peer.
     ///
     /// Written under endpoint_rx_serial_mu, and set by an expired HandshakeSend
     /// timer, which holds Connection.mu instead. An atomic is enough: the timer

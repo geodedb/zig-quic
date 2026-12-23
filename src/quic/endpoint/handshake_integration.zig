@@ -100,7 +100,8 @@ fn sendDatagramFull(ctx: *HandshakeContext, data: []const u8) !void {
 /// client's next datagram arrives (`resumeBlockedFlight`). After a failure that
 /// soon passes it is the next poll: `pending_hs_send` is set, and the caller
 /// puts the connection in the endpoint's retry set. After any other socket error
-/// it is a timer (`deferHandshakeSend`). Caller holds endpoint_rx_serial_mu.
+/// it is a timer (`deferHandshakeSend`). Without a complete ClientHello it is
+/// when more of it arrives. Caller holds endpoint_rx_serial_mu.
 pub fn flushServerFlight(ctx: *HandshakeContext) void {
     const conn = ctx.conn;
     // The client has the whole flight. pending_hs_send now stands for
@@ -112,12 +113,21 @@ pub fn flushServerFlight(ctx: *HandshakeContext) void {
             conn.noteHandshakeSent();
             return;
         }
-        const retry: conn_mod.Connection.SendRetry = if (err == error.NoHandshakeKeys) .next_poll else conn_mod.Connection.sendRetry(err);
+        if (err == error.NoHandshakeKeys) {
+            // There is nothing to send before more of the ClientHello arrives,
+            // which calls this function again.
+            const hello_retry_sent = if (conn.tls_context) |tls_ctx| tls_ctx.hrr_sent else false;
+            if (conn.crypto_order.initial.awaitsClientHello(.{ .hello_retry_sent = hello_retry_sent })) {
+                return conn.noteHandshakeSent();
+            }
+            // 2026-04-30: TLS has answered, but the `onSecretAvailable`
+            // callback that installs `conn.hs_tx_keys` has not fired. Under
+            // concurrent fan-out this left connections behind until the QUIC
+            // idle timeout expired, so a timer tries again.
+            return conn.deferHandshakeSend();
+        }
+        const retry = conn_mod.Connection.sendRetry(err);
         if (retry == .timer) return conn.deferHandshakeSend();
-        // 2026-04-30: NoHandshakeKeys is a transient race, not a fatal error.
-        // The `onSecretAvailable` callback that installs `conn.hs_tx_keys` may
-        // not have fired yet on this tick. Under concurrent fan-out this left
-        // connections behind until the QUIC idle timeout expired.
         if (retry == .next_poll) {
             conn.pending_hs_send.store(true, .release);
             logger.debugPrint("server flight deferred: {s} (conn={*})\n", .{ @errorName(err), conn });

@@ -117,6 +117,16 @@ pub const Guard = struct {
         }
     }
 
+    /// Server: TLS cannot answer before more of a ClientHello arrives, the first
+    /// one or the one after a HelloRetryRequest.
+    pub fn awaitsClientHello(self: *const Guard, ctx: Context) bool {
+        return switch (self.next) {
+            .client_hello => true,
+            .second_client_hello => ctx.hello_retry_sent,
+            else => false,
+        };
+    }
+
     fn checkType(self: *const Guard, ctx: Context, kind: u8) Error!void {
         const allowed = switch (self.next) {
             .client_hello => kind == Type.client_hello,

@@ -2232,16 +2232,8 @@ pub const Endpoint = struct {
             }
         }
 
-        // Phase 4.5: Drain `pending_hs_send` retries. processInitial sets this
-        // flag when sendHandshakePackets returns error.NoHandshakeKeys — i.e.,
-        // the TLS state machine had not yet derived `hs_tx_keys` when the
-        // first ClientHello-bearing Initial was processed. The fix paired
-        // with this drain (incoming.zig:processInitial NoHandshakeKeys
-        // branch) defers instead of dropping; here we retry the flush every
-        // poll tick until it lands. This closes the production msft-graph
-        // --workers 16 reproducer where 12/16 connections stalled past the
-        // QUIC idle timeout because the server never re-attempted the
-        // Handshake send after the first-tick miss.
+        // Phase 4.5: Drain `pending_hs_send` retries: handshake output that the
+        // socket did not take. Each poll tries again until it is out.
         //
         // The pending set snapshots connections with the flag set,
         // then retries outside the lock so a slow per-connection TLS poll
@@ -2259,7 +2251,7 @@ pub const Endpoint = struct {
         // already marked `endpoint_destroying` is refused and dropped here.
         // Without the pin, a concurrent api.destroy/destroyBatch could free
         // a snapshotted connection while this loop still used it, and the
-        // NoHandshakeKeys re-mark below would re-insert the freed pointer.
+        // re-mark below would re-insert the freed pointer.
         {
             const pending_hs_start_ns = nowNsMonotonic();
             defer stats.pending_hs_send_ns = elapsedNsSince(pending_hs_start_ns);
@@ -2476,7 +2468,7 @@ pub const Endpoint = struct {
                     self.retryHandshakeCompletion(&hs_ctx);
                     continue;
                 }
-                // Still no keys, or the send failed again: next tick.
+                // The send failed again: next tick.
                 handshake_integration.flushServerFlight(&hs_ctx);
                 if (c.pending_hs_send.load(.acquire)) self.markPendingHandshakeSend(c);
             }
