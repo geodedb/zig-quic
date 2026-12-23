@@ -18,6 +18,7 @@ const decryptShortHeaderWithKeyRotation = incoming_b.decryptShortHeaderWithKeyRo
 const promoteToNextKeys = incoming_b.promoteToNextKeys;
 const processFrames = incoming_b2.processFrames;
 const generateAndSendAck = incoming_b2.generateAndSendAck;
+const sendPathResponse = incoming_b2.sendPathResponse;
 const FrameProcessResult = incoming_b2.FrameProcessResult;
 const AckContext = incoming_b2.AckContext;
 
@@ -607,6 +608,12 @@ pub fn processShortHeaderResolved(
             logger.debugPrint("❌ CONNECTION_CLOSE received, closing connection\n", .{});
         }
         return; // Stop processing further
+    }
+
+    if (frame_result.path_challenge) |data| {
+        sendPathResponse(conn, peer, data, bytes.len, send_fn) catch |err| {
+            logger.warn("PATH_RESPONSE send failed: {s}", .{@errorName(err)});
+        };
     }
 
     // =============================================================================

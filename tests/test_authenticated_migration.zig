@@ -310,6 +310,69 @@ test "a probing packet is answered where it came from and does not move the conn
     try testing.expect(s.at(address(4001)));
 }
 
+test "a packet gets one PATH_RESPONSE, for its last PATH_CHALLENGE" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const count = 120;
+    var frames: [count * 9]u8 = undefined;
+    for (0..count) |i| frames[i * 9 ..][0..9].* = .{0x1a} ++ .{@as(u8, @intCast(i))} ** 8;
+    for ([_]SockAddr{ address(4001), s.home }) |from| {
+        s.server.captureClear();
+        const len = try s.deliver(from, &frames);
+        var responses: usize = 0;
+        for (s.server.captures.items) |item| {
+            if (!SockAddr.eq(&item.peer, &from)) continue;
+            const opened = try packet.decodeShortProtected(a, item.bytes, s.conn.shortHeaderDcid().len, s.conn.app_tx_keys.?, s.conn.pn_app_tx - 1);
+            defer a.free(opened.payload);
+            const first = try frame.decodeOne(opened.payload);
+            if (first.f != .path_response) continue;
+            try testing.expectEqual([_]u8{count - 1} ** 8, first.f.path_response);
+            try testing.expect(item.bytes.len <= 3 * len);
+            responses += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), responses);
+    }
+}
+
+test "PATH_RESPONSE counts for the limit of an address that is not validated" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    _ = try s.deliver(address(4001), &ping);
+    const challenge = .{0x1a} ++ "pathdata".*;
+    const before = s.conn.bytes_tx_unvalidated;
+    s.server.captureClear();
+    _ = try s.deliver(address(4001), &challenge);
+    try testing.expect(s.takeSentTo(address(4001)) > 0);
+    try testing.expect(s.conn.bytes_tx_unvalidated > before);
+
+    s.conn.bytes_tx_unvalidated = 1 << 20;
+    const pn = s.conn.pn_app_tx;
+    const pkt = try s.clientPacket(&challenge);
+    defer a.free(pkt);
+    s.server.testInject(address(4001), pkt);
+    for (s.server.captures.items) |item| {
+        const opened = try packet.decodeShortProtected(a, item.bytes, s.conn.shortHeaderDcid().len, s.conn.app_tx_keys.?, pn);
+        defer a.free(opened.payload);
+        try testing.expect((try frame.decodeOne(opened.payload)).f != .path_response);
+    }
+}
+
+test "frames behind CONNECTION_CLOSE are not processed" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    s.server.captureClear();
+    _ = try s.deliver(s.home, &(.{ 0x1c, 0, 0, 0, 0x1a } ++ "pathdata".* ++ .{ 0x08, 0, 'x' }));
+    try testing.expect(s.conn.closed);
+    try testing.expectEqual(@as(usize, 0), s.server.captureLen());
+    try testing.expectError(error.WouldBlock, s.conn.acceptStream());
+}
+
 test "many source ports leave a bounded number of map entries" {
     try support.skipUnsupported();
     var s: Setup = undefined;
