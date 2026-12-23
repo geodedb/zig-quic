@@ -1066,7 +1066,10 @@ fn sendInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: anytype, versi
         if (pkt) |bytes_out_initial| {
             var bytes_out = bytes_out_initial;
             if (conn.role == .Client and bytes_out.len < 1200) {
-                const pad_needed = 1200 - bytes_out.len;
+                // Padding makes the Length field two bytes long. It has one
+                // byte while the number, frames and tag have less than 64.
+                const length_growth: usize = if (2 + ack_payload.items.len + 16 < 64) 1 else 0;
+                const pad_needed = 1200 -| (bytes_out.len + length_growth);
                 ctx.allocator.free(bytes_out);
                 ack_payload.appendNTimes(ctx.allocator.*, @intFromEnum(frame.FrameType.PADDING), pad_needed) catch |err| {
                     logger.debugPrint("[INCOMING] PADDING append failed: {s}\n", .{@errorName(err)});

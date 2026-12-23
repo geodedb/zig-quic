@@ -155,15 +155,13 @@ test "a client Finished that the network refuses is sent again" {
 
 test "a client flight that can never be sent closes the connection on both sides" {
     try support.skipUnsupported();
-    // A certificate too large for the one packet that carries the flight.
-    var names: std.ArrayList(u8) = .empty;
-    defer names.deinit(a);
-    try names.appendSlice(a, "DNS:localhost");
-    for (0..60) |i| try names.print(a, ",DNS:{d}.a-rather-long-host-name.example.com", .{i});
     var f: Fixture = undefined;
-    try f.start(try Identity.createNamed(names.items));
+    try f.start(try Identity.create());
     defer f.stop();
     const s = try f.accept();
+    var gate: support.SendGate = undefined;
+    try gate.install(f.pair.conn, .handshake, error.MessageTooBig);
+    defer gate.remove();
     f.pair.client.test_capture_enabled = true;
 
     const deadline = support.nowMs() + support.exchange_timeout_ms;

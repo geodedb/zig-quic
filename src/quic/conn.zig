@@ -271,6 +271,9 @@ const AckDesc = struct { largest: u64, first_range: u64, ranges: []const frame.A
 const stream_mod = @import("connection/stream.zig");
 const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
 pub const crypto_retx = @import("connection/crypto_retx.zig");
+/// The size of a full handshake datagram, see crypto_retx.zig.
+pub const handshake_datagram_size = crypto_retx.datagram_size;
+pub const max_retry_token = crypto_retx.max_retry_token;
 pub const retx_diag = @import("connection/retx_diag.zig");
 const Segment = stream_mod.Segment;
 pub const StreamRx = stream_mod.StreamRx;
@@ -932,6 +935,8 @@ pub const Connection = struct {
     // (waiting for keys or send capacity). A server keeps its flight in
     // crypto_retx_initial and crypto_retx_handshake from the start.
     pending_hs_messages: ?[]u8 = null,
+    /// How many bytes of `pending_hs_messages` have been sent.
+    pending_hs_sent: usize = 0,
 
     // Pending Initial packet for coalescing with Handshake packet (RFC 9000 §12.2)
     pending_initial_packet: ?[]u8 = null,
@@ -1363,6 +1368,7 @@ pub const Connection = struct {
         self.crypto_retx_handshake = null;
         self.crypto_recovery = .{};
         self.pending_hs_messages = null;
+        self.pending_hs_sent = 0;
         self.pending_initial_packet = null;
         // Initialize ack_ranges_buf array
         self.ack_ranges_buf = undefined;
@@ -2318,6 +2324,8 @@ pub const Connection = struct {
     pub const sendHandshakeDoneControl = methods_a.sendHandshakeDoneControl;
     pub const storePeerLeafCertificate = methods_a.storePeerLeafCertificate;
     pub const send = methods_a.send;
+    pub const maxCryptoChunk = methods_crypto.maxCryptoChunk;
+    pub const packetOverhead = methods_crypto.packetOverhead;
     pub const sendInitialCrypto = methods_a.sendInitialCrypto;
     pub const sendHandshakeCrypto = methods_a.sendHandshakeCrypto;
     pub const flushClientHandshakeCrypto = methods_a.flushClientHandshakeCrypto;

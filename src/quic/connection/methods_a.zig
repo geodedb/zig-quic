@@ -334,8 +334,14 @@ pub fn bind(comptime Connection: type) type {
             return 1 + 4 + 1 + dcid_len + 1 + scid_len + token_len_len + token_len + quicVarintLen(length_value) + pn_len + plaintext_len + 16;
         }
 
-        /// Send CRYPTO frame data in an Initial packet (Phase 24)
+        /// Send CRYPTO data in Initial packets, each in its own datagram.
+        /// After an error, crypto_tx_off_initial tells how much was sent.
         pub fn sendInitialCrypto(self: *Connection, crypto_data: []const u8) !void {
+            var chunks = std.mem.window(u8, crypto_data, self.maxCryptoChunk(.Initial), self.maxCryptoChunk(.Initial));
+            while (chunks.next()) |chunk| try sendInitialCryptoPacket(self, chunk);
+        }
+
+        fn sendInitialCryptoPacket(self: *Connection, crypto_data: []const u8) !void {
             const tx = self.initial_tx_keys orelse return error.NoKeys;
 
             // #163: stack buffer replaces per-call ArrayList assembly.
@@ -399,8 +405,14 @@ pub fn bind(comptime Connection: type) type {
             logger.debugPrint("[sendInitialCrypto] Sent {} bytes of CRYPTO in Initial packet\n", .{crypto_data.len});
         }
 
-        /// Send CRYPTO frame data in a Handshake packet (Phase 24)
+        /// Send CRYPTO data in Handshake packets, each in its own datagram.
+        /// After an error, crypto_tx_off_handshake tells how much was sent.
         pub fn sendHandshakeCrypto(self: *Connection, crypto_data: []const u8) !void {
+            var chunks = std.mem.window(u8, crypto_data, self.maxCryptoChunk(.Handshake), self.maxCryptoChunk(.Handshake));
+            while (chunks.next()) |chunk| try sendHandshakeCryptoPacket(self, chunk);
+        }
+
+        fn sendHandshakeCryptoPacket(self: *Connection, crypto_data: []const u8) !void {
             const tx = self.hs_tx_keys orelse return error.NoKeys;
 
             // #163: stack buffer replaces per-call ArrayList assembly.
@@ -480,7 +492,10 @@ pub fn bind(comptime Connection: type) type {
             };
             self.pending_hs_send.store(true, .release);
             const tls_ctx = self.tls_context orelse return error.NoTlsContext;
-            self.sendHandshakeCrypto(outgoing) catch |err| {
+            const before = self.crypto_tx_off_handshake;
+            self.sendHandshakeCrypto(outgoing[self.pending_hs_sent..]) catch |err| {
+                // The next attempt begins with the datagram that failed.
+                self.pending_hs_sent += @intCast(self.crypto_tx_off_handshake - before);
                 switch (sendRetry(err)) {
                     .next_poll => return,
                     .timer => {
@@ -509,9 +524,10 @@ pub fn bind(comptime Connection: type) type {
                 // The socket refuses the datagram and may do so for long.
                 error.SendFailed, error.ShortWrite => .timer,
                 // The message or the connection state is at fault, so that the
-                // connection cannot complete its handshake. MessageTooBig: the
-                // datagram would be as large the next time. Path MTU probes do
-                // not come here.
+                // connection cannot complete its handshake. MessageTooBig: no
+                // datagram of the handshake is larger than 1200 bytes, and QUIC
+                // cannot use a path that does not carry those (RFC 9000 §14).
+                // Path MTU probes do not come here.
                 else => .never,
             };
         }
@@ -717,6 +733,7 @@ pub fn bind(comptime Connection: type) type {
                             // pollCrypto transfers ownership. Keep the Finished
                             // until submission succeeds, including WouldBlock.
                             self.pending_hs_messages = outgoing_crypto;
+                            self.pending_hs_sent = 0;
                         }
                     } else |err| {
                         // Unimplemented means no outgoing data.

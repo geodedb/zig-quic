@@ -51,16 +51,6 @@ inline fn hashBytes(b: []const u8) u64 {
     return h.final();
 }
 
-/// Encoded byte length of a QUIC variable-length integer (RFC 9000 §16).
-/// Used for projecting the on-wire size of long-header packets when packing
-/// padded handshake flights — see sendHandshakePackets coalesce path.
-inline fn lengthVarintBytes(value: u64) usize {
-    if (value < (1 << 6)) return 1;
-    if (value < (1 << 14)) return 2;
-    if (value < (1 << 30)) return 4;
-    return 8;
-}
-
 fn hashForSecretLen(secret_len: usize) !key_schedule.Hash {
     return switch (secret_len) {
         32 => .sha256,
@@ -731,6 +721,26 @@ pub fn installApplicationKeys(
 // CRYPTO Frame Processing
 // =============================================================================
 
+/// Room that a Handshake packet needs behind an Initial packet: its header
+/// and tag, 85 bytes at most with the CRYPTO frame's, and a useful piece of
+/// the flight. With less, the Initial packet gets a datagram for itself.
+const min_coalesced_handshake: usize = 200;
+
+/// PADDING for the last packet of a datagram that begins with the waiting
+/// Initial packet, so that it has 1200 bytes (RFC 9000 §14.1). It is the
+/// Handshake packet that carries `frames_len` bytes of other frames.
+fn coalescedPadding(conn: *const conn_mod.Connection, frames_len: usize) usize {
+    const initial = conn.pending_initial_packet orelse return 0;
+    return conn_mod.handshake_datagram_size -| (initial.len + conn.packetOverhead(.Handshake) + frames_len);
+}
+
+/// The most CRYPTO bytes for the next Handshake packet: what fits behind the
+/// waiting Initial packet, or into a datagram of its own.
+fn nextHandshakeChunk(conn: *const conn_mod.Connection) usize {
+    const initial_len = if (conn.pending_initial_packet) |pkt| pkt.len else 0;
+    return conn.maxCryptoChunk(.Handshake) - initial_len;
+}
+
 /// Send ServerHello in Initial packet (server-only).
 /// Extracted from endpoint.zig server Initial response logic (Phase 4b.5 Session 8).
 ///
@@ -751,7 +761,7 @@ pub fn installApplicationKeys(
 pub fn sendServerHello(ctx: *HandshakeContext) !void {
     const conn = ctx.conn;
     if (conn.tls_context == null) return error.NoTlsContext;
-    const min_initial_datagram_size: usize = 1200;
+    const min_initial_datagram_size = conn_mod.handshake_datagram_size;
 
     // Check if we have Initial TX keys
     const initial_tx_keys = conn.initial_tx_keys orelse return error.NoInitialKeys;
@@ -837,9 +847,11 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
         //     becomes Initial(1200) + Handshake(~800) ≈ 2000 bytes, which IP
         //     fragments and the QNS / production network simulator drops the
         //     fragments — causing quic-go / mvfst handshakes to time out.
-        //   - Otherwise (no Handshake to coalesce), pad the inner Initial up to
-        //     1200 bytes in-place, since it must be the entire datagram payload.
-        const will_coalesce_now = is_last_chunk and will_send_handshake;
+        //   - Otherwise (no Handshake to coalesce, or no room for it), pad the
+        //     inner Initial up to 1200 bytes in-place, since it must be the
+        //     entire datagram payload.
+        const will_coalesce_now = is_last_chunk and will_send_handshake and
+            pkt.len + min_coalesced_handshake <= min_initial_datagram_size;
         if (pkt.len < min_initial_datagram_size and !will_coalesce_now) {
             const pad_needed = min_initial_datagram_size - pkt.len;
             ctx.allocator.free(pkt);
@@ -893,7 +905,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
     // Build a PING frame with padding
     // Need at least 3 bytes of payload for header protection with 2-byte PN
     // (sample_offset=2 + 16 sample bytes = 18 bytes needed, tag adds 16, so need 2+ payload bytes)
-    var frames_buf: [32]u8 = undefined;
+    var frames_buf: [conn_mod.handshake_datagram_size]u8 = undefined;
     var frames_stream = @import("compat").fixedBufWriter(&frames_buf);
     const w = frames_stream.writer();
 
@@ -911,6 +923,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
     _ = w.writeByte(0x00) catch |err| {
         logger.warn("sendHandshakePing: extra PADDING write failed: {s}", .{@errorName(err)});
     }; // Extra padding byte
+    w.writeByteNTimes(@intFromEnum(frame.FrameType.PADDING), coalescedPadding(conn, frames_stream.getWritten().len)) catch return error.FrameEncodeFailed;
 
     const frames_data = frames_stream.getWritten();
     logger.debugPrint("sendHandshakePing: Built PING + PADDING frames, {} bytes\n", .{frames_data.len});
@@ -1069,10 +1082,9 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
     logger.debugPrint("sendHandshakePackets: Have Handshake TX keys\n", .{});
 
     // Fragment CRYPTO data across multiple Handshake packets if needed
-    const max_crypto_per_packet: usize = 1100;
     var first_packet = true;
     var from: u64 = 0;
-    while (conn.unsentCrypto(.Handshake, from, max_crypto_per_packet)) |unsent| {
+    while (conn.unsentCrypto(.Handshake, from, nextHandshakeChunk(conn))) |unsent| {
         const chunk = unsent.data;
         const crypto_frame_offset = unsent.offset;
         from = crypto_frame_offset + chunk.len;
@@ -1093,53 +1105,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
         // simulator (and many production paths) drop because a 2000-byte UDP
         // datagram fragments at IP layer and the receiver never reassembles
         // it. quic-go and mvfst handshakes time out under that pattern.
-        const min_initial_datagram_size: usize = 1200;
-        if (first_packet and conn.pending_initial_packet != null) {
-            const initial_pending = conn.pending_initial_packet.?;
-            // Long-header packet on-wire layout (RFC 9000 §17.2.4):
-            //   1B type | 4B version | 1B DCID len | DCID | 1B SCID len | SCID
-            //   | varint Length | PN (1-4B) | payload | 16B AEAD tag.
-            // We hardcode PN length to 2 (matches encodeHandshakeProtected).
-            // The Length varint encodes "PN length + payload + AEAD tag":
-            //   value < 64       -> 1 byte
-            //   value < 16384    -> 2 bytes  (typical for our flights)
-            //   value < 2^30     -> 4 bytes  (unreachable: max_crypto_per_packet=1100)
-            // Compute the exact varint length so the projection matches the
-            // encoded packet — assuming a fixed 2-byte length once produced a
-            // 1199-byte coalesced datagram for tiny payloads (<46B), violating
-            // §14.1's 1200-byte floor.
-            const hs_dcid_len = conn.peer_initial_scid.len;
-            const hs_scid_len = conn.our_scid.len;
-            const fixed_overhead: usize = 1 + 4 + 1 + hs_dcid_len + 1 + hs_scid_len + 2 + 16; // header + PN + tag
-            const payload_no_pad = frames_stream.getWritten().len;
-            const length_value_no_pad: u64 = @intCast(2 + payload_no_pad + 16); // PN + payload + tag
-            const length_bytes_no_pad = lengthVarintBytes(length_value_no_pad);
-            const projected_pkt_len = fixed_overhead + length_bytes_no_pad + payload_no_pad;
-            const projected_total = initial_pending.len + projected_pkt_len;
-            if (projected_total < min_initial_datagram_size) {
-                var pad_needed = min_initial_datagram_size - projected_total;
-                // Adding pad_needed bytes pushes the Length varint into a
-                // larger encoding range when we cross a varint boundary
-                // (1B->2B at value=64, 2B->4B at value=16384). Each extra
-                // varint byte makes the encoded packet bigger by that many
-                // bytes, so reduce pad_needed accordingly to land at exactly
-                // 1200 instead of overshooting. Worst case: shrink padding
-                // by 1 (1B->2B) or 2 (2B->4B); never push us under 1200.
-                const length_value_padded = length_value_no_pad + @as(u64, pad_needed);
-                const length_bytes_padded = lengthVarintBytes(length_value_padded);
-                const extra_length_bytes = length_bytes_padded - length_bytes_no_pad;
-                if (extra_length_bytes >= pad_needed) {
-                    // The varint growth alone already lifts us to/past 1200;
-                    // no PADDING frames needed.
-                    pad_needed = 0;
-                } else {
-                    pad_needed -= extra_length_bytes;
-                }
-                if (pad_needed > 0) {
-                    w.writeByteNTimes(@intFromEnum(frame.FrameType.PADDING), pad_needed) catch return error.FrameEncodeFailed;
-                }
-            }
-        }
+        w.writeByteNTimes(@intFromEnum(frame.FrameType.PADDING), coalescedPadding(conn, frames_stream.getWritten().len)) catch return error.FrameEncodeFailed;
 
         const frames_data = frames_stream.getWritten();
 

@@ -2720,6 +2720,11 @@ pub const Endpoint = struct {
             return;
         }
 
+        if (token_bytes.len > conn_mod.max_retry_token) {
+            logger.warn("Retry ignored: a token of {d} bytes leaves no room for the ClientHello", .{token_bytes.len});
+            return;
+        }
+
         // Store token and update version/DCID for next Initial
         c.initial_token.clearRetainingCapacity();
         // Token storage is critical for Retry flow -- without it the next Initial

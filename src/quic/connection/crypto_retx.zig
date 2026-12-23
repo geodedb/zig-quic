@@ -26,7 +26,7 @@ const recovery = @import("quic_recovery");
 
 /// RFC 9000 §14: no larger datagram before the path is known to carry it, and
 /// at least this size for an ack-eliciting Initial packet (§14.1).
-const datagram_size: usize = 1200;
+pub const datagram_size: usize = 1200;
 /// RFC 9002 §6.2.4: a sender may send up to two full-sized datagrams when a
 /// PTO expires. What is still missing after them follows as soon as their ACK
 /// shows the loss.
@@ -36,8 +36,12 @@ const aead_tag_len: usize = 16;
 /// Type byte, 8-byte offset and 2-byte length: the largest CRYPTO frame header
 /// that fits a datagram of `datagram_size`.
 const max_crypto_header: usize = 11;
-/// Room for CRYPTO data even behind an unusually long Retry token.
-const min_crypto_chunk: usize = 256;
+/// The longest header, packet number and tag without a token. The last three
+/// 2s are the Token Length and Length fields and the packet number.
+const max_overhead: usize = 1 + 4 + 1 + 20 + 1 + 20 + 2 + 2 + packet_number_len + aead_tag_len;
+/// Behind a longer Retry token, an Initial packet of `datagram_size` has no
+/// room for a useful piece of the ClientHello.
+pub const max_retry_token: usize = datagram_size - max_overhead - max_crypto_header - 64;
 
 /// Bytes [start, end) of a CRYPTO stream.
 pub const Range = struct { start: u64, end: u64 };
@@ -301,7 +305,7 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// Bytes that a long header, packet number and tag add to the frames.
-        fn packetOverhead(self: *const Connection, space: Space) usize {
+        pub fn packetOverhead(self: *const Connection, space: Space) usize {
             const fixed = 1 + 4 + 1 + destination(self, space).len + 1 + self.our_scid.len +
                 2 + packet_number_len + aead_tag_len; // 2: the Length field
             if (space != .Initial) return fixed;
@@ -309,9 +313,11 @@ pub fn bind(comptime Connection: type) type {
             return fixed + token_len + @as(usize, if (token_len < 64) 1 else 2);
         }
 
-        fn maxCryptoChunk(self: *const Connection, space: Space) usize {
-            const limit = @min(datagram_size, self.path_mtu);
-            return @max(min_crypto_chunk, limit -| (packetOverhead(self, space) + max_crypto_header));
+        /// The most CRYPTO bytes for a packet that has a datagram for itself.
+        pub fn maxCryptoChunk(self: *const Connection, space: Space) usize {
+            // A NEW_TOKEN frame may leave a longer token, but only once no
+            // Initial packet is sent any more. The value must stay above 0.
+            return @max(1, datagram_size -| (packetOverhead(self, space) + max_crypto_header));
         }
 
         fn initialKeys(self: *const Connection) packet.InitialKeys {
