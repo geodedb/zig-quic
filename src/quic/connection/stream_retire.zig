@@ -204,12 +204,13 @@ pub fn bind(comptime Connection: type) type {
                 if (self.streams_rx.fetchRemove(id)) |kv| {
                     var rx = kv.value;
                     self.creditDiscarded(&rx, 0);
-                    switch (rx.state) {
+                    // Nobody asks how a discarded stream ended.
+                    if (!rx.discarded) switch (rx.state) {
                         .ResetRead => self.stream_ends.rememberReset(self.allocator.*, id),
                         .DataRead => if (!rx.end_reported) self.stream_ends.rememberFinished(self.allocator.*, id),
                         // Torn down by the application before it ended.
                         else => {},
-                    }
+                    };
                     rx.deinit(self.allocator);
                 }
             }

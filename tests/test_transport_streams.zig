@@ -1219,3 +1219,130 @@ test "a stream helper says when the end of a stream is not known any more" {
     try testing.expectError(error.StreamEndUnknown, s.server.readAll(&buf));
     try testing.expectError(error.StreamEndUnknown, s.server.readLine(8));
 }
+
+/// Allow the client only `limit` bidirectional streams at once.
+fn limitStreamCount(net: *Net, limit: u64) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const server = net.conn.inner;
+    server.mu.lockUncancelable(io);
+    server.local_max_streams_bidi = limit;
+    server.last_sent_max_streams_bidi = limit;
+    server.mu.unlock(io);
+    const client = net.client.quic_connection.?;
+    client.mu.lockUncancelable(io);
+    client.peer_max_streams_bidi = limit;
+    client.mu.unlock(io);
+}
+
+/// openStream, waiting for credit from the server.
+fn openWithCredit(net: *Net) !*transport.QuicClientStream {
+    const deadline = nowMs() + stuck_ms;
+    while (true) {
+        return net.client.openStream(true) catch |err| {
+            if (err != error.OutOfStreams) return err;
+            if (nowMs() > deadline) return error.NoStreamCredit;
+            try net.poll();
+            continue;
+        };
+    }
+}
+
+/// How long credit may take on a busy host before the connection is stuck.
+const stuck_ms = patience_ms;
+
+test "a server that refuses requests early can go on beyond the stream limit" {
+    const Early = enum { close, close_destroy, finish_destroy };
+    const stream_limit = 16;
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    limitStreamCount(&net, stream_limit);
+    for (0..6 * stream_limit) |n| {
+        const early: Early = @enumFromInt(n % 3);
+        const late_body = (n / 3) % 2 == 0;
+        const c = try openWithCredit(&net);
+        defer c.deinit();
+        c.io_timeout_ms = patience_ms;
+        try net.sendPart(c, if (late_body) "head" else "headbody");
+        const s = try net.accept(c.quic_stream_id.?);
+        var head: [4]u8 = undefined;
+        try testing.expectEqual(head.len, try s.readAll(&head));
+        try s.writeAll("refused");
+        switch (early) {
+            .close => s.close(),
+            .close_destroy => {
+                s.close();
+                net.conn.destroyStream(s);
+            },
+            .finish_destroy => {
+                try s.finish();
+                net.conn.destroyStream(s);
+            },
+        }
+        // The server does not read any more; the client goes on regardless.
+        if (late_body) try c.writeAll("body");
+        try c.finish();
+        var answer: [16]u8 = undefined;
+        const got = try readPolling(&net, c, &answer);
+        try testing.expectEqualStrings("refused", answer[0..got]);
+    }
+}
+
+test "close sends everything that was written and drops the rest of the request" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const data = pattern(100_000);
+    const received = try alloc.alloc(u8, data.len + 1);
+    defer alloc.free(received);
+    const s = try net.open("unread");
+    try s.server.writeAll(&data);
+    const id = s.server.quic_stream_id.?;
+    s.server.close();
+    try s.client.writeAll("more that nobody reads");
+    const n = try readPolling(&net, s.client, received);
+    try testing.expectEqualSlices(u8, &data, received[0..n]);
+    // The peer has not finished, so the server still keeps the stream.
+    try testing.expect(!net.conn.inner.isStreamRetired(id));
+    try s.client.finish();
+    try waitRetired(&net, net.conn.inner, id);
+}
+
+test "a client that closes a stream drops the answer" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("request");
+    const id = s.client.quic_stream_id.?;
+    s.client.close();
+    try s.server.writeAll("answer");
+    var buf: [16]u8 = undefined;
+    const n = try readPolling(&net, s.server, &buf);
+    try testing.expectEqualStrings("request", buf[0..n]);
+    s.server.close();
+    try waitRetired(&net, net.client.quic_connection.?, id);
+    try waitRetired(&net, net.conn.inner, id);
+}
+
+test "ending only the sending side keeps the answer" {
+    const End = enum { finish, close_stream, write_fin };
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const data = pattern(20_000);
+    var received: [data.len + 1]u8 = undefined;
+    for (std.enums.values(End)) |end| {
+        const s = try net.open("request");
+        const conn = net.client.quic_connection.?;
+        const id = s.client.quic_stream_id.?;
+        switch (end) {
+            .finish => try s.client.finish(),
+            .close_stream => try api.closeStream(conn, id, 0),
+            .write_fin => _ = try api.writeStream(conn, id, "", true),
+        }
+        try s.server.writeAll(&data);
+        s.server.close();
+        const n = try readPolling(&net, s.client, &received);
+        try testing.expectEqualSlices(u8, &data, received[0..n]);
+    }
+}

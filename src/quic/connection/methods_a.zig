@@ -998,6 +998,9 @@ pub fn bind(comptime Connection: type) type {
                 }
             }
 
+            // Below, this data then counts as delivered already.
+            if (s.discarded) s.recv_off = s.highest_off;
+
             // PHASE 57 PART 6: Always re-queue streams when new data arrives
             // This matches the design intent from Phase 42 Part 15 (see queueIncomingStream comment)
             // The application drains the queue via acceptStream() in a tight loop, so duplicates
@@ -1050,6 +1053,8 @@ pub fn bind(comptime Connection: type) type {
             // causing FINAL_SIZE_ERROR because the client sees two different final sizes (11 vs actual).
             // Applications should handle their own echo logic (see cmd/quic-server.zig).
             _ = self.app_echo_sent; // Suppress unused field warning
+            // Other data returns its credit when it is read.
+            if (s.discarded) self.creditDropped(stream_id, s);
             // A FIN arriving after the application read everything finishes
             // the receive side (RFC 9000 §3.2 Data Read).
             if (s.state.terminal()) self.maybeRetireStream(stream_id);

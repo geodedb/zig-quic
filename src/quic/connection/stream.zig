@@ -137,6 +137,10 @@ pub const StreamRx = struct {
     accepted: bool = false,
     /// `readStreamResult` told the application that the stream is complete.
     end_reported: bool = false,
+    /// Nobody reads this stream any more (stream_discard.zig). `recv_off` then
+    /// follows `highest_off`, so everything that arrives counts as delivered
+    /// and nothing is buffered.
+    discarded: bool = false,
 
     pub fn init() StreamRx {
         return .{
@@ -163,6 +167,18 @@ pub const StreamRx = struct {
         for (self.bufs.items) |seg| freeSegment(alloc.*, seg);
         self.bufs.deinit(alloc.*);
         self.inbox.deinit(alloc.*);
+    }
+
+    /// Give up reading and free what is buffered.
+    pub fn discard(self: *StreamRx, alloc: std.mem.Allocator) void {
+        for (self.bufs.items) |seg| freeSegment(alloc, seg);
+        self.bufs.clearAndFree(alloc);
+        self.inbox.clearAndFree(alloc);
+        self.inbox_read_off = 0;
+        self.buffered_bytes = 0;
+        self.recv_off = @max(self.recv_off, self.highest_off);
+        self.discarded = true;
+        self.refreshState();
     }
 
     pub fn available(self: *const StreamRx) usize {

@@ -386,6 +386,13 @@ pub fn bind(comptime Connection: type) type {
             // is not accepted.
             ensureStreamRx(self, stream_id).accepted = true;
             // Data that arrived before this call may have queued it repeatedly.
+            unqueueIncomingStream(self, stream_id);
+            return stream_id;
+        }
+
+        /// Remove every entry of `stream_id` from the accept queue. Caller
+        /// holds `mu`.
+        pub fn unqueueIncomingStream(self: *Connection, stream_id: u64) void {
             const queue = &self.incoming_stream_queue;
             var kept: usize = 0;
             for (queue.items) |id| {
@@ -394,7 +401,6 @@ pub fn bind(comptime Connection: type) type {
                 kept += 1;
             }
             queue.shrinkRetainingCapacity(kept);
-            return stream_id;
         }
 
         /// Caller holds `mu`.

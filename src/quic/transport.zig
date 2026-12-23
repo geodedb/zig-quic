@@ -300,10 +300,24 @@ const stream_ops = struct {
         }
     }
 
+    /// Drop what the peer sends, so that the stream can end without us.
+    fn stopReading(stream: anytype) void {
+        stream.enterIo();
+        defer stream.leaveIo();
+        const sid = stream.quic_stream_id orelse return;
+        const qc = stream.connection() catch return;
+        if (api.isDrained(qc)) return;
+        api.discardStream(qc, sid) catch |err| {
+            logger.warn("stream {d} stays open: {s}", .{ sid, @errorName(err) });
+        };
+    }
+
     fn close(stream: anytype) void {
         const sid = stream.quic_stream_id orelse return;
         defer stream.quic_stream_id = null;
         const qc = stream.connection() catch return;
+        // Nobody can read it after this.
+        defer stopReading(stream);
         // Bit 1 marks a unidirectional stream (RFC 9000 §2.1): one that the
         // peer opened has nothing to finish.
         if (sid & 0x2 != 0 and qc.isPeerInitiatedStream(sid)) return;
@@ -1014,9 +1028,8 @@ pub const QuicConnection = struct {
     ///
     /// Returns each stream once, also when several threads call this, and
     /// `error.WouldBlock` if there is no new one. More data on a stream does
-    /// not return it again, not even after it was closed or destroyed. So read
-    /// a stream to its end before you close it: unread data keeps it open, and
-    /// it counts against the limit of streams that the peer may open.
+    /// not return it again, not even after it was closed or destroyed. Do
+    /// not call `api.acceptStream` on the same connection.
     pub fn acceptStream(self: *QuicConnection) !*QuicStream {
         // CANARY: REQ=REQ-GQL-074; FEATURE="Network Transport"; ASPECT=QUICStream; STATUS=TESTED; TEST=TestCANARY_REQ_GQL_074_QUICStream; OWNER=wire; UPDATED=2025-09-22
 
@@ -1120,15 +1133,17 @@ pub const QuicConnection = struct {
         return true;
     }
 
-    /// Free `stream`, which must not be used any more. This sends nothing:
-    /// call `close` or `finish` first, or the peer waits for the end of the
-    /// stream. A stream that this connection does not own, for example one
+    /// Free `stream`, which must not be used any more. Data that was not read
+    /// is dropped, as in `close`, but this does not end our direction: call
+    /// `close` or `finish` first, or the peer waits for the end of the stream,
+    /// which stays open. A stream that this connection does not own, for example one
     /// that was destroyed already, is ignored.
     pub fn destroyStream(self: *QuicConnection, stream: *QuicStream) void {
         if (!self.untrackStream(stream)) {
             logger.warn("destroyStream: the connection does not own this stream", .{});
             return;
         }
+        stream_ops.stopReading(stream);
         stream.free();
     }
 };
@@ -1160,8 +1175,10 @@ pub const QuicStream = struct {
     /// How the peer ended the stream, once a read has reported it.
     recv_end: RecvEnd = .open,
 
-    /// Finish the stream, if that is still open, and stop using it. The peer
-    /// reads the end of the stream after all data. If the last `writeAll`
+    /// Finish the stream, if that is still open, and stop using it in both
+    /// directions. The peer reads the end of the stream after all data. What
+    /// it sends that was not read yet is dropped, also if it arrives later: to
+    /// end only our direction and still read the answer, call `finish`. If the last `writeAll`
     /// failed and the rest was not sent since, this resets the stream instead,
     /// and the peer gets an error. The reset can also drop data from earlier,
     /// successful writes that the peer has not received yet. Does not free the
@@ -1603,8 +1620,10 @@ pub const QuicClientStream = struct {
         };
     }
 
-    /// Finish the stream, if that is still open, and stop using it. The peer
-    /// reads the end of the stream after all data. If the last `writeAll`
+    /// Finish the stream, if that is still open, and stop using it in both
+    /// directions. The peer reads the end of the stream after all data. What
+    /// it sends that was not read yet is dropped, also if it arrives later: to
+    /// end only our direction and still read the answer, call `finish`. If the last `writeAll`
     /// failed and the rest was not sent since, this resets the stream instead,
     /// and the peer gets an error. The reset can also drop data from earlier,
     /// successful writes that the peer has not received yet. Does not free the

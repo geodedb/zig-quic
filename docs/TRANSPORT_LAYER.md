@@ -111,7 +111,8 @@ wait for data, flow control and congestion control. Without any progress for
 - `acceptStream` returns each stream once, also to several threads, and
   `error.WouldBlock` if there is no new one. To find more data on a stream, read
   it. `api.acceptStream` is different: it returns a stream again when more data
-  has arrived, and `api.acceptNewStream` does not.
+  has arrived, and `api.acceptNewStream` does not. Use only one of the two on a
+  connection.
 
 `io_timeout_ms` does not limit the whole call. A peer that sends a byte now and
 then keeps `readAll` waiting, so a server needs its own limit for a request.
@@ -137,9 +138,13 @@ use a server stream themselves.
 - A closed stream, or a stream whose `QuicConnection` was closed, returns
   `error.StreamFailed`. If the peer closed the connection, streams return what
   has arrived and then `error.ConnectionClosed`.
-- Read a stream to its end before you close it. Unread data keeps the stream
-  open, and it counts against the limit of streams that the peer may open.
-- `destroyStream` sends nothing: call `close` or `finish` first.
+- `close()` on a stream also gives up reading: data that was not read, or that
+  arrives later, is dropped. The stream is released when the peer ends it. To
+  end only your direction and still read the answer, call `finish()`. Code that
+  uses `api` directly calls `api.discardStream` for a stream that it does not
+  read to the end; `api.closeStream` ends only the sending side.
+- `destroyStream` gives up reading too, but does not end the sending side: call
+  `close` or `finish` first.
 - Closing a connection drops data that the peer has not acknowledged. If the
   data matters, wait for an answer from the peer first.
 

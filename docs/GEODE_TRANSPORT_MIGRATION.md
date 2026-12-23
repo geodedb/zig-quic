@@ -74,7 +74,7 @@ while (true) {
     defer qt.destroyConnection(conn);
     const stream = try conn.acceptStream();
     defer conn.destroyStream(stream);
-    defer stream.close(); // sends FIN; destroyStream alone sends nothing
+    defer stream.close(); // sends FIN and gives up reading; destroyStream sends no FIN
 }
 ```
 

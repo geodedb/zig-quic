@@ -406,7 +406,8 @@ pub fn openUni(conn: *Connection) !QuicStreamId {
 /// §4.7; if the peer exhausts credit the underlying connection will block.
 ///
 /// This returns a stream again each time more data has arrived on it. Look the
-/// id up before you start work for it, or use `acceptNewStream`.
+/// id up before you start work for it, or use `acceptNewStream`. Do not use
+/// both on one connection: see there.
 pub fn acceptStream(conn: *Connection) !QuicStreamId {
     return conn.acceptStream();
 }
@@ -414,6 +415,11 @@ pub fn acceptStream(conn: *Connection) !QuicStreamId {
 /// As `acceptStream`, but return each stream once, also when several threads
 /// accept. More data on a stream that this returned does not show in
 /// `hasIncomingStreams` or `acceptStream` either: read the stream to find it.
+///
+/// Use either this or `acceptStream` on a connection, never both: this does not
+/// know which streams `acceptStream` returned, so it returns such a stream once
+/// more when more data arrives, and the stream then has two owners.
+/// `transport.QuicConnection.acceptStream` uses this one.
 pub fn acceptNewStream(conn: *Connection) !QuicStreamId {
     return conn.acceptNewStream();
 }
@@ -490,6 +496,21 @@ pub fn isStreamFinished(conn: *Connection, stream_id: QuicStreamId) bool {
 /// any data sent before FIN. For abrupt stream termination, use `resetStream`.
 pub fn closeStream(conn: *Connection, stream_id: QuicStreamId, app_error_code: u64) !void {
     return conn.closeStream(stream_id, app_error_code);
+}
+
+/// Give up reading `stream_id`: unread data is dropped, and so is what still
+/// arrives. The stream must not be read any more. Our sending side goes on.
+///
+/// Call this for a stream that is not read to its end. Otherwise the stream
+/// stays open, and counts against the number of streams that the peer may
+/// open, for as long as the connection lives. With this it is released when our
+/// side is finished too and the peer ends the stream. Dropped bytes return
+/// their flow control credit (RFC 9000 §4.1). The peer is not told to stop.
+///
+/// `closeStream` and `writeStream` with `fin` end only our sending side; they
+/// do not give up reading.
+pub fn discardStream(conn: *Connection, stream_id: QuicStreamId) !void {
+    return conn.discardStream(stream_id);
 }
 
 /// Abort a stream by sending RESET_STREAM with an application error code.
