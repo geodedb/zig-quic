@@ -444,6 +444,42 @@ fn timerRemoveAtIndexed(
     return removed;
 }
 
+/// Remove the timers of every connection that `doomed.contains`, with their
+/// paced payloads, in one pass. Removing them one by one while walking the heap
+/// misses some: `timerRemoveAtIndexed` fills the gap with the last timer, which
+/// can move up, to a place in front of the walk.
+fn timersRemoveConns(
+    timers: *std.ArrayList(Timer),
+    timer_index: *std.AutoHashMap(u64, usize),
+    allocator: std.mem.Allocator,
+    doomed: anytype,
+) void {
+    var kept: usize = 0;
+    for (0..timers.items.len) |i| {
+        const timer = timers.items[i];
+        if (timer.conn != null and doomed.contains(timer.conn.?)) {
+            if (timer.paced) if (timer.payload) |payload| allocator.free(payload);
+            _ = timer_index.remove(timer.id);
+            continue;
+        }
+        if (kept != i) {
+            timers.items[kept] = timer;
+            timerIndexSetExisting(timer_index, timer.id, kept);
+        }
+        kept += 1;
+    }
+    if (kept == timers.items.len) return;
+    timers.shrinkRetainingCapacity(kept);
+    timerHeapifyAll(timers, timer_index);
+}
+
+/// The connections being freed, for `timersRemoveConns`.
+const Destroying = struct {
+    fn contains(_: Destroying, conn: *const conn_mod.Connection) bool {
+        return conn.endpoint_destroying.load(.acquire);
+    }
+};
+
 /// Observability for poll loops (number of datagrams drained per iteration).
 pub const PollStats = struct {
     packets_processed: usize = 0,
@@ -2057,18 +2093,7 @@ pub const Endpoint = struct {
     fn removeTimersOfDestroying(self: *Endpoint) void {
         self.timer_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        var i: usize = 0;
-        while (i < self.timers.items.len) {
-            const timer = self.timers.items[i];
-            if (timer.conn) |tc| {
-                if (tc.endpoint_destroying.load(.acquire)) {
-                    if (timer.paced) if (timer.payload) |p| self.allocator.free(p);
-                    _ = self.removeTimerAtLocked(i);
-                    continue;
-                }
-            }
-            i += 1;
-        }
+        timersRemoveConns(&self.timers, &self.timer_index, self.allocator, Destroying{});
     }
 
     /// Drive network I/O, timers, and paced send for up to timeout_ms milliseconds.
@@ -3649,19 +3674,7 @@ pub const Endpoint = struct {
         self.timer_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
-        var ti: usize = 0;
-        while (ti < self.timers.items.len) {
-            const timer = self.timers.items[ti];
-            if (timer.conn) |timer_conn| {
-                if (closed_set.contains(timer_conn)) {
-                    if (timer.paced) if (timer.payload) |payload| self.allocator.free(payload);
-                    _ = self.removeTimerAtLocked(ti);
-                    continue;
-                }
-            }
-            ti += 1;
-        }
-        timerHeapifyAll(&self.timers, &self.timer_index);
+        timersRemoveConns(&self.timers, &self.timer_index, self.allocator, &closed_set);
 
         var retired_seen = std.AutoHashMap(*conn_mod.Connection, void).init(self.allocator);
         defer retired_seen.deinit();
@@ -3779,6 +3792,14 @@ pub const testing_hooks = struct {
     /// while it still holds an endpoint RX ref on `c`.
     pub fn queueDeferredAccepted(ep: *Endpoint, c: *conn_mod.Connection) void {
         ep.maybeQueueDeferredAccepted(c);
+    }
+
+    /// Add a timer with a deadline and connection of the test's choice.
+    pub fn pushTimer(ep: *Endpoint, timer: Timer) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        ep.timer_mu.lockUncancelable(io);
+        defer ep.timer_mu.unlock(io);
+        try ep.pushTimerLocked(timer);
     }
 
     /// The sweep that poll runs once per second, at a time of the test's

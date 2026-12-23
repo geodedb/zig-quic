@@ -466,6 +466,118 @@ test "freeing many connections searches the route cache once per batch" {
     }
 }
 
+/// Deadlines of test timers count from here: none expires during a test. The
+/// endpoint's timers follow the wall clock, not `nowMs`.
+fn farDeadline(ms: i64) i64 {
+    const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
+    return @as(i64, @intCast(@divFloor(now.nanoseconds, std.time.ns_per_ms))) + 3_600_000 + ms;
+}
+
+/// `count` connections of `ep`, which has none yet, in its table.
+fn makeConns(ep: *Endpoint, out: []*Connection) !void {
+    const peer = @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 9);
+    for (0..out.len) |i| {
+        const initial = try malformedInitial(i);
+        defer testing.allocator.free(initial);
+        ep.testInject(peer, initial);
+    }
+    var n: usize = 0;
+    var it = ep.conns.valueIterator();
+    while (it.next()) |c| {
+        if (std.mem.indexOfScalar(*Connection, out[0..n], c.*) != null) continue;
+        out[n] = c.*;
+        n += 1;
+    }
+    try testing.expectEqual(out.len, n);
+    try testing.expectEqual(@as(usize, 0), ep.timers.items.len);
+}
+
+fn destroyAll(ep: *Endpoint, batch: []const *Connection) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    ep.mu.lockUncancelable(io);
+    defer ep.mu.unlock(io);
+    ep.destroyConnections(batch);
+}
+
+/// The timers are a heap, `timer_index` knows the place of each, and all of
+/// them belong to one of `live`.
+fn expectTimersOf(ep: *Endpoint, live: []const *Connection) !void {
+    const timers = ep.timers.items;
+    try testing.expectEqual(timers.len, ep.timer_index.count());
+    for (timers, 0..) |t, i| {
+        try testing.expect(std.mem.indexOfScalar(*Connection, live, t.conn.?) != null);
+        try testing.expectEqual(@as(?usize, i), ep.timer_index.get(t.id));
+        if (i > 0) try testing.expect(timers[(i - 1) / 2].deadline_ms <= t.deadline_ms);
+    }
+}
+
+test "no timer of a removed connection stays, wherever it is in the heap" {
+    try support.skipUnsupported();
+    var cfg = serverConfig();
+    for (both) |by_poll| {
+        var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
+        defer server.deinit();
+        var conns: [2]*Connection = undefined;
+        try makeConns(&server, &conns);
+        const kept, const gone = conns;
+        // Taking out 11 puts the last timer in its place, from where it moves
+        // up over 10: in front of the place that was looked at.
+        for ([_]i64{ 1, 10, 2, 11, 12, 3 }, 0..) |ms, i| {
+            const conn = if (ms == 11 or ms == 3) gone else kept;
+            try hooks.pushTimer(&server, .{ .deadline_ms = farDeadline(ms * 1000), .id = 1000 + i, .conn = conn });
+            try testing.expectEqual(@as(?usize, i), server.timer_index.get(1000 + i));
+        }
+        if (by_poll) {
+            // Only `gone` is closed, and it stays in the accept queue.
+            kept.closed = false;
+            gone.peer_finished_verified = true;
+            _ = try server.pollWithStats(0);
+            try testing.expectEqualSlices(*Connection, &.{gone}, server.retired.items);
+        } else destroyAll(&server, &.{gone});
+        try expectTimersOf(&server, &.{kept});
+        try testing.expectEqual(@as(usize, 4), server.timers.items.len);
+        if (!by_poll) destroyAll(&server, &.{kept});
+    }
+}
+
+test "freeing batches of connections removes exactly their timers" {
+    try support.skipUnsupported();
+    var cfg = serverConfig();
+    var prng = std.Random.DefaultPrng.init(9);
+    const random = prng.random();
+    for (0..20) |_| {
+        var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
+        defer server.deinit();
+        var conns: [30]*Connection = undefined;
+        try makeConns(&server, &conns);
+        var timers_of = [_]usize{0} ** conns.len;
+        for (0..300) |i| {
+            const owner = random.uintLessThan(usize, conns.len);
+            const paced = random.boolean();
+            const payload: ?[]u8 = if (paced) try testing.allocator.alloc(u8, 8) else null;
+            errdefer if (payload) |p| testing.allocator.free(p);
+            try hooks.pushTimer(&server, .{
+                .deadline_ms = farDeadline(random.uintLessThan(u32, 1_000_000)),
+                .id = 1000 + i,
+                .conn = conns[owner],
+                .paced = paced,
+                .payload = payload,
+            });
+            timers_of[owner] += 1;
+        }
+        var left: usize = 300;
+        var live: usize = conns.len;
+        while (live > 0) {
+            const n = random.intRangeAtMost(usize, 1, @min(live, 10));
+            for (timers_of[live - n .. live]) |count| left -= count;
+            destroyAll(&server, conns[live - n .. live]);
+            live -= n;
+            try testing.expectEqual(left, server.timers.items.len);
+            try expectTimersOf(&server, conns[0..live]);
+        }
+    }
+}
+
 test "running out of memory while closed connections are removed loses none" {
     try support.skipUnsupported();
     var cfg = serverConfig();
