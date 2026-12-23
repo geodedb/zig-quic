@@ -4,8 +4,9 @@ const tls13 = @import("quic_tls13");
 const ks = @import("quic_tls");
 const transport_params = @import("quic_transport_params");
 const test_certs = @import("test_certs");
+const client_hello = @import("helpers/client_hello.zig");
 
-const default_signature_schemes = [_]u16{ 0x0807, 0x0403 };
+const default_signature_schemes = client_hello.default_signature_schemes;
 
 var metadata_callback_count: usize = 0;
 var metadata_alpn_seen: bool = false;
@@ -46,213 +47,6 @@ fn buildServerTransportParams(alloc: std.mem.Allocator) ![]u8 {
     return try params.encode(alloc);
 }
 
-/// What a client sends. It has an empty connection ID, which it must still
-/// name (RFC 9000 §7.3).
-fn buildClientTransportParams(alloc: std.mem.Allocator) ![]u8 {
-    var params = transport_params.TransportParams{
-        .max_idle_timeout = 30,
-        .initial_max_data = 65536,
-        .initial_max_stream_data_bidi_local = 32768,
-        .initial_max_streams_bidi = 4,
-        .initial_source_connection_id = &.{},
-    };
-    return try params.encode(alloc);
-}
-
-const ClientHelloOptions = struct {
-    alpn: ?[]const []const u8 = null,
-    signature_schemes: []const u16 = default_signature_schemes[0..],
-    psk_identity: ?[]const u8 = null,
-    key_share_group: u16 = 0x001d,
-    key_share_bytes: []const u8,
-    /// Null picks one. The second ClientHello repeats the first one's.
-    random: ?[32]u8 = null,
-    /// Echo of the cookie in a HelloRetryRequest.
-    cookie: ?[]const u8 = null,
-    /// RFC 9001 §8.2 makes the extension mandatory.
-    with_transport_params: bool = true,
-};
-
-fn buildClientHello(alloc: std.mem.Allocator, options: ClientHelloOptions) ![]u8 {
-    const alpn = options.alpn;
-    const signature_schemes = options.signature_schemes;
-    const psk_identity = options.psk_identity;
-    const key_share_group = options.key_share_group;
-    const key_share_bytes = options.key_share_bytes;
-
-    var body = try std.ArrayList(u8).initCapacity(alloc, 0);
-    defer body.deinit(alloc);
-
-    try body.appendSlice(alloc, &.{ 0x03, 0x03 });
-
-    var rnd: [32]u8 = undefined;
-    if (options.random) |random| rnd = random else compat.randomBytes(&rnd);
-    try body.appendSlice(alloc, &rnd);
-
-    try body.append(alloc, 0);
-
-    try body.appendSlice(alloc, &.{ 0x00, 0x02, 0x13, 0x01 });
-
-    try body.appendSlice(alloc, &.{ 0x01, 0x00 });
-
-    var ext_buf = try std.ArrayList(u8).initCapacity(alloc, 0);
-    defer ext_buf.deinit(alloc);
-
-    try ext_buf.appendSlice(alloc, &.{ 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04 });
-
-    var groups = try std.ArrayList(u8).initCapacity(alloc, 0);
-    defer groups.deinit(alloc);
-    try groups.appendSlice(alloc, &.{ @intCast(key_share_group >> 8), @intCast(key_share_group & 0xff) });
-    if (key_share_group != 0x001d) {
-        // Include x25519 as a fallback to exercise HRR upgrade paths.
-        try groups.appendSlice(alloc, &.{ 0x00, 0x1d });
-    }
-    const groups_len: u16 = @intCast(groups.items.len);
-    const groups_ext_len: u16 = groups_len + 2;
-    try ext_buf.appendSlice(alloc, &.{
-        0x00,
-        0x0a,
-        @intCast(groups_ext_len >> 8),
-        @intCast(groups_ext_len & 0xff),
-        @intCast(groups_len >> 8),
-        @intCast(groups_len & 0xff),
-    });
-    try ext_buf.appendSlice(alloc, groups.items);
-
-    if (signature_schemes.len != 0) {
-        const count_bytes = signature_schemes.len * 2;
-        const list_len = std.math.cast(u16, count_bytes) orelse return error.SignatureListTooLong;
-        const ext_len = std.math.cast(u16, @as(usize, list_len) + 2) orelse return error.SignatureListTooLong;
-
-        var header: [6]u8 = undefined;
-        header[0] = 0x00;
-        header[1] = 0x0d;
-        header[2] = @as(u8, @intCast(ext_len >> 8));
-        header[3] = @as(u8, @intCast(ext_len & 0xff));
-        header[4] = @as(u8, @intCast(list_len >> 8));
-        header[5] = @as(u8, @intCast(list_len & 0xff));
-        try ext_buf.appendSlice(alloc, header[0..]);
-
-        for (signature_schemes) |scheme| {
-            try ext_buf.appendSlice(alloc, &.{
-                @as(u8, @intCast((scheme >> 8) & 0xff)),
-                @as(u8, @intCast(scheme & 0xff)),
-            });
-        }
-    }
-
-    try ext_buf.appendSlice(alloc, &.{ 0x00, 0x33 });
-    const key_share_len: u16 = @intCast(2 + 2 + key_share_bytes.len);
-    const total_len: u16 = key_share_len + 2;
-    try ext_buf.appendSlice(alloc, &.{ @intCast(total_len >> 8), @intCast(total_len & 0xff) });
-    try ext_buf.appendSlice(alloc, &.{ @intCast(key_share_len >> 8), @intCast(key_share_len & 0xff) });
-    try ext_buf.appendSlice(alloc, &.{ @intCast(key_share_group >> 8), @intCast(key_share_group & 0xff) });
-    try ext_buf.appendSlice(alloc, &.{ @intCast(key_share_bytes.len >> 8), @intCast(key_share_bytes.len & 0xff) });
-    try ext_buf.appendSlice(alloc, key_share_bytes);
-
-    if (alpn) |list| {
-        if (list.len != 0) {
-            var names_len: usize = 0;
-            for (list) |proto| {
-                std.debug.assert(proto.len != 0 and proto.len <= std.math.maxInt(u8));
-                names_len += 1 + proto.len;
-            }
-            const list_len = std.math.cast(u16, names_len) orelse return error.AlpnListTooLong;
-            const ext_len = std.math.cast(u16, names_len + 2) orelse return error.AlpnListTooLong;
-            try ext_buf.appendSlice(alloc, &.{
-                0x00,                            0x10,
-                @as(u8, @intCast(ext_len >> 8)), @as(u8, @intCast(ext_len & 0xff)),
-            });
-            try ext_buf.appendSlice(alloc, &.{
-                @as(u8, @intCast(list_len >> 8)),
-                @as(u8, @intCast(list_len & 0xff)),
-            });
-            for (list) |proto| {
-                try ext_buf.append(alloc, @as(u8, @intCast(proto.len)));
-                try ext_buf.appendSlice(alloc, proto);
-            }
-        }
-    }
-
-    if (options.with_transport_params) {
-        const client_tp = try buildClientTransportParams(alloc);
-        defer alloc.free(client_tp);
-        try appendExtension(&ext_buf, alloc, 0x0039, client_tp);
-    }
-
-    if (options.cookie) |cookie| {
-        var data = try std.ArrayList(u8).initCapacity(alloc, 2 + cookie.len);
-        defer data.deinit(alloc);
-        data.appendSliceAssumeCapacity(&.{ @intCast(cookie.len >> 8), @intCast(cookie.len & 0xff) });
-        data.appendSliceAssumeCapacity(cookie);
-        try appendExtension(&ext_buf, alloc, 0x002c, data.items);
-    }
-
-    // pre_shared_key has to be the last extension (RFC 8446 §4.2.11).
-    if (psk_identity) |identity| {
-        // psk_key_exchange_modes (0x002d) offering psk_dhe_ke (0x01)
-        try ext_buf.appendSlice(alloc, &.{ 0x00, 0x2d, 0x00, 0x02, 0x01, 0x01 });
-
-        const identity_len: u16 = @intCast(identity.len);
-        const identities_vec_len: u16 = @intCast(2 + identity_len + 4);
-        const binders_vec_len: u16 = @intCast(1 + ks.H.digest_length);
-        const total_psk_len: u16 = @intCast(2 + identities_vec_len + 2 + binders_vec_len);
-
-        try ext_buf.appendSlice(alloc, &.{ 0x00, 0x29, @intCast(total_psk_len >> 8), @intCast(total_psk_len & 0xff) });
-        try ext_buf.appendSlice(alloc, &.{ @intCast(identities_vec_len >> 8), @intCast(identities_vec_len & 0xff) });
-        try ext_buf.appendSlice(alloc, &.{ @intCast(identity_len >> 8), @intCast(identity_len & 0xff) });
-        try ext_buf.appendSlice(alloc, identity);
-        try ext_buf.appendSlice(alloc, &.{ 0, 0, 0, 0 });
-        try ext_buf.appendSlice(alloc, &.{ @intCast(binders_vec_len >> 8), @intCast(binders_vec_len & 0xff) });
-        try ext_buf.append(alloc, @as(u8, @intCast(ks.H.digest_length)));
-        var binder: [ks.H.digest_length]u8 = .{0} ** ks.H.digest_length;
-        try ext_buf.appendSlice(alloc, &binder);
-    }
-
-    const exts_len: u16 = @intCast(ext_buf.items.len);
-    try body.appendSlice(alloc, &.{ @intCast(exts_len >> 8), @intCast(exts_len & 0xff) });
-    try body.appendSlice(alloc, ext_buf.items);
-
-    const body_len: u32 = @intCast(body.items.len);
-    const result = try alloc.alloc(u8, 4 + body.items.len);
-    result[0] = 0x01;
-    result[1] = @intCast((body_len >> 16) & 0xff);
-    result[2] = @intCast((body_len >> 8) & 0xff);
-    result[3] = @intCast(body_len & 0xff);
-    @memcpy(result[4..], body.items);
-
-    return result;
-}
-
-fn appendExtension(out: *std.ArrayList(u8), alloc: std.mem.Allocator, extension_type: u16, data: []const u8) !void {
-    var header: [4]u8 = undefined;
-    std.mem.writeInt(u16, header[0..2], extension_type, .big);
-    std.mem.writeInt(u16, header[2..4], @intCast(data.len), .big);
-    try out.appendSlice(alloc, &header);
-    try out.appendSlice(alloc, data);
-}
-
-fn x25519PublicKey() ![32]u8 {
-    var sk: [32]u8 = undefined;
-    compat.randomBytes(&sk);
-    return std.crypto.dh.X25519.recoverPublicKey(sk);
-}
-
-fn buildStandardClientHello(
-    alloc: std.mem.Allocator,
-    alpn: ?[]const []const u8,
-    signature_schemes: []const u16,
-    psk_identity: ?[]const u8,
-) ![]u8 {
-    const pk = try x25519PublicKey();
-    return buildClientHello(alloc, .{
-        .alpn = alpn,
-        .signature_schemes = signature_schemes,
-        .psk_identity = psk_identity,
-        .key_share_bytes = &pk,
-    });
-}
-
 fn computeTranscriptHash(data: []const u8) [ks.H.digest_length]u8 {
     var out: [ks.H.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data, &out, .{});
@@ -271,7 +65,7 @@ test "context parses ClientHello and stores handshake view" {
     var ctx = try tls13.Context.init(config, .{});
     defer ctx.deinit();
 
-    const ch = try buildStandardClientHello(alloc, null, default_signature_schemes[0..], null);
+    const ch = try client_hello.buildStandard(alloc, null, default_signature_schemes[0..], null);
     defer alloc.free(ch);
 
     try ctx.processCrypto(.Initial, ch);
@@ -312,7 +106,7 @@ test "context captures ClientHello ALPN list" {
     defer ctx.deinit();
 
     const client_alpn = [_][]const u8{ "h3", "hq-interop" };
-    const ch = try buildStandardClientHello(alloc, client_alpn[0..], default_signature_schemes[0..], null);
+    const ch = try client_hello.buildStandard(alloc, client_alpn[0..], default_signature_schemes[0..], null);
     defer alloc.free(ch);
 
     try ctx.processCrypto(.Initial, ch);
@@ -342,7 +136,7 @@ test "context accepts second ClientHello after HelloRetryRequest" {
     var random: [32]u8 = undefined;
     compat.randomBytes(&random);
     const p256_share = [_]u8{0x04} ++ [_]u8{0x55} ** 64;
-    const first = try buildClientHello(alloc, .{ .key_share_group = 0x0017, .key_share_bytes = &p256_share, .random = random });
+    const first = try client_hello.build(alloc, .{ .key_share_group = 0x0017, .key_share_bytes = &p256_share, .random = random });
     defer alloc.free(first);
     try ctx.processCrypto(.Initial, first);
 
@@ -353,8 +147,8 @@ test "context accepts second ClientHello after HelloRetryRequest" {
     try std.testing.expectEqual(@as(u16, 0x001d), @intFromEnum(retry.selected_group));
     try std.testing.expect(!ctx.secrets.slot(.Handshake, .send).valid);
 
-    const pk = try x25519PublicKey();
-    const second = try buildClientHello(alloc, .{ .key_share_bytes = &pk, .random = random, .cookie = retry.cookie.? });
+    const pk = try client_hello.x25519PublicKey();
+    const second = try client_hello.build(alloc, .{ .key_share_bytes = &pk, .random = random, .cookie = retry.cookie.? });
     defer alloc.free(second);
     try ctx.processCrypto(.Initial, second);
 
@@ -379,8 +173,8 @@ test "server refuses a ClientHello without QUIC transport parameters" {
     var ctx = try tls13.Context.init(config, .{});
     defer ctx.deinit();
 
-    const pk = try x25519PublicKey();
-    const ch = try buildClientHello(alloc, .{ .key_share_bytes = &pk, .with_transport_params = false });
+    const pk = try client_hello.x25519PublicKey();
+    const ch = try client_hello.build(alloc, .{ .key_share_bytes = &pk, .with_transport_params = false });
     defer alloc.free(ch);
 
     try std.testing.expectError(tls13.HandshakeError.MissingTransportParameters, ctx.processCrypto(.Initial, ch));
@@ -400,7 +194,7 @@ test "context captures pre_shared_key offer" {
     defer ctx.deinit();
 
     const psk_identity = "ticket-123";
-    const ch = try buildStandardClientHello(alloc, null, default_signature_schemes[0..], psk_identity);
+    const ch = try client_hello.buildStandard(alloc, null, default_signature_schemes[0..], psk_identity);
     defer alloc.free(ch);
 
     try ctx.processCrypto(.Initial, ch);
@@ -431,7 +225,7 @@ test "server emits ServerHello flight with Finished" {
     var ctx = try tls13.Context.init(config, .{});
     defer ctx.deinit();
 
-    const ch = try buildStandardClientHello(alloc, null, default_signature_schemes[0..], null);
+    const ch = try client_hello.buildStandard(alloc, null, default_signature_schemes[0..], null);
     defer alloc.free(ch);
 
     try ctx.processCrypto(.Initial, ch);
@@ -520,7 +314,7 @@ test "server verifies client Finished and derives application secrets" {
     var ctx = try tls13.Context.init(config, callbacks);
     defer ctx.deinit();
 
-    const ch = try buildStandardClientHello(alloc, server_alpn[0..], default_signature_schemes[0..], null);
+    const ch = try client_hello.buildStandard(alloc, server_alpn[0..], default_signature_schemes[0..], null);
     defer alloc.free(ch);
 
     try ctx.processCrypto(.Initial, ch);
@@ -561,7 +355,7 @@ test "server verifies client Finished and derives application secrets" {
 /// Bring `ctx`, a server, to the point where it waits for the client's
 /// Finished, and deliver one. `flip` is XORed into its first byte.
 fn deliverClientFinished(alloc: std.mem.Allocator, ctx: *tls13.Context, alpn: []const []const u8, flip: u8) !void {
-    const ch = try buildStandardClientHello(alloc, alpn, default_signature_schemes[0..], null);
+    const ch = try client_hello.buildStandard(alloc, alpn, default_signature_schemes[0..], null);
     defer alloc.free(ch);
     try ctx.processCrypto(.Initial, ch);
 
@@ -645,7 +439,7 @@ test "server records negotiated signature algorithm" {
     var ctx = try tls13.Context.init(config, .{});
     defer ctx.deinit();
 
-    const ch = try buildStandardClientHello(alloc, null, default_signature_schemes[0..], null);
+    const ch = try client_hello.buildStandard(alloc, null, default_signature_schemes[0..], null);
     defer alloc.free(ch);
 
     try ctx.processCrypto(.Initial, ch);
@@ -667,7 +461,7 @@ test "server rejects client without compatible signature algorithm" {
     defer ctx.deinit();
 
     const incompatible_schemes = [_]u16{0x0403};
-    const ch = try buildStandardClientHello(alloc, null, incompatible_schemes[0..], null);
+    const ch = try client_hello.buildStandard(alloc, null, incompatible_schemes[0..], null);
     defer alloc.free(ch);
 
     try std.testing.expectError(tls13.HandshakeError.NoSignatureScheme, ctx.processCrypto(.Initial, ch));
@@ -696,7 +490,7 @@ test "server negotiates ALPN when offered" {
     defer ctx.deinit();
 
     const client_alpn = [_][]const u8{ "h3", "hq-interop" };
-    const ch = try buildStandardClientHello(alloc, client_alpn[0..], default_signature_schemes[0..], null);
+    const ch = try client_hello.buildStandard(alloc, client_alpn[0..], default_signature_schemes[0..], null);
     defer alloc.free(ch);
 
     try ctx.processCrypto(.Initial, ch);
@@ -793,7 +587,7 @@ test "server errors when ALPN required but absent" {
     var ctx = try tls13.Context.init(config, .{});
     defer ctx.deinit();
 
-    const ch = try buildStandardClientHello(alloc, null, default_signature_schemes[0..], null);
+    const ch = try client_hello.buildStandard(alloc, null, default_signature_schemes[0..], null);
     defer alloc.free(ch);
 
     try std.testing.expectError(tls13.HandshakeError.AlpnNegotiationFailed, ctx.processCrypto(.Initial, ch));
