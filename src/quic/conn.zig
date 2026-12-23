@@ -543,7 +543,9 @@ pub const Connection = struct {
     /// Peer-provided QUIC transport parameters (encoded) cached after validation.
     peer_transport_params_raw: ?[]u8 = null,
     /// The peer's leaf certificate (DER), set when the peer's Finished has
-    /// proven it. Null in test mode, which verifies nothing.
+    /// proven it. Null in test mode, which verifies nothing. Written before
+    /// peer_finished_verified, and unchanged after it: another thread reads it
+    /// only after it saw that flag under `mu`.
     peer_leaf_cert: ?[]u8 = null,
     // Optional pacing flag (from endpoint cfg)
     enable_pacing: bool = false,
@@ -666,7 +668,8 @@ pub const Connection = struct {
     // Temporary demo flag: whether server auto-echo response on stream 0 was sent
     app_echo_sent: bool = false,
     /// Tracks when the TLS engine has verified the peer's Finished, enabling short-header traffic.
-    /// Set under `mu`, after the 1-RTT keys.
+    /// Set under `mu`, after the 1-RTT keys and peer_leaf_cert. Another thread
+    /// that sees it under `mu` sees those too; without `mu` it may not.
     peer_finished_verified: bool = false,
     server_hello_sent: bool = false,
     /// Track whether we've sent at least one Handshake packet (for key drop timing)

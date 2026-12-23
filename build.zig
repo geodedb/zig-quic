@@ -3379,6 +3379,11 @@ pub fn build(b: *std.Build) void {
     concurrent_keys_tests.root_module.addImport("quic_config", quic_config_mod);
     concurrent_keys_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
     concurrent_keys_tests.root_module.addImport("test_certs", test_certs_mod);
+    concurrent_keys_tests.root_module.addImport("transport", transport_public);
+    concurrent_keys_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    concurrent_keys_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    concurrent_keys_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    concurrent_keys_tests.root_module.addImport("quic_build_options", build_options_mod);
     const run_concurrent_keys = b.addRunArtifact(concurrent_keys_tests);
     b.step("test-concurrent-keys", "Verify that threads can send while keys are installed and updated").dependOn(&run_concurrent_keys.step);
     if (filter == null) test_step.dependOn(&run_concurrent_keys.step);

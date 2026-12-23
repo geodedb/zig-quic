@@ -15,6 +15,8 @@ const cfg = @import("quic_config");
 const endpoint_mod = @import("quic_endpoint");
 const test_certs = @import("test_certs");
 const compat = @import("compat");
+const transport = @import("transport");
+const support = @import("peer_auth_support.zig");
 
 const io = std.Io.Threaded.global_single_threaded.io();
 const test_alpn = [_][]const u8{"h3"};
@@ -298,6 +300,80 @@ test "applications write from the moment the connection exists" {
             try testing.expectEqual(@as(u64, 0), k.bad);
             try testing.expect(!k.closed);
         }
+        try testing.expect(!client.failed.load(.acquire) and !server.failed.load(.acquire));
+    }
+}
+
+/// Asks for the peer's certificate all the time, as an application may that
+/// waits for the peer's identity.
+const IdentityWatcher = struct {
+    conn: *api.Connection,
+    expected: []const u8,
+    done: Flag = .init(false),
+    seen: Flag = .init(false),
+    /// It was another one, or disappeared again.
+    wrong: Flag = .init(false),
+
+    fn run(self: *IdentityWatcher) void {
+        var view: transport.QuicConnection = .{ .allocator = testing.allocator, .quic_connection = self.conn, .inner = self.conn, .streams = .empty };
+        while (!self.done.load(.acquire)) {
+            if (view.getPeerCertificateDer()) |cert| {
+                if (!std.mem.eql(u8, cert, self.expected)) self.wrong.store(true, .release);
+                self.seen.store(true, .release);
+            } else if (self.seen.load(.acquire)) self.wrong.store(true, .release);
+            pause(20);
+        }
+    }
+
+    fn wait(self: *IdentityWatcher) !void {
+        const deadline = nowMs() + patience_ms;
+        while (!self.seen.load(.acquire)) {
+            if (nowMs() > deadline) return error.NoPeerCertificate;
+            pause(1_000);
+        }
+    }
+};
+
+test "threads ask for the peer certificate while the handshake completes" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    for (0..births) |_| {
+        var server: Side = .{ .config = .{
+            .alpn = &test_alpn,
+            .inline_server_cert_der = id.cert,
+            .inline_server_priv_p256 = id.key,
+            .require_client_cert = true,
+            .inline_client_ca_der = &anchors,
+        } };
+        try server.start();
+        defer server.stop();
+        var client: Side = .{ .config = .{
+            .alpn = &test_alpn,
+            .inline_ca_chain_der = &anchors,
+            .inline_client_cert_der = id.cert,
+            .inline_client_priv_key = id.key,
+        } };
+        try client.start();
+        defer client.stop();
+
+        const cc = try connectTo(&client, &server);
+        var c_watcher: IdentityWatcher = .{ .conn = cc, .expected = id.cert };
+        const c_thread = try std.Thread.spawn(.{}, IdentityWatcher.run, .{&c_watcher});
+        defer c_thread.join();
+        defer c_watcher.done.store(true, .release);
+        const sc = api.waitForAccepted(&server.ep, patience_ms) orelse return error.NotAccepted;
+        var s_watcher: IdentityWatcher = .{ .conn = sc, .expected = id.cert };
+        const s_thread = try std.Thread.spawn(.{}, IdentityWatcher.run, .{&s_watcher});
+        defer s_thread.join();
+        defer s_watcher.done.store(true, .release);
+
+        try c_watcher.wait();
+        try s_watcher.wait();
+        try waitConfirmed(cc);
+        try waitConfirmed(sc);
+        try testing.expect(!c_watcher.wrong.load(.acquire) and !s_watcher.wrong.load(.acquire));
         try testing.expect(!client.failed.load(.acquire) and !server.failed.load(.acquire));
     }
 }

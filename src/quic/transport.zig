@@ -768,8 +768,11 @@ pub const QuicConnection = struct {
     /// is destroyed, also after it is closed. Copy them to keep them longer.
     pub fn getPeerCertificateDer(self: *QuicConnection) ?[]const u8 {
         const qc = self.quic_connection orelse return null;
-        if (!qc.peer_finished_verified) return null;
-        return qc.peer_leaf_cert;
+        // One section for both: see Connection.peer_finished_verified.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        qc.mu.lockUncancelable(io);
+        defer qc.mu.unlock(io);
+        return if (qc.peer_finished_verified) qc.peer_leaf_cert else null;
     }
 
     pub fn destroyStream(self: *QuicConnection, stream: *QuicStream) void {
