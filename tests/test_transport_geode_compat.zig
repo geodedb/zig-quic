@@ -227,6 +227,10 @@ test "transport geode compat: listen applies config and tryAccept is null when i
         .address = "localhost",
         .port = allocatePort(),
         .max_connections = 17,
+        .handshake_timeout_ms = 60_000,
+        .max_half_open_connections = 9,
+        .idle_timeout_ms = 45_000,
+        .keep_alive_interval_ms = 20_000,
         .cert_path = "tests/certs/cert.pem",
         .key_path = "tests/certs/key.pem",
         .allow_insecure = true,
@@ -235,6 +239,11 @@ test "transport geode compat: listen applies config and tryAccept is null when i
 
     try qt.listen();
     try testing.expect(qt.endpoint != null);
+    const cfg = qt.endpoint.?.cfg;
+    try testing.expectEqual(@as(u32, 60_000), cfg.handshake_timeout_ms);
+    try testing.expectEqual(@as(usize, 9), cfg.max_half_open_connections);
+    try testing.expectEqual(@as(u32, 45_000), cfg.max_idle_timeout_ms);
+    try testing.expectEqual(@as(u32, 20_000), cfg.keep_alive_interval_ms);
     try testing.expect(qt.tryAccept() == null);
     try qt.poll(1);
 }

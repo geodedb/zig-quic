@@ -42,6 +42,8 @@ pub const QuicError = error{
     AcceptFailed,
     HandshakeFailed,
     HandshakeError,
+    /// The handshake reached `handshake_timeout_ms`.
+    HandshakeTimeout,
     Timeout,
     WouldBlock,
     Closed,
@@ -52,6 +54,8 @@ pub const QuicError = error{
     IdleTimeout,
     ConnectionClosed,
 };
+
+const default_config: api.QuicConfig = .{ .alpn = &.{} };
 
 /// Readers-writer synchronization for endpoint poll() vs concurrent stream I/O.
 ///
@@ -164,6 +168,10 @@ pub const QuicTransport = struct {
         max_connections: usize = 1000,
         // RFC 9000 §10.1 idle timeout (converted to transport config later)
         idle_timeout_ms: u64 = 30000,
+        /// See QuicConfig.handshake_timeout_ms; 0 = no limit.
+        handshake_timeout_ms: u32 = default_config.handshake_timeout_ms,
+        /// See QuicConfig.max_half_open_connections; 0 = no limit.
+        max_half_open_connections: usize = default_config.max_half_open_connections,
         /// See QuicConfig.keep_alive_interval_ms; 0 = no keep-alives.
         keep_alive_interval_ms: u32 = 0,
         // RFC 9000 §4.1 STREAM flow control credit (per-stream offset limit)
@@ -355,6 +363,8 @@ pub const QuicTransport = struct {
             .enable_pacing = false,
             .max_datagram_size = 1200,
             .max_idle_timeout_ms = @intCast(self.config.idle_timeout_ms),
+            .handshake_timeout_ms = self.config.handshake_timeout_ms,
+            .max_half_open_connections = self.config.max_half_open_connections,
             .keep_alive_interval_ms = self.config.keep_alive_interval_ms,
             .max_udp_payload = 1350,
             .cert_path = cert_path,
@@ -897,7 +907,13 @@ pub const QuicClient = struct {
     server_port: u16 = 7567,
     is_quic: bool = false,
     quic_config: ?*api.QuicConfig = null,
-    /// Set before connecting. See QuicConfig.keep_alive_interval_ms.
+    // Set these before connecting.
+    /// See QuicConfig.max_idle_timeout_ms.
+    idle_timeout_ms: u32 = 300000,
+    /// See QuicConfig.handshake_timeout_ms; 0 = no limit. `waitForHandshake`
+    /// cannot wait longer than this.
+    handshake_timeout_ms: u32 = default_config.handshake_timeout_ms,
+    /// See QuicConfig.keep_alive_interval_ms.
     keep_alive_interval_ms: u32 = 0,
 
     /// Initializes a new QUIC client.
@@ -959,7 +975,8 @@ pub const QuicClient = struct {
             .token_expiry_ms = 60000,
             .enable_pacing = false,
             .max_datagram_size = 1200,
-            .max_idle_timeout_ms = 300000,
+            .max_idle_timeout_ms = self.idle_timeout_ms,
+            .handshake_timeout_ms = self.handshake_timeout_ms,
             .keep_alive_interval_ms = self.keep_alive_interval_ms,
             .max_udp_payload = 1350,
             .cert_path = null,
@@ -1028,7 +1045,8 @@ pub const QuicClient = struct {
             .token_expiry_ms = 60000,
             .enable_pacing = false,
             .max_datagram_size = 1200,
-            .max_idle_timeout_ms = 300000,
+            .max_idle_timeout_ms = self.idle_timeout_ms,
+            .handshake_timeout_ms = self.handshake_timeout_ms,
             .keep_alive_interval_ms = self.keep_alive_interval_ms,
             .max_udp_payload = 1350,
             .cert_path = if (cert) |p| p else null,
@@ -1054,9 +1072,9 @@ pub const QuicClient = struct {
     }
 
     /// Waits for the TLS handshake to complete with a timeout.
-    /// Returns HandshakeFailed at once when the connection is closed, and
-    /// HandshakeError when the time is up: `timeout_secs`, or 10 s without a
-    /// complete handshake (QuicConfig.handshake_timeout_ms), if less.
+    /// Returns HandshakeError after `timeout_secs`, HandshakeTimeout when
+    /// `handshake_timeout_ms` ends the handshake before that, and
+    /// HandshakeFailed at once when it ends for another reason.
     pub fn waitForHandshake(self: *QuicClient, timeout_secs: u32) !void {
         if (!self.is_quic or self.quic_connection == null) {
             return QuicError.InvalidState;
@@ -1068,11 +1086,9 @@ pub const QuicClient = struct {
             // poll(10) blocks on epoll/kqueue for up to 10ms — no additional sleep needed (PAR-007)
             try self.endpoint.?.poll(10);
             if (api.isDrained(self.quic_connection.?)) {
-                // The endpoint's own deadline (QuicConfig.handshake_timeout_ms).
-                if (self.quic_connection.?.last_handshake_error) |err| {
-                    if (err == error.HandshakeTimeout) return QuicError.HandshakeError;
-                }
-                return QuicError.HandshakeFailed;
+                if (api.closeReason(self.quic_connection.?) != .handshake_timeout) return QuicError.HandshakeFailed;
+                logger.warn("quic_client: no handshake within handshake_timeout_ms = {d}", .{self.handshake_timeout_ms});
+                return QuicError.HandshakeTimeout;
             }
             if (api.isHandshakeConfirmed(self.quic_connection.?)) return;
         }

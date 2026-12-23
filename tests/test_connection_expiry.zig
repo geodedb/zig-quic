@@ -593,17 +593,25 @@ test "a client whose server is gone stops probing and reports a handshake timeou
     try expectEmpty(&client);
 }
 
-test "QuicClient reports the endpoint's handshake timeout with the default configuration" {
+test "QuicClient names the handshake limit when it ends a longer wait" {
     try support.skipUnsupported();
     const server_cfg = serverConfig();
     var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &server_cfg);
     defer server.deinit(); // it is never polled
     var client = transport.QuicClient.init(testing.allocator);
     defer client.deinit();
+    client.handshake_timeout_ms = 2_000;
+    client.idle_timeout_ms = 45_000;
+    client.keep_alive_interval_ms = 20_000;
     try client.connectInsecure("127.0.0.1", api.getPort(&server), true);
     const start = nowMs();
-    try testing.expectError(error.HandshakeError, client.waitForHandshake(60));
+    // The caller's own time first, then the limit.
+    try testing.expectError(error.HandshakeError, client.waitForHandshake(0));
+    try testing.expectError(error.HandshakeTimeout, client.waitForHandshake(60));
     try testing.expect(nowMs() - start < 40_000);
+    const cfg = client.endpoint.?.cfg;
+    try testing.expectEqual(@as(u32, 45_000), cfg.max_idle_timeout_ms);
+    try testing.expectEqual(@as(u32, 20_000), cfg.keep_alive_interval_ms);
 }
 
 test "a keep-alive holds a quiet connection open, but not one whose peer is gone" {

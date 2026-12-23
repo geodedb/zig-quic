@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `api.closeReason` tells why a connection ended: closed by the peer, closed locally, idle timeout, handshake timeout, or a silent peer (`dead_conn_reap_ms`).
+- `QuicTransport.Config.handshake_timeout_ms`, `max_half_open_connections` and `keep_alive_interval_ms`; `QuicClient.handshake_timeout_ms`, `idle_timeout_ms` and `keep_alive_interval_ms`. `QuicClient.waitForHandshake` returns `error.HandshakeTimeout` when the first of them ends a longer wait.
 - `QuicConfig.handshake_timeout_ms`, `max_half_open_connections` (default 1024) and `keep_alive_interval_ms` (default 0, off).
 
 ## [0.1.60] - 2026-12-21
