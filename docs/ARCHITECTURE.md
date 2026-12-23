@@ -8,7 +8,7 @@ for security posture see `GAP_ANALYSIS.md`.
 
 ## Repository Layout
 
-```
+```text
 src/quic/
   config.zig            QuicConfig (shared knobs, no dependency cycles)
   conn.zig              Connection struct (state + monolithic helpers)
@@ -103,7 +103,7 @@ paths and may diverge from the active `recovery/` implementations.
 
 ## Thread Safety Model (3-Tier Locking)
 
-```
+```text
 Tier 1: Endpoint.mu          (coarsest -- protects connection map, accepted queue)
 Tier 2: Endpoint.timer_mu    (protects timer queue and next_timer_id)
 Tier 3: Connection.mu        (per-connection -- protects streams, keys, flow control)
@@ -121,7 +121,7 @@ internally.  Endpoint methods that iterate the connection map hold
 
 ### Packet RX (server)
 
-```
+```text
 UDP recv -> Endpoint.processIncomingDatagram()
   -> parse long header (version, type)
   -> Initial?  -> incoming.processInitial()
@@ -142,7 +142,7 @@ UDP recv -> Endpoint.processIncomingDatagram()
 
 ### Packet TX (application write)
 
-```
+```text
 Application -> Connection.writeStream(id, data, fin)
   -> flow-control check (stream + connection level)
   -> if pn_app.have_any: prepend ACK frame (piggyback)
@@ -154,7 +154,7 @@ Application -> Connection.writeStream(id, data, fin)
 
 ### Loss Recovery / PTO
 
-```
+```text
 Endpoint.fireExpiredTimers()
   -> PTO timer fires
   -> sendPtoProbe() -> re-send PING or oldest unacked CRYPTO
@@ -226,7 +226,7 @@ Fields are documented with their RFC section.  Key fields:
 - `cc`: Congestion control algorithm (newreno / cubic)
 - `enable_retry`: Server-side Retry token validation
 - `exempt_localhost`: Loopback anti-amplification bypass (default true)
-- `allow_insecure`: Skip certificate verification (testing only)
+- `allow_insecure`: Skip certificate verification (testing only; refused unless built with `-Dtls-insecure-testing=true`)
 - `require_client_cert`: mTLS mode
 
 Configuration values are copied into `Connection` fields at creation time

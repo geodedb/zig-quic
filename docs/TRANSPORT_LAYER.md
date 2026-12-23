@@ -155,7 +155,7 @@ Server-side configuration options:
 | `cert_path` | `?[]const u8` | `null` | Path to TLS certificate |
 | `key_path` | `?[]const u8` | `null` | Path to TLS private key |
 | `ca_path` | `?[]const u8` | `null` | Path to CA certificate (for mTLS) |
-| `allow_insecure` | `bool` | `false` | Skip certificate validation (testing only) |
+| `allow_insecure` | `bool` | `false` | Skip certificate validation (testing only; refused with `error.InsecureTestingNotEnabled` unless built with `-Dtls-insecure-testing=true`) |
 | `auto_generate_certs` | `bool` | `false` | Auto-generate self-signed cert/key (testing only) |
 
 ## Examples
@@ -299,7 +299,15 @@ const config = transport.QuicTransport.Config{
 
 ### Insecure Connections (Testing Only)
 
-For testing, you can connect without certificate validation:
+For testing, you can connect without certificate validation. The build has to
+permit it: `zig build -Dtls-insecure-testing=true`, or in the `build.zig` of a
+package that depends on this one, for its test build only:
+
+```zig
+const quic_dep = b.dependency("quic", .{ .@"tls-insecure-testing" = true, ... });
+```
+
+Otherwise the call fails with `error.InsecureTestingNotEnabled`.
 
 ```zig
 try client.connectInsecure("127.0.0.1", 8443, true);

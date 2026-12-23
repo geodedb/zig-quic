@@ -468,6 +468,14 @@ fn onHandshakeComplete(ctx: *tls13.Context) !void {
     // The handshake_done_sent flag will be checked by endpoint layer to send frame
 }
 
+/// Refuse `allow_insecure` in a build that does not permit it. TLS would end
+/// the process, and continuing with validation would hide the mistake.
+pub fn checkInsecureAllowed(allow_insecure: bool) error{InsecureTestingNotEnabled}!void {
+    if (!allow_insecure or @import("quic_insecure_testing").enabled) return;
+    logger.warn("allow_insecure needs a test build: -Dtls-insecure-testing=true, or .@\"tls-insecure-testing\" = true for the quic dependency", .{});
+    return error.InsecureTestingNotEnabled;
+}
+
 /// Create and initialize a TLS Context for QUIC handshake integration.
 /// RFC 9001 §4: TLS 1.3 for QUIC uses CRYPTO frames instead of TLS records.
 ///
@@ -504,6 +512,8 @@ pub fn createTlsContext(
     // complete a leaf-only server chain before path validation (RFC 5280 §6.1).
     trusted_ca_der: ?[]const []const u8,
 ) !tls13.Context {
+    try checkInsecureAllowed(allow_insecure);
+
     // Create TLS configuration
     const tls_role: tls13.Role = if (role == .Client) .Client else .Server;
     // RFC 8446 §4.2.3: Supported signature schemes for certificate verification
@@ -530,10 +540,8 @@ pub fn createTlsContext(
         .server_cert_der = server_cert_der,
         .server_key_der = server_key_der,
         .supported_signature_schemes = supported_schemes,
-        // SEC-077 (tls v0.1.2): upstream replaced the bool with an
-        // x509.InsecureValidation sentinel; `.testing_only_...` additionally
-        // requires `-Dtls-insecure-testing=true` at the tls-dep build level
-        // (wired in our build.zig), otherwise it panics at runtime.
+        // TLS panics on this value unless it was built to permit it, which
+        // checkInsecureAllowed has made sure of.
         .allow_insecure = if (allow_insecure) .testing_only_i_know_what_i_am_doing else .secure,
         // Asking alone would let a client answer with an empty Certificate.
         .request_client_cert = require_client_cert,

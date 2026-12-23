@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `allow_insecure = true` now fails with `error.InsecureTestingNotEnabled` unless the build sets `-Dtls-insecure-testing=true` (as a dependency: `.@"tls-insecure-testing" = true`). The option is off by default. Set it in test builds only.
+
 ## [0.1.60] - 2026-12-21
 
 ### Changed

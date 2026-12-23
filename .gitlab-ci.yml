@@ -164,6 +164,8 @@ build:
     # with "Illegal instruction" in std/crypto/sha2.zig on a runner without
     # it (pipelines 2935996196, 2936132303). x86_64_v2 runs on every x86 pool.
     - zig build -Dcpu=x86_64_v2
+    # For e2e-test-zig, whose client meets a self-signed certificate.
+    - zig build cli -Dcpu=x86_64_v2 -Dtls-insecure-testing=true --prefix zig-out/insecure-testing
   artifacts:
     paths:
       - zig-out/
@@ -380,7 +382,7 @@ e2e-test-python:
     # Server binary already built by build job
     - ls -la zig-out/bin/
     # Start server
-    - ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert server-cert.pem --key server-key.pem --insecure > /tmp/server.log 2>&1 &
+    - ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert server-cert.pem --key server-key.pem > /tmp/server.log 2>&1 &
     - SERVER_PID=$!
     - sleep 3
     # Run Python client
@@ -429,7 +431,7 @@ e2e-test-go:
     # Server binary already built by build job
     - ls -la zig-out/bin/
     # Start server
-    - ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert server-cert.pem --key server-key.pem --insecure > /tmp/server.log 2>&1 &
+    - ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert server-cert.pem --key server-key.pem > /tmp/server.log 2>&1 &
     - SERVER_PID=$!
     - sleep 3
     # Run Go client
@@ -489,7 +491,7 @@ e2e-test-rust:
     # Server binary already built by build job
     - ls -la zig-out/bin/
     # Start server
-    - ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert server-cert.pem --key server-key.pem --insecure > /tmp/server.log 2>&1 &
+    - ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert server-cert.pem --key server-key.pem > /tmp/server.log 2>&1 &
     - SERVER_PID=$!
     - sleep 3
     # Run Rust client

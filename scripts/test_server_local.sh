@@ -11,7 +11,7 @@ echo "Building Zig QUIC implementation..."
 zig build -Drelease-safe=true install || exit 1
 
 echo "Starting Zig server locally..."
-./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn h3 --insecure &
+./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn h3 &
 SERVER_PID=$!
 sleep 2
 

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const link = @import("src/link.zig");
+const insecure_testing = @import("src/insecure_testing.zig");
 
 fn mkModule(b: *std.Build, path: []const u8) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path(path) });
@@ -26,6 +27,17 @@ fn addExe(b: *std.Build, name: []const u8, path: []const u8, target: std.Build.R
     return exe;
 }
 
+/// Tells the endpoint whether the TLS library accepts `allow_insecure`.
+fn insecureGate(b: *std.Build, enabled: bool) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(bool, "enabled", enabled);
+    return options.createModule();
+}
+
+/// Executables that need `allow_insecure`; see src/insecure_testing.zig.
+/// build() sets it before it adds the first executable.
+var insecure_tls: insecure_testing.Swap = undefined;
+
 fn addTst(
     b: *std.Build,
     testlog_mod: *std.Build.Module,
@@ -38,6 +50,7 @@ fn addTst(
     root_mod.addImport("testlog", testlog_mod);
     root_mod.addImport("compat", compat_mod);
     var tst = b.addTest(.{ .root_module = root_mod });
+    if (insecure_testing.test_roots.has(path)) insecure_tls.use(tst);
 
     // See addExe(): ssl/crypto were unreferenced symbols and broke cross-compile.
     tst.root_module.link_libc = true;
@@ -188,12 +201,10 @@ pub fn build(b: *std.Build) void {
     // ========================================================================
     // Import TLS modules from the external tls library instead of vendored implementation.
     //
-    // SEC-077 (tls v0.1.2): `x509.InsecureValidation.testing_only_i_know_what_i_am_doing`
-    // runtime-panics unless the tls dep is built with `-Dtls-insecure-testing=true`.
-    // QUIC tests, benchmarks, and interop all exercise self-signed / peer-untrusted
-    // paths via `QuicConfig.allow_insecure = true`; forward the build flag so those
-    // targets compile & run. Production callers that set `allow_insecure = false`
-    // are unaffected (they flow to the `.secure` variant, which never panics).
+    // `allow_insecure` skips certificate validation. TLS refuses it unless it
+    // was built with `tls-insecure-testing`, which is off by default here too:
+    // the exported modules and installed programs always validate. Tests and
+    // benchmarks that need it get their own TLS build further down.
     //
     // FIPS review (CRITICAL): propagate -Dfips and -Dopenssl_path DOWN to the
     // tls dependency so its crypto_backend seam activates transitively. Without
@@ -204,13 +215,37 @@ pub fn build(b: *std.Build) void {
     // both options; passing them here flips its `if (fips)` lazyDependency wire
     // so the SAME local fips package (single instance — GAP-0020) backs both
     // quic's and tls's seam, and OpenSSL links onto the tls-derived modules.
+    const insecure_testing_enabled = b.option(
+        bool,
+        "tls-insecure-testing",
+        "Permit allow_insecure, which skips certificate validation (testing only; never use in production)",
+    ) orelse false;
     const tls_dep = b.dependency("tls", .{
         .target = target,
         .optimize = optimize,
-        .@"tls-insecure-testing" = true,
+        .@"tls-insecure-testing" = insecure_testing_enabled,
         .fips = fips,
         .openssl_path = openssl_path orelse "/usr/local/ssl",
     });
+    const insecure_gate_mod = insecureGate(b, insecure_testing_enabled);
+
+    insecure_tls = .{ .arena = b.allocator };
+    // On every return path, after the last import is added.
+    defer insecure_tls.apply();
+    // A package that depends on this one never builds its tests.
+    if (!insecure_testing_enabled and b.dep_prefix.len == 0) {
+        const insecure_dep = b.dependency("tls", .{
+            .target = target,
+            .optimize = optimize,
+            .@"tls-insecure-testing" = true,
+            .fips = fips,
+            .openssl_path = openssl_path orelse "/usr/local/ssl",
+        });
+        for (tls_dep.builder.modules.keys(), tls_dep.builder.modules.values()) |name, module| {
+            insecure_tls.replace(module, insecure_dep.module(name));
+        }
+        insecure_tls.replace(insecure_gate_mod, insecureGate(b, true));
+    }
 
     // Get TLS modules from the external dependency (only the ones actually used)
     const quic_tls_mod = tls_dep.module("quic_tls");
@@ -586,6 +621,7 @@ pub fn build(b: *std.Build) void {
     endpoint_incoming_mod.addImport("compat", compat_mod);
 
     const endpoint_handshake_integration_mod = mkModule(b, "src/quic/endpoint/handshake_integration.zig");
+    endpoint_handshake_integration_mod.addImport("quic_insecure_testing", insecure_gate_mod);
     endpoint_handshake_integration_mod.addImport("quic_conn", quic_conn_mod);
     endpoint_handshake_integration_mod.addImport("packet", quic_packet_legacy_mod);
     endpoint_handshake_integration_mod.addImport("frame", quic_frame_mod);
@@ -938,6 +974,8 @@ pub fn build(b: *std.Build) void {
     qns_endpoint.root_module.addImport("h3_server", h3_server_mod);
     qns_endpoint.root_module.addImport("h3_client", h3_client_mod);
     qns_endpoint.root_module.addImport("tls_quic_logger", tls_quic_logger_mod);
+    // An interop test program: its peers use certificates that no CA issued.
+    insecure_tls.use(qns_endpoint);
     const install_qns_endpoint = b.addInstallArtifact(qns_endpoint, .{});
     // Include qns-endpoint in default install so interop-test CI job gets the artifact.
     b.getInstallStep().dependOn(&install_qns_endpoint.step);
@@ -3146,6 +3184,17 @@ pub fn build(b: *std.Build) void {
     b.step("test-tls-failure", "Verify that a TLS failure ends the connection at once and with a reason").dependOn(&run_tls_failure.step);
     if (filter == null) test_step.dependOn(&run_tls_failure.step);
 
+    const insecure_gate_tests = addTst(b, testlog_mod, compat_mod, "tests/test_insecure_testing_gate.zig", target, optimize);
+    insecure_gate_tests.root_module.addImport("quic_api", quic_api_mod);
+    insecure_gate_tests.root_module.addImport("quic_config", quic_config_mod);
+    insecure_gate_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    insecure_gate_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    insecure_gate_tests.root_module.addImport("transport", transport_public);
+    insecure_gate_tests.root_module.addImport("quic_insecure_testing", insecure_gate_mod);
+    const run_insecure_gate = b.addRunArtifact(insecure_gate_tests);
+    b.step("test-insecure-gate", "Verify that allow_insecure is refused unless the build permits it").dependOn(&run_insecure_gate.step);
+    if (filter == null) test_step.dependOn(&run_insecure_gate.step);
+
     const peer_tp_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_transport_parameters.zig", target, optimize);
     peer_tp_tests.root_module.addImport("quic_api", quic_api_mod);
     peer_tp_tests.root_module.addImport("quic_config", quic_config_mod);
@@ -3381,6 +3430,7 @@ pub fn build(b: *std.Build) void {
     // benchmarks/bench_runner.zig's `registry`; each registry entry picks a
     // tier ("micro"|"integration"|"external") and a list of ScenarioSpec.
     const bench_runner = addExe(b, "bench", "benchmarks/bench_runner.zig", target, .ReleaseFast);
+    insecure_tls.use(bench_runner);
     bench_runner.root_module.addImport("bench_common", bench_common_mod);
     bench_runner.root_module.addImport("quic_varint", quic_varint_mod);
     bench_runner.root_module.addImport("quic_recovery", quic_recovery_mod);
@@ -3476,6 +3526,8 @@ pub fn build(b: *std.Build) void {
         suite_mod.addImport("quic_config", quic_config_mod);
         suite_mod.addImport("quic_api", quic_api_mod);
         const suite_exe = addExe(b, b.fmt("bench-micro-{s}", .{suite_name}), "benchmarks/micro_main.zig", target, .ReleaseFast);
+        // Only this suite creates connections.
+        if (std.mem.eql(u8, suite_name, "connection_lookup")) insecure_tls.use(suite_exe);
         suite_exe.root_module.addImport("bench_common", bench_common_mod);
         suite_exe.root_module.addImport("micro_suite", suite_mod);
         run_isolated_runner.addPrefixedArtifactArg(b.fmt("--micro-exe=micro/{s}=", .{suite_name}), suite_exe);

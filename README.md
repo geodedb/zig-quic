@@ -225,7 +225,7 @@ zig build examples
 
 # Run client (in another terminal)
 ./zig-out/bin/client-transport 127.0.0.1 4433 certs/ca.crt
-# Or, for local testing only:
+# Or, for local testing only (build with -Dtls-insecure-testing=true):
 # ./zig-out/bin/client-transport 127.0.0.1 4433 --insecure
 ```
 

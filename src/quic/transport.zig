@@ -181,6 +181,8 @@ pub const QuicTransport = struct {
         /// expired certificates are accepted. Does NOT affect Retry integrity
         /// verification, connection ID matching, or amplification protection.
         /// For development and testing only — never enable in production.
+        /// Refused with error.InsecureTestingNotEnabled unless the build sets
+        /// `-Dtls-insecure-testing=true`.
         allow_insecure: bool = false,
         /// Auto-generate a self-signed certificate if cert/key are missing. Off by default.
         auto_generate_certs: bool = false,

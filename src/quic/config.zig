@@ -74,6 +74,8 @@ pub const QuicConfig = struct {
     /// expired certificates are accepted. Does NOT affect Retry integrity
     /// verification, connection ID matching, or amplification protection.
     /// For development and testing only — never enable in production.
+    /// Refused with error.InsecureTestingNotEnabled unless the build sets
+    /// `-Dtls-insecure-testing=true`.
     /// (RFC 9001 §4.4)
     allow_insecure: bool = false,
     // AEAD usage limit overrides (tests/dev). RFC 9001 §6.6 supplies defaults.

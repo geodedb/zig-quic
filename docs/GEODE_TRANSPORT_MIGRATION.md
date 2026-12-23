@@ -118,7 +118,7 @@ defer allocator.free(line);
 
 1. Secure defaults require explicit TLS material unless `auto_generate_certs` is enabled.
 2. Auto-generated certs are ECDSA P-256.
-3. Insecure mode (`allow_insecure = true` / `connectInsecure(..., true)`) is for test/dev only.
+3. Insecure mode (`allow_insecure = true` / `connectInsecure(..., true)`) is for test/dev only. It fails with `error.InsecureTestingNotEnabled` unless the `quic` dependency is built with `.@"tls-insecure-testing" = true`; pass that in test builds only.
 
 ## Validation Checklist For Dependents
 
