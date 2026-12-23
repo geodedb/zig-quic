@@ -156,21 +156,14 @@ test "random Huffman input is an error or the one encoding of its text" {
 
 // --- QPACK ------------------------------------------------------------------
 
-fn expectSameWithoutSpaces(expected: []const u8, actual: []const u8) !void {
-    var a = std.mem.tokenizeScalar(u8, expected, ' ');
-    var b = std.mem.tokenizeScalar(u8, actual, ' ');
-    var left: []const u8 = "";
-    var right: []const u8 = "";
-    while (true) {
-        if (left.len == 0) left = a.next() orelse "";
-        if (right.len == 0) right = b.next() orelse "";
-        if (left.len == 0 and right.len == 0) return;
-        const n = @min(left.len, right.len);
-        if (n == 0) return error.TestExpectedEqual;
-        try testing.expectEqualStrings(left[0..n], right[0..n]);
-        left = left[n..];
-        right = right[n..];
+/// Add the next line of a table cell. The RFC breaks long cells after a space,
+/// which its layout drops, or after '/' or '-', where the text goes on.
+fn appendCell(cell: *std.ArrayList(u8), line: []const u8) !void {
+    const text = std.mem.trim(u8, line, " ");
+    if (cell.items.len > 0 and text.len > 0 and std.mem.indexOfScalar(u8, "/-", cell.items[cell.items.len - 1]) == null) {
+        try cell.append(testing.allocator, ' ');
     }
+    try cell.appendSlice(testing.allocator, text);
 }
 
 test "the QPACK static table is the one in RFC 9204 Appendix A" {
@@ -188,9 +181,8 @@ test "the QPACK static table is the one in RFC 9204 Appendix A" {
         if (row == null or index.len > 0) {
             if (count > 0) {
                 errdefer std.debug.print("entry {d}\n", .{count - 1});
-                // Line breaks in the RFC's table are formatting (Appendix A).
-                try expectSameWithoutSpaces(name.items, qpack.static_table[count - 1].name);
-                try expectSameWithoutSpaces(value.items, qpack.static_table[count - 1].value);
+                try testing.expectEqualStrings(name.items, qpack.static_table[count - 1].name);
+                try testing.expectEqualStrings(value.items, qpack.static_table[count - 1].value);
             }
             if (row == null) break;
             try testing.expectEqual(count, try std.fmt.parseInt(usize, index, 10));
@@ -198,11 +190,25 @@ test "the QPACK static table is the one in RFC 9204 Appendix A" {
             name.clearRetainingCapacity();
             value.clearRetainingCapacity();
         }
-        try name.appendSlice(testing.allocator, std.mem.trim(u8, cells.next().?, " "));
-        try value.appendSlice(testing.allocator, std.mem.trim(u8, cells.next().?, " "));
+        try appendCell(&name, cells.next().?);
+        try appendCell(&value, cells.next().?);
     }
     try testing.expectEqual(@as(usize, 99), count);
     try testing.expectEqual(count, qpack.static_table.len);
+}
+
+test "static table values that the RFC prints on two lines" {
+    // Written out, so that they do not depend on how the test joins lines.
+    for ([_]struct { usize, []const u8 }{
+        .{ 30, "application/dns-message" },
+        .{ 41, "public, max-age=31536000" },
+        .{ 45, "application/javascript" },
+        .{ 47, "application/x-www-form-urlencoded" },
+        .{ 52, "text/html; charset=utf-8" },
+        .{ 54, "text/plain;charset=utf-8" },
+        .{ 58, "max-age=31536000; includesubdomains; preload" },
+        .{ 85, "script-src 'none'; object-src 'none'; base-uri 'none'" },
+    }) |case| try testing.expectEqualStrings(case[1], qpack.static_table[case[0]].value);
 }
 
 /// Read a whole section, decoding every string.
@@ -241,7 +247,8 @@ test "field sections of RFC 9204 Appendix B" {
     // B.1: literal with a static name reference.
     var out: [64]u8 = undefined;
     var rs: H3Server.ReqState = .{};
-    const b1 = [_]u8{ 0x00, 0x00, 0x51, 0x0b } ++ "/index.html";
+    // The example has only :path; :scheme https is added, which a request needs.
+    const b1 = [_]u8{ 0x00, 0x00, 0x51, 0x0b } ++ "/index.html" ++ [_]u8{0xc0 | 23};
     try testing.expectEqualStrings("/index.html", try H3Server.parseRequest(b1, &out, &rs));
     // B.2 and B.4 refer to a dynamic table, which this side did not allow.
     for ([_][]const u8{ &.{ 0x03, 0x81, 0x10, 0x11 }, &.{ 0x05, 0x00, 0x80, 0xc1, 0x81 } }) |section| {
@@ -337,19 +344,22 @@ test "request header sections" {
     const long = [_]u8{'a'} ** 300;
     const cases = [_]Case{
         .{ &.{ M, S, A, P, X }, P.value },
-        .{ &.{ P, X, A }, error.MalformedRequest }, // a pseudo-header after a regular one
-        .{ &.{ M, P, P }, error.MalformedRequest },
-        .{ &.{ M, M, P }, error.MalformedRequest },
+        .{ &.{ M, S, P, X, A }, error.MalformedRequest }, // a pseudo-header after a regular one
+        .{ &.{ M, S, P, P }, error.MalformedRequest },
+        .{ &.{ M, M, S, P }, error.MalformedRequest },
         .{ &.{ M, S, S, P }, error.MalformedRequest },
         .{ &.{ M, S, A }, error.MalformedRequest }, // no :path
-        .{ &.{ M, .{ .name = ":path", .value = "" } }, error.MalformedRequest },
-        .{ &.{ M, P, .{ .name = ":status", .value = "200" } }, error.MalformedRequest },
-        .{ &.{ M, P, .{ .name = ":a-pseudo-header-with-a-long-name", .value = "" } }, error.MalformedRequest },
-        .{ &.{ M, .{ .name = ":path", .value = long[0..65] } }, error.PathTooLong },
-        .{ &.{ M, P, .{ .name = ":authority", .value = &long } }, error.FieldTooLong },
-        .{ &.{ .{ .name = ":method", .value = long[0..17] }, P }, error.FieldTooLong },
+        .{ &.{ M, A, P }, error.MalformedRequest }, // no :scheme
+        .{ &.{ M, S, .{ .name = ":path", .value = "" } }, error.MalformedRequest },
+        .{ &.{ .{ .name = ":method", .value = "" }, M, S, P }, error.MalformedRequest },
+        .{ &.{ M, S, .{ .name = ":authority", .value = "" }, A, P }, error.MalformedRequest },
+        .{ &.{ M, S, P, .{ .name = ":status", .value = "200" } }, error.MalformedRequest },
+        .{ &.{ M, S, P, .{ .name = ":a-pseudo-header-with-a-long-name", .value = "" } }, error.MalformedRequest },
+        .{ &.{ M, S, .{ .name = ":path", .value = long[0..65] } }, error.PathTooLong },
+        .{ &.{ M, S, P, .{ .name = ":authority", .value = &long } }, error.FieldTooLong },
+        .{ &.{ .{ .name = ":method", .value = long[0..17] }, S, P }, error.FieldTooLong },
         // A value that is not needed may have any length.
-        .{ &.{ M, P, .{ .name = "cookie", .value = &long } }, P.value },
+        .{ &.{ M, S, P, .{ .name = "cookie", .value = &long } }, P.value },
     };
     for (cases, 0..) |case, i| for ([_]bool{ false, true }) |coded| {
         errdefer std.debug.print("case {d} coded={}\n", .{ i, coded });
@@ -363,6 +373,44 @@ test "request header sections" {
             try testing.expectEqualStrings("GET", rs.method);
         } else |err| try testing.expectError(err, got);
     };
+}
+
+test "invalid Huffman coding is an error in fields that nobody reads" {
+    // :method GET, :scheme https, :path /
+    const request = [_]u8{ 0x00, 0x00, 0xc0 | 17, 0xc0 | 23, 0xc0 | 1 };
+    const status = [_]u8{ 0x00, 0x00, 0xc0 | 25 };
+    // 20 times '0', then padding of zeros: the fault is behind the part of a
+    // name that is compared.
+    const long_name = [_]u8{ 0x2f, 0x07 } ++ [_]u8{0} ** 13 ++ [_]u8{ 0x18, 0x01, 'v' };
+    const lines = [_][]const u8{
+        &.{ 0x55, 0x81, 0x18 }, // cookie
+        &.{ 0x23, 'a', 'b', 'c', 0x81, 0x18 }, // a literal name
+        &.{ 0x55, 0x84, 0xff, 0xff, 0xff, 0xff }, // EOS
+        &long_name,
+    };
+    for (lines) |line| {
+        errdefer std.debug.print("accepted {x}\n", .{line});
+        var buf: [64]u8 = undefined;
+        var out: [16]u8 = undefined;
+        var rs: H3Server.ReqState = .{};
+        const in_request = try std.fmt.bufPrint(&buf, "{s}{s}", .{ &request, line });
+        try testing.expectError(error.QpackDecompressionFailed, H3Server.parseRequest(in_request, &out, &rs));
+        // Also behind a field that makes the request malformed: this error
+        // concerns the connection, that one only the stream.
+        const malformed = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ &request, &[_]u8{0xc0 | 1}, line });
+        rs = .{};
+        try testing.expectError(error.QpackDecompressionFailed, H3Server.parseRequest(malformed, &out, &rs));
+
+        // In the header section of a response, then in its trailers.
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(testing.allocator);
+        try frameOf(&stream, 0x01, try std.fmt.bufPrint(&buf, "{s}{s}", .{ &status, line }));
+        try testing.expectError(error.QpackDecompressionFailed, readResponse(stream.items, 4, &out, 1 << 20));
+        stream.clearRetainingCapacity();
+        try frameOf(&stream, 0x01, &status);
+        try frameOf(&stream, 0x01, try std.fmt.bufPrint(&buf, "{s}{s}", .{ &[_]u8{ 0, 0 }, line }));
+        try testing.expectError(error.QpackDecompressionFailed, readResponse(stream.items, 4, &out, 1 << 20));
+    }
 }
 
 // --- Responses, without a connection ----------------------------------------
@@ -545,6 +593,9 @@ const PeakAllocator = struct {
     }
 };
 
+/// See `Loop.serveLimited`.
+const stream_limit = 4096;
+
 /// A connected pair whose server side runs on its own thread.
 const Loop = struct {
     pair: Pair = undefined,
@@ -563,6 +614,36 @@ const Loop = struct {
 
     fn serve(self: *Loop) !void {
         try self.connect();
+        try self.start();
+    }
+
+    /// Like `serve`, but the client takes only `stream_limit` bytes of a
+    /// response before it is read.
+    fn serveLimited(self: *Loop) !void {
+        try self.connect();
+        limits.applyAsPeer(self.pair.accepted.?, .{
+            .initial_max_data = 1 << 24,
+            .initial_max_stream_data_bidi_local = stream_limit,
+            .initial_max_stream_data_uni = 100,
+            .initial_max_streams_uni = 3,
+        }, "") catch |err| {
+            self.pair.stop();
+            return err;
+        };
+        try self.start();
+    }
+
+    /// `request` for `serveLimited`: the client repeats the limit when the
+    /// server asks for more, and raises it only when the test reads.
+    fn limitedRequest(self: *Loop, bytes: []const u8, fin: bool) !u64 {
+        const id = try self.pair.conn.openStream(true);
+        limits.enforceStreamLimit(self.pair.conn, id, stream_limit);
+        try self.write(id, bytes, fin);
+        return id;
+    }
+
+    /// Start the server on a connection made with `connect`.
+    fn start(self: *Loop) !void {
         errdefer self.pair.stop();
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
@@ -651,8 +732,12 @@ const Root = struct {
 
 /// HEADERS with a GET request for `path`, which may be of any length.
 fn getFrame(out: *std.ArrayList(u8), path: []const u8) !void {
+    return requestFrame(out, "GET", path);
+}
+
+fn requestFrame(out: *std.ArrayList(u8), method: []const u8, path: []const u8) !void {
     var buf: [4096]u8 = undefined;
-    const fields = [_]qpack.Entry{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = path } };
+    const fields = [_]qpack.Entry{ .{ .name = ":method", .value = method }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = path } };
     try frameOf(out, 0x01, try sectionOf(&buf, &fields, true));
 }
 
@@ -718,6 +803,227 @@ test "files, missing files and strange paths over one connection" {
     try testing.expectEqual(@as(usize, 15), try h3c.h3Get(&loop.pair.client, loop.pair.conn, "localhost", "/small", out));
     try testing.expectError(error.H3UnsuccessfulStatus, h3c.h3Get(&loop.pair.client, loop.pair.conn, "localhost", "/missing", out));
     try testing.expect(!loop.done.load(.acquire));
+}
+
+test "links and special files do not lead out of the root" {
+    try skipUnsupported();
+    var root: Root = undefined;
+    try root.init();
+    defer root.tmp.cleanup();
+    const io = testing.io;
+    try root.tmp.dir.createDirPath(io, "www/dir");
+    // A sibling whose name starts like the root's.
+    try root.tmp.dir.createDirPath(io, "www2");
+    try root.put("www/f", "inside");
+    try root.put("www2/f", "outside");
+    try root.tmp.dir.symLink(io, "../f", "www/dir/inner", .{});
+    try root.tmp.dir.symLink(io, "../www2/f", "www/outer", .{});
+    try root.tmp.dir.symLink(io, "../www2", "www/outer-dir", .{});
+    try root.tmp.dir.symLink(io, "/etc/passwd", "www/absolute", .{});
+    try root.tmp.dir.symLink(io, "loop", "www/loop", .{});
+    // The root itself may be a link.
+    try root.tmp.dir.symLink(io, "www", "root", .{});
+    const linux = std.os.linux;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(root.tmp.dir.handle, "www/fifo", linux.S.IFIFO | 0o600, 0)));
+
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var loop = Loop{};
+    loop.server.document_root = try std.fmt.bufPrint(&buf, "{s}/root", .{root.path});
+    try loop.serve();
+    defer loop.stop();
+    // Release a server that waits for somebody to write to the FIFO.
+    errdefer if (root.tmp.dir.openFile(io, "www/fifo", .{ .mode = .read_write })) |fifo| {
+        std.Io.sleep(io, .fromMilliseconds(500), .awake) catch {};
+        fifo.close(io);
+    } else |_| {};
+    var out: [64]u8 = undefined;
+    for ([_]struct { []const u8, u16, []const u8 }{
+        .{ "/f", 200, "inside" },
+        .{ "//f", 200, "inside" },
+        .{ "/dir/inner", 200, "inside" },
+        .{ "/outer", 404, "" },
+        .{ "/outer-dir/f", 404, "" },
+        .{ "/absolute", 404, "" },
+        .{ "//etc/passwd", 404, "" },
+        .{ "/loop", 404, "" },
+        .{ "/fifo", 404, "" },
+    }) |case| {
+        errdefer std.debug.print("path {s}\n", .{case[0]});
+        const r = try h3c.h3GetResponse(&loop.pair.client, loop.pair.conn, "localhost", case[0], &out, .{ .idle_timeout_ms = support.exchange_timeout_ms });
+        try testing.expectEqual(case[1], r.status);
+        try testing.expectEqualStrings(case[2], r.body);
+    }
+}
+
+test "an empty document root serves nothing" {
+    try skipUnsupported();
+    var loop = Loop{};
+    loop.server.document_root = "";
+    try loop.serve();
+    defer loop.stop();
+    var out: [16 * 1024]u8 = undefined;
+    try testing.expectEqual(@as(u16, 404), (try loop.get("/etc/passwd", &out)).status);
+}
+
+test "HEAD gets no content and other methods are not implemented" {
+    try skipUnsupported();
+    var root: Root = undefined;
+    try root.init();
+    defer root.tmp.cleanup();
+    try root.put("f", "fine");
+    var loop = Loop{};
+    loop.server.document_root = root.path;
+    try loop.serve();
+    defer loop.stop();
+    var out: [16]u8 = undefined;
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(testing.allocator);
+    try requestFrame(&frame, "HEAD", "/f");
+    // The length of the content that a GET would get, and no content.
+    try testing.expectError(error.H3ResponseIncomplete, loop.response(try loop.request(frame.items, true), out[0..0]));
+    for ([_][]const u8{ "POST", "DELETE", "get" }) |method| {
+        frame.clearRetainingCapacity();
+        try requestFrame(&frame, method, "/f");
+        const r = try loop.response(try loop.request(frame.items, true), &out);
+        try testing.expectEqual(@as(u16, 501), r.status);
+        try testing.expectEqual(@as(usize, 0), r.body.len);
+    }
+    try testing.expectEqual(@as(usize, 0), try openFilesBelow(root.path));
+}
+
+/// How many descriptors of this process refer to files below `path`.
+fn openFilesBelow(path: []const u8) !usize {
+    var fds = try std.Io.Dir.cwd().openDir(testing.io, "/proc/self/fd", .{ .iterate = true });
+    defer fds.close(testing.io);
+    var n: usize = 0;
+    var it = fds.iterate();
+    while (try it.next(testing.io)) |entry| {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        // The server may have closed it since.
+        const len = fds.readLink(testing.io, entry.name, &buf) catch continue;
+        if (len > path.len and std.mem.startsWith(u8, buf[0..len], path) and buf[path.len] == '/') n += 1;
+    }
+    return n;
+}
+
+/// Bytes that arrived on stream `id` and are not read yet.
+fn received(conn: *Connection, id: u64) usize {
+    const rx = conn.streams_rx.getPtr(id) orelse return 0;
+    return rx.available();
+}
+
+fn awaitOpenFiles(loop: *Loop, path: []const u8, want: usize) !void {
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (true) {
+        const got = try openFilesBelow(path);
+        if (got == want) return;
+        errdefer std.debug.print("{d} files open, expected {d}\n", .{ got, want });
+        if (nowMs() > deadline) return error.WrongNumberOfOpenFiles;
+        try loop.pair.pollClient();
+    }
+}
+
+test "only so many files are open, and all requests are served" {
+    try skipUnsupported();
+    var root: Root = undefined;
+    try root.init();
+    defer root.tmp.cleanup();
+    var data: [20_000]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(64);
+    prng.random().bytes(&data);
+    try root.put("f", &data);
+    try root.put("small", "fine");
+    var loop = Loop{};
+    loop.server.document_root = root.path;
+    // The server may send only a part of the file, so it keeps it open.
+    try loop.serveLimited();
+    defer loop.stop();
+    const conn = loop.pair.conn;
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(testing.allocator);
+    try getFrame(&frame, "/f");
+
+    const max = h3s.max_open_files;
+    var ids: [max + 10]u64 = undefined;
+    // The first eight and the last two are given up later.
+    const cancelled = struct {
+        fn is(i: usize) bool {
+            return i < 8 or i >= max + 8;
+        }
+    }.is;
+    for (&ids, 0..) |*id, i| {
+        id.* = try loop.limitedRequest(frame.items, !cancelled(i));
+        // The first `max` must be the ones that hold a file.
+        if (i + 1 == max) try awaitOpenFiles(&loop, root.path, max);
+    }
+    const until = nowMs() + 500;
+    while (nowMs() < until) {
+        try loop.pair.pollClient();
+        try testing.expect(try openFilesBelow(root.path) <= max);
+    }
+    for (ids[max..]) |id| try testing.expectEqual(@as(usize, 0), received(conn, id));
+
+    // Clients that give up make room for those that wait.
+    for (ids, 0..) |id, i| if (cancelled(i)) {
+        try limits.sendFrames(conn, &.{.{ .stop_sending = .{ .stream_id = id, .error_code = 0x10c } }});
+        try conn.resetStream(id, 0x10c);
+        for (0..5) |_| try loop.pair.pollClient();
+    };
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (received(conn, ids[max + 7]) == 0) {
+        if (nowMs() > deadline) return error.StillWaiting;
+        try loop.pair.pollClient();
+    }
+    try awaitOpenFiles(&loop, root.path, max);
+
+    // Reading gives the server credit to finish all the others.
+    var out: [data.len]u8 = undefined;
+    for (ids, 0..) |id, i| if (!cancelled(i)) {
+        errdefer std.debug.print("request {d}\n", .{i});
+        const r = try loop.response(id, &out);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expectEqualSlices(u8, &data, r.body);
+    };
+    try awaitOpenFiles(&loop, root.path, 0);
+    try testing.expectEqualStrings("fine", (try loop.get("/small", &out)).body);
+}
+
+/// The bytes that this process has read from files so far.
+fn fileBytesRead() !u64 {
+    var buf: [512]u8 = undefined;
+    const text = try std.Io.Dir.cwd().readFile(testing.io, "/proc/self/io", &buf);
+    const key = "rchar: ";
+    const rest = text[std.mem.indexOf(u8, text, key).? + key.len ..];
+    return std.fmt.parseInt(u64, rest[0..std.mem.indexOfScalar(u8, rest, '\n').?], 10);
+}
+
+test "a client that stops reading costs no further reads of the file" {
+    try skipUnsupported();
+    var root: Root = undefined;
+    try root.init();
+    defer root.tmp.cleanup();
+    try root.put("f", "fine");
+    const f = try root.tmp.dir.createFile(testing.io, "huge", .{});
+    defer f.close(testing.io);
+    try f.setLength(testing.io, 1 << 30);
+    var loop = Loop{};
+    loop.server.document_root = root.path;
+    try loop.serveLimited();
+    defer loop.stop();
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(testing.allocator);
+    try getFrame(&frame, "/huge");
+    const id = try loop.limitedRequest(frame.items, true);
+    const deadline = nowMs() + 3 * support.exchange_timeout_ms;
+    var out: [16]u8 = undefined;
+    // Once the window is full, the huge file is not read again. Each small
+    // response shows that the server had another turn for every stream.
+    while (true) {
+        if (nowMs() > deadline) return error.StillReading;
+        const before = try fileBytesRead();
+        for (0..8) |_| try testing.expectEqualStrings("fine", (try loop.get("/f", &out)).body);
+        if (received(loop.pair.conn, id) == stream_limit and try fileBytesRead() - before < 16 * 1024) return;
+    }
 }
 
 test "a file that cannot be read is answered with 500" {
@@ -865,12 +1171,20 @@ test "a request that the client gives up does not affect the others" {
     try testing.expect(!loop.done.load(.acquire));
 }
 
+/// HEADERS with :method GET, :scheme https and :path /.
+const get_root = [_]u8{ 0x01, 0x05, 0x00, 0x00, 0xc0 | 17, 0xc0 | 23, 0xc0 | 1 };
+
 test "protocol errors close the connection" {
     try skipUnsupported();
     for ([_]struct { []const u8, anyerror }{
         .{ &.{ 0x00, 0x01, 'x' }, error.H3FrameUnexpected },
         .{ &.{ 0x04, 0x00 }, error.H3FrameUnexpected },
+        // Behind a complete request: SETTINGS, content after trailers.
+        .{ &(get_root ++ .{ 0x04, 0x00 }), error.H3FrameUnexpected },
+        .{ &(get_root ++ .{ 0x00, 0x01, 'x', 0x01, 0x02, 0x00, 0x00, 0x00, 0x01, 'x' }), error.H3FrameUnexpected },
         .{ &.{ 0x01, 0x03, 0x00, 0x00, 0x80 }, error.QpackDecompressionFailed },
+        // A cookie with invalid padding.
+        .{ &([_]u8{ 0x01, 0x08 } ++ get_root[2..].* ++ [_]u8{ 0x55, 0x81, 0x18 }), error.QpackDecompressionFailed },
         // The value that aborted the process: a TAB, then more bytes.
         .{ &([_]u8{ 0x01, 0x13, 0x00, 0x00, 0x51, 0x8f, 0xff, 0xff, 0xea } ++ [_]u8{0xff} ** 12), error.QpackDecompressionFailed },
     }) |case| {
@@ -1073,6 +1387,10 @@ test "a response that ends early is an error" {
     try testing.expectError(error.ConnectionClosed, getFrom(other, &out, patient));
     other.then = .nothing;
     try testing.expectError(error.H3ResponseTimeout, getFrom(other, &out, .{ .idle_timeout_ms = 500 }));
+    // Bytes that keep coming do not extend the total time.
+    const drip = ok_head ++ [_]u8{ 0x21, 0x00 };
+    other = .{ .loop = undefined, .reply = &drip, .then = .repeat };
+    try testing.expectError(error.H3ResponseTimeout, getFrom(other, &out, .{ .max_response_bytes = 1 << 20, .total_timeout_ms = 700 }));
     // An empty stream holds no response.
     other = .{ .loop = undefined, .reply = &.{ 0x21, 0x00 } };
     try testing.expectError(error.H3ResponseIncomplete, getFrom(other, &out, patient));

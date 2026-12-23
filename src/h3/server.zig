@@ -23,7 +23,9 @@ pub const max_buffered_request_bytes = 1024 * 1024;
 
 /// Files open at once for one connection. A client that stops reading keeps
 /// them open, and it may have more streams than the process has descriptors.
-/// Further requests wait.
+/// Further requests wait. The descriptors of the process are shared by all its
+/// connections: with a limit of 1024 descriptors, sixteen such clients use them
+/// up, and further files are answered with 500.
 pub const max_open_files = 64;
 
 /// How much of a file is read, and sent on one stream, before the next stream
@@ -40,7 +42,8 @@ const max_logged_path_bytes = 256;
 pub const H3Server = struct {
     /// Allocator used for temporary buffers during request handling.
     allocator: std.mem.Allocator,
-    /// The directory that request paths refer to.
+    /// The directory that request paths refer to. Symbolic links are followed
+    /// only if they lead to a file below it. If it is empty, nothing is served.
     document_root: []const u8 = "/www",
     /// `serveConnection` returns `error.H3IdleTimeout` when no stream moved for
     /// this long; null waits until the connection closes. The endpoint does not
@@ -110,6 +113,8 @@ pub const H3Server = struct {
         recv_done: bool = false,
         parser: h3_frame.Parser = .{},
         kind: u64 = 0,
+        /// HEADERS frames so far: the header section, then the trailers.
+        sections: u2 = 0,
         /// The header section; allocated in full when its first byte arrives.
         section: []u8 = &.{},
         section_len: usize = 0,
@@ -122,6 +127,11 @@ pub const H3Server = struct {
         file: ?std.Io.File = null,
         file_size: u64 = 0,
         file_sent: u64 = 0,
+        /// What was read from the file and is not sent yet. It is kept, so that
+        /// a client that stops reading costs no further reads.
+        chunk: []u8 = &.{},
+        chunk_len: usize = 0,
+        chunk_sent: usize = 0,
         reset_code: u64 = 0,
 
         const Phase = enum {
@@ -160,6 +170,8 @@ pub const H3Server = struct {
             s.section = &.{};
             self.reserved -= s.reserved;
             s.reserved = 0;
+            self.server.allocator.free(s.chunk);
+            s.chunk = &.{};
             if (s.file) |file| {
                 file.close(fileIo());
                 self.open_files -= 1;
@@ -202,10 +214,14 @@ pub const H3Server = struct {
                 };
                 const entry = try self.streams.getOrPut(self.server.allocator, id);
                 if (entry.found_existing) continue;
-                const is_request = id & 0x2 == 0;
-                entry.value_ptr.* = .{ .id = id, .phase = if (is_request) .receiving else .done };
+                entry.value_ptr.* = .{ .id = id, .phase = if (isRequest(id)) .receiving else .done };
                 moved = true;
             }
+        }
+
+        /// Whether stream `id` is bidirectional (RFC 9000 §2.1).
+        fn isRequest(id: u64) bool {
+            return id & 0x2 == 0;
         }
 
         /// Finished in both directions: the connection has forgotten the
@@ -227,7 +243,7 @@ pub const H3Server = struct {
                     error.InvalidStream => 0,
                 };
                 if (n > 0) {
-                    if (s.phase == .receiving) try self.consume(s, buf[0..n]);
+                    if (isRequest(s.id)) try self.consume(s, buf[0..n]);
                     continue;
                 }
                 s.recv_done = true;
@@ -237,34 +253,42 @@ pub const H3Server = struct {
             return true;
         }
 
-        /// Read the request up to the end of its header section. The rest has
-        /// no influence on the response.
+        /// Read the request. After its header section only the order of the
+        /// frames matters (RFC 9114 §4.1): HEADERS, DATA, HEADERS.
         fn consume(self: *Session, s: *Stream, bytes: []const u8) ProtocolError!void {
             var input = bytes;
-            while (s.phase == .receiving) {
-                switch (s.parser.next(&input) orelse return) {
-                    .begin => |frame| {
-                        if (h3_frame.forbiddenOnRequestStream(frame.kind)) return error.H3FrameUnexpected;
-                        // Content before the header section (RFC 9114 §4.1).
-                        if (frame.kind == frame_type.data) return error.H3FrameUnexpected;
-                        s.kind = frame.kind;
-                        if (frame.kind == frame_type.headers) self.reserve(s, frame.len);
-                    },
-                    .payload => |part| if (s.kind == frame_type.headers) {
-                        if (s.section.len == 0) {
-                            s.section = self.server.allocator.alloc(u8, s.reserved) catch {
-                                self.reset(s, error_code.request_rejected);
-                                return;
-                            };
-                        }
-                        @memcpy(s.section[s.section_len..][0..part.len], part);
-                        s.section_len += part.len;
-                    },
-                    .end => if (s.kind == frame_type.headers) {
-                        s.phase = .requested;
-                    },
-                }
+            while (s.parser.next(&input)) |event| switch (event) {
+                .begin => |frame| try self.beginFrame(s, frame),
+                // `reserve` may have refused the section already.
+                .payload => |part| if (s.kind == frame_type.headers and s.phase == .receiving) self.keep(s, part),
+                .end => if (s.kind == frame_type.headers and s.phase == .receiving) {
+                    s.phase = .requested;
+                },
+            };
+        }
+
+        fn beginFrame(self: *Session, s: *Stream, frame: h3_frame.Parser.Begin) ProtocolError!void {
+            if (h3_frame.forbiddenOnRequestStream(frame.kind)) return error.H3FrameUnexpected;
+            s.kind = frame.kind;
+            switch (frame.kind) {
+                frame_type.data => if (s.sections != 1) return error.H3FrameUnexpected,
+                frame_type.headers => {
+                    if (s.sections == 2) return error.H3FrameUnexpected;
+                    s.sections += 1;
+                    if (s.phase == .receiving) self.reserve(s, frame.len);
+                },
+                else => {},
             }
+        }
+
+        /// Add `part` to the header section. `reserve` has checked that it fits.
+        fn keep(self: *Session, s: *Stream, part: []const u8) void {
+            if (s.section.len == 0) {
+                s.section = self.server.allocator.alloc(u8, s.reserved) catch
+                    return self.reset(s, error_code.request_rejected);
+            }
+            @memcpy(s.section[s.section_len..][0..part.len], part);
+            s.section_len += part.len;
         }
 
         fn reserve(self: *Session, s: *Stream, len: u64) void {
@@ -290,24 +314,30 @@ pub const H3Server = struct {
             const shown = path[0..@min(path.len, max_logged_path_bytes)];
             logger.info("[h3] request stream={d} path=\"{f}\"", .{ s.id, std.zig.fmtString(shown) });
             if (rs.method.len == 0 or path[0] != '/') return self.respondEmpty(s, "400");
+            const is_head = std.mem.eql(u8, rs.method, "HEAD");
+            if (!is_head and !std.mem.eql(u8, rs.method, "GET")) return self.respondEmpty(s, "501");
             const found = self.server.openFile(path) catch |err| {
                 logger.info("[h3] stream={d}: {s}", .{ s.id, @errorName(err) });
                 return self.respondEmpty(s, switch (err) {
-                    error.FileNotFound, error.NotDir, error.IsDir, error.NameTooLong, error.BadPathName => "404",
+                    error.FileNotFound, error.NotDir, error.IsDir, error.NameTooLong, error.BadPathName, error.SymLinkLoop => "404",
                     else => "500",
                 });
             };
             self.release(s);
             s.file = found.file;
-            s.file_size = found.size;
             self.open_files += 1;
-            startResponse(s, "200");
+            if (is_head) {
+                // The same header section, no content (RFC 9110 §9.3.2).
+                self.release(s);
+                return startResponse(s, "200", found.size, false);
+            }
+            s.file_size = found.size;
+            startResponse(s, "200", found.size, true);
         }
 
         fn respondEmpty(self: *Session, s: *Stream, status: *const [3]u8) void {
             self.release(s);
-            s.file_size = 0;
-            startResponse(s, status);
+            startResponse(s, status, 0, false);
         }
 
         /// Move the response of `s` on, as far as the peer's credit allows but
@@ -363,26 +393,34 @@ pub const H3Server = struct {
         }
 
         fn sendFileChunk(self: *Session, s: *Stream) !usize {
-            var buf: [file_chunk_bytes]u8 = undefined;
-            const want: usize = @intCast(@min(buf.len, s.file_size - s.file_sent));
-            const n = s.file.?.readPositionalAll(fileIo(), buf[0..want], s.file_sent) catch |err| blk: {
+            if (s.chunk_sent == s.chunk_len) self.readChunk(s) catch |err| {
                 logger.warn("[h3] stream={d}: read failed: {s}", .{ s.id, @errorName(err) });
-                break :blk 0;
-            };
-            if (n < want) {
                 // The length is announced already, so the client must see that
                 // the content is incomplete.
                 self.reset(s, error_code.internal);
                 return 0;
-            }
+            };
             var sent: usize = 0;
-            while (sent < n) {
-                const written = try self.write(s.id, buf[sent..n]);
+            while (s.chunk_sent < s.chunk_len) {
+                const written = try self.write(s.id, s.chunk[s.chunk_sent..s.chunk_len]);
                 if (written == 0) break;
-                sent += written;
+                s.chunk_sent += written;
                 s.file_sent += written;
+                sent += written;
             }
             return sent;
+        }
+
+        /// Read what follows `file_sent`, the end of the last chunk.
+        fn readChunk(self: *Session, s: *Stream) !void {
+            if (s.chunk.len == 0) {
+                s.chunk = try self.server.allocator.alloc(u8, @intCast(@min(file_chunk_bytes, s.file_size)));
+            }
+            const want: usize = @intCast(@min(s.chunk.len, s.file_size - s.file_sent));
+            const n = try s.file.?.readPositionalAll(fileIo(), s.chunk[0..want], s.file_sent);
+            if (n < want) return error.EndOfStream;
+            s.chunk_len = n;
+            s.chunk_sent = 0;
         }
 
         /// Returns 0 if the stream can take nothing now.
@@ -478,30 +516,46 @@ pub const H3Server = struct {
         // interop binary (QC-12).
         if (std.mem.indexOf(u8, path, "..") != null or
             std.mem.indexOfScalar(u8, path, 0) != null) return error.FileNotFound;
-        var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const full = std.fmt.bufPrint(&full_buf, "{s}{s}", .{ self.document_root, path }) catch return error.NameTooLong;
-        const file = try std.Io.Dir.cwd().openFile(fileIo(), full, .{});
+        // An absolute path would not be resolved against the root.
+        const below = std.mem.trimStart(u8, path, "/");
+        if (self.document_root.len == 0 or below.len == 0) return error.FileNotFound;
+        const root = try std.Io.Dir.cwd().openDir(fileIo(), self.document_root, .{});
+        defer root.close(fileIo());
+        // Before the open, which would wait for the other end of a FIFO.
+        if ((try root.statFile(fileIo(), below, .{})).kind != .file) return error.FileNotFound;
+        const file = try root.openFile(fileIo(), below, .{});
         errdefer file.close(fileIo());
         const stat = try file.stat(fileIo());
-        if (stat.kind != .file) return error.FileNotFound;
+        if (stat.kind != .file or !try isBelow(root, file)) return error.FileNotFound;
         var probe: [1]u8 = undefined;
         const n = try file.readPositionalAll(fileIo(), &probe, 0);
         if (n == 0 and stat.size > 0) return error.InputOutput;
         return .{ .file = file, .size = stat.size };
     }
 
-    /// Prepare HEADERS with `status` and, for content, the header of one DATA
-    /// frame that holds `file_size` bytes.
-    fn startResponse(s: *Stream, status: *const [3]u8) void {
+    /// False if a symbolic link led out of `root`. It compares where the opened
+    /// file is, so a link that changes meanwhile makes no difference.
+    fn isBelow(root: std.Io.Dir, file: std.Io.File) !bool {
+        var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var file_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root_path = std.mem.trimEnd(u8, root_buf[0..try root.realPath(fileIo(), &root_buf)], "/");
+        const file_path = file_buf[0..try file.realPath(fileIo(), &file_buf)];
+        return std.mem.startsWith(u8, file_path, root_path) and
+            file_path.len > root_path.len and file_path[root_path.len] == '/';
+    }
+
+    /// Prepare HEADERS with `status` and `content_length` and, if content
+    /// follows, the header of the one DATA frame that holds it.
+    fn startResponse(s: *Stream, status: *const [3]u8, content_length: u64, content: bool) void {
         var section: [40]u8 = undefined;
-        const section_len = encodeResponseSection(status, s.file_size, &section);
+        const section_len = encodeResponseSection(status, content_length, &section);
         var n = h3v.encodeVarint(frame_type.headers, &s.head);
         n += h3v.encodeVarint(section_len, s.head[n..]);
         @memcpy(s.head[n..][0..section_len], section[0..section_len]);
         n += section_len;
-        if (s.file_size > 0) {
+        if (content and content_length > 0) {
             n += h3v.encodeVarint(frame_type.data, s.head[n..]);
-            n += h3v.encodeVarint(s.file_size, s.head[n..]);
+            n += h3v.encodeVarint(content_length, s.head[n..]);
         }
         s.head_len = n;
         s.phase = .sending;
@@ -563,7 +617,10 @@ pub const H3Server = struct {
     /// Read a request header section. Returns `:path`, which is never empty,
     /// and fills `rs`; `rs.method` stays empty if there is no `:method`.
     pub fn parseRequest(section: []const u8, out: []u8, rs: *ReqState) ParseError![]const u8 {
+        try qpack.validate(section);
         var path: ?[]const u8 = null;
+        var method_seen = false;
+        var authority_seen = false;
         var scheme_seen = false;
         var regular_seen = false;
         var fields = try qpack.FieldIterator.init(section);
@@ -581,17 +638,20 @@ pub const H3Server = struct {
                 if (path != null) return error.MalformedRequest;
                 path = try decodeValue(field.value, out, error.PathTooLong);
             } else if (std.mem.eql(u8, name, ":method")) {
-                if (rs.method.len != 0) return error.MalformedRequest;
+                if (method_seen) return error.MalformedRequest;
+                method_seen = true;
                 rs.method = try decodeValue(field.value, &rs.method_buf, error.FieldTooLong);
             } else if (std.mem.eql(u8, name, ":authority")) {
-                if (rs.authority.len != 0) return error.MalformedRequest;
+                if (authority_seen) return error.MalformedRequest;
+                authority_seen = true;
                 rs.authority = try decodeValue(field.value, &rs.authority_buf, error.FieldTooLong);
             } else if (std.mem.eql(u8, name, ":scheme") and !scheme_seen) {
                 scheme_seen = true;
             } else return error.MalformedRequest;
         }
+        // CONNECT, which has neither, is not served.
         const found = path orelse return error.MalformedRequest;
-        if (found.len == 0) return error.MalformedRequest;
+        if (found.len == 0 or !scheme_seen) return error.MalformedRequest;
         return found;
     }
 

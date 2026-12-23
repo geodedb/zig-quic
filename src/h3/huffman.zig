@@ -320,6 +320,19 @@ const tree: [codes.len - 1]Node = blk: {
 
 /// Decode `src` into `out` and return the decoded part of `out`.
 pub fn decode(src: []const u8, out: []u8) DecodeError![]u8 {
+    return out[0..try walk(src, out)];
+}
+
+/// Check a string whose text is not needed.
+pub fn validate(src: []const u8) error{InvalidHuffman}!void {
+    _ = walk(src, null) catch |err| switch (err) {
+        error.InvalidHuffman => |e| return e,
+        error.NoSpaceLeft => unreachable, // there is no buffer to fill
+    };
+}
+
+/// Decode `src`, into `out` if there is one, and return the decoded length.
+fn walk(src: []const u8, out: ?[]u8) DecodeError!usize {
     var len: usize = 0;
     var at: Child = 0;
     // The bits since the last symbol; they are padding if the string ends here.
@@ -337,8 +350,10 @@ pub fn decode(src: []const u8, out: []u8) DecodeError![]u8 {
             }
             const symbol = child & ~leaf_flag;
             if (symbol == eos) return error.InvalidHuffman;
-            if (len == out.len) return error.NoSpaceLeft;
-            out[len] = @intCast(symbol);
+            if (out) |buf| {
+                if (len == buf.len) return error.NoSpaceLeft;
+                buf[len] = @intCast(symbol);
+            }
             len += 1;
             at = 0;
             pending = 0;
@@ -347,7 +362,7 @@ pub fn decode(src: []const u8, out: []u8) DecodeError![]u8 {
     }
     // Padding is the start of the EOS code, all ones, and shorter than a byte.
     if (pending > 7 or !pending_ones) return error.InvalidHuffman;
-    return out[0..len];
+    return len;
 }
 
 /// The length of the encoding of `src` in bytes.

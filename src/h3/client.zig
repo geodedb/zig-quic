@@ -128,6 +128,11 @@ pub const GetOptions = struct {
     max_response_bytes: u64 = default_max_response_bytes,
     /// Give up with `error.H3ResponseTimeout` when nothing arrives for this long.
     idle_timeout_ms: u32 = 20_000,
+    /// Give up with `error.H3ResponseTimeout` this long after the request was
+    /// sent, even if bytes still arrive. Null: a server that sends a byte now
+    /// and then can hold the caller until `max_response_bytes`. The right value
+    /// depends on the size of the content and the speed of the path.
+    total_timeout_ms: ?u32 = null,
 };
 
 pub const Response = struct {
@@ -300,10 +305,11 @@ const own_streams = [_][]const u8{ &.{ 0x00, 0x04, 0x00 }, &.{0x02}, &.{0x03} };
 /// tells how far an earlier call got.
 fn ensureOwnStreams(ep: *api.QuicEndpoint, conn: *api.QuicConnection) !void {
     var wrote = false;
+    const opened = openedUni(conn);
     for (own_streams, 0..) |preface, i| {
         // Client-initiated unidirectional streams are 2, 6, 10 (RFC 9000 §2.1).
         const id: u64 = 4 * i + 2;
-        if (conn.opened_uni <= i and try api.openUni(conn) != id) return error.H3StreamCreationFailed;
+        if (opened <= i and try api.openUni(conn) != id) return error.H3StreamCreationFailed;
         const sent = sentOnStream(conn, id) orelse return error.H3ClosedCriticalStream;
         if (sent >= preface.len) continue;
         try writeAll(ep, conn, id, preface[@intCast(sent)..]);
@@ -316,6 +322,13 @@ fn ensureOwnStreams(ep: *api.QuicEndpoint, conn: *api.QuicConnection) !void {
     while (settle < 32) : (settle += 1) {
         try api.poll(ep, 1);
     }
+}
+
+fn openedUni(conn: *api.QuicConnection) u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
+    return conn.opened_uni;
 }
 
 /// The number of bytes written to stream `id`, or null if it is closed.
@@ -349,7 +362,8 @@ pub fn h3Get(ep: *api.QuicEndpoint, conn: *api.QuicConnection, host: []const u8,
 ///
 /// It can be called again on the same connection. The first three
 /// unidirectional streams that the client opens belong to HTTP/3: do not open
-/// others before the first call.
+/// others before the first call, and do not make the first call from two
+/// threads at once.
 ///
 /// After an error the response stream stays open and unread, so the server can
 /// send no more than its flow control credit. Close the connection if the
@@ -372,8 +386,12 @@ pub fn h3GetResponse(
 
     var reader = ResponseReader.init(out, options.max_response_bytes);
     var tmp: [2048]u8 = undefined;
-    var last_data_ms = nowMs();
+    const began_ms = nowMs();
+    var last_data_ms = began_ms;
     while (true) {
+        if (options.total_timeout_ms) |limit| {
+            if (nowMs() - began_ms >= limit) return error.H3ResponseTimeout;
+        }
         if (api.readStream(conn, stream_id, tmp[0..])) |n| {
             // Zero bytes mark the end of the stream.
             if (n == 0) break;

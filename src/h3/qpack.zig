@@ -62,7 +62,7 @@ pub const static_table = [99]Entry{
     .{ .name = "content-encoding", .value = "br" }, // 42
     .{ .name = "content-encoding", .value = "gzip" }, // 43
     .{ .name = "content-type", .value = "application/dns-message" }, // 44
-    .{ .name = "content-type", .value = "application/ javascript" }, // 45
+    .{ .name = "content-type", .value = "application/javascript" }, // 45
     .{ .name = "content-type", .value = "application/json" }, // 46
     .{ .name = "content-type", .value = "application/x-www-form-urlencoded" }, // 47
     .{ .name = "content-type", .value = "image/gif" }, // 48
@@ -71,7 +71,7 @@ pub const static_table = [99]Entry{
     .{ .name = "content-type", .value = "text/css" }, // 51
     .{ .name = "content-type", .value = "text/html; charset=utf-8" }, // 52
     .{ .name = "content-type", .value = "text/plain" }, // 53
-    .{ .name = "content-type", .value = "text/ plain;charset=utf-8" }, // 54
+    .{ .name = "content-type", .value = "text/plain;charset=utf-8" }, // 54
     .{ .name = "range", .value = "bytes=0-" }, // 55
     .{ .name = "strict-transport-security", .value = "max-age=31536000" }, // 56
     .{ .name = "strict-transport-security", .value = "max-age=31536000; includesubdomains" }, // 57
@@ -129,7 +129,8 @@ pub const static_index = struct {
 /// QPACK_DECOMPRESSION_FAILED (§2.2).
 pub const Error = error{QpackDecompressionFailed};
 
-/// A name or a value as it was sent.
+/// A name or a value as it was sent. `FieldIterator` has checked its Huffman
+/// coding, so also one that is never decoded is valid.
 pub const String = struct {
     bytes: []const u8,
     huffman_coded: bool = false,
@@ -161,6 +162,13 @@ pub const String = struct {
 };
 
 pub const Field = struct { name: String, value: String };
+
+/// Check a whole field section. A fault in it concerns the connection, so it
+/// comes before anything that is wrong with the message.
+pub fn validate(section: []const u8) Error!void {
+    var fields = try FieldIterator.init(section);
+    while (try fields.next()) |_| {}
+}
 
 pub const FieldIterator = struct {
     section: []const u8,
@@ -220,7 +228,9 @@ pub const FieldIterator = struct {
         if (len > self.section.len - self.off) return error.QpackDecompressionFailed;
         const start = self.off;
         self.off += @intCast(len);
-        return .{ .bytes = self.section[start..self.off], .huffman_coded = coded };
+        const bytes = self.section[start..self.off];
+        if (coded) huffman.validate(bytes) catch return error.QpackDecompressionFailed;
+        return .{ .bytes = bytes, .huffman_coded = coded };
     }
 
     /// A prefixed integer (RFC 7541 §5.1) of at most 62 bits (RFC 9204 §4.1.1).

@@ -384,8 +384,9 @@ fn readFromServer(run: *ServerRun, pair: *Pair, id: u64, buf: []u8, want: usize)
 
 test "the H3 server answers a client that gives it no credit for its own streams" {
     try skipUnsupported();
-    // GET / with the QPACK static table: prefix, :method GET, :path /.
-    const request = [_]u8{ 0x01, 0x04, 0x00, 0x00, 0xc0 | 17, 0xc0 | 1 };
+    // GET / with the QPACK static table: prefix, :method GET, :scheme https,
+    // :path /.
+    const request = [_]u8{ 0x01, 0x05, 0x00, 0x00, 0xc0 | 17, 0xc0 | 23, 0xc0 | 1 };
     for ([_]bool{ false, true }) |streams_allowed| {
         errdefer std.debug.print("uni streams allowed: {}\n", .{streams_allowed});
         var pair = limits.newPair(false, false);
