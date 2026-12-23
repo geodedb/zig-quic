@@ -414,8 +414,10 @@ const min_initial_dcid_len: usize = 8;
 /// later. So this limit locks nobody out, and only clients that receive at
 /// their address can use up the rest of `max_connections`.
 ///
-/// At 512, these connections hold at most 8 MB of buffered Initial data
-/// (`max_client_initial_bytes` each).
+/// Each can hold 16 KiB of CRYPTO data in 256 fragments
+/// (`client_initial_limits`), and their bookkeeping: two lists of at most 389
+/// entries of 24 bytes. That is 34 KiB, or 18 MB for all 512, plus what the
+/// allocator adds to 256 small allocations and the connections themselves.
 const max_unvalidated_connections: usize = 512;
 
 /// At most half of all connections, so that some are left for the clients that

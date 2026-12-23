@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Retry token is valid only for the address, port and connection ID it was issued for.
 - A server creates a connection only for an Initial packet that it can decrypt and whose destination connection ID has at least 8 bytes.
 - A client takes the server's connection ID only from a packet that it can decrypt.
-- A server takes at most 16 KiB of CRYPTO data from a client in Initial packets.
+- A server takes at most 16 KiB of CRYPTO data from a client in Initial packets, and holds at most 256 pieces of it that arrive out of order.
 
 ## [0.1.60] - 2026-12-21
 

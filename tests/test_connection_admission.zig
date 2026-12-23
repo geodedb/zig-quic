@@ -611,3 +611,76 @@ test "a Retry token does not validate the address for another connection" {
     try testing.expectEqual(@as(u64, 1), c.pn_initial.max);
     try testing.expect(!c.address_validated);
 }
+
+/// Memory that a connection holds for CRYPTO data in Initial packets, without
+/// what the allocator adds.
+fn initialBufferSize(c: *const Connection) usize {
+    const b = &c.crypto_buffer_initial;
+    return b.bytes + (b.fragments.capacity + b.contiguous.capacity) * @sizeOf(@TypeOf(b.fragments.items[0]));
+}
+
+test "Initial CRYPTO data in small or overlapping pieces ends at a limit" {
+    const max_fragments = 256;
+    const max_bytes = 16 * 1024;
+    const Case = struct { len: usize, step: usize, per_packet: usize, fits: usize };
+    for ([_]Case{
+        // Single bytes with gaps between them.
+        .{ .len = 1, .step = 2, .per_packet = 64, .fits = max_fragments },
+        // Each piece repeats all but one byte of the one before it.
+        .{ .len = 1024, .step = 1, .per_packet = 1, .fits = max_bytes / 1024 },
+    }) |case| {
+        errdefer std.debug.print("pieces of {d}\n", .{case.len});
+        var s: Server = undefined;
+        try s.start(.{ .alpn = &.{}, .enable_retry = false });
+        defer s.stop();
+        const data: [1024]u8 = @splat(0);
+        const packets = case.fits / case.per_packet;
+        for (0..packets + 2) |pn| {
+            var frames: std.ArrayList(u8) = .empty;
+            defer frames.deinit(a);
+            for (0..case.per_packet) |i| {
+                try support.appendCrypto(&frames, 1 + (pn * case.per_packet + i) * case.step, data[0..case.len]);
+            }
+            try s.injectInitial(5000, .{ .pn = @intCast(pn), .frames = frames.items });
+        }
+        const c = try s.connection();
+        try testing.expectEqual(case.fits, c.crypto_buffer_initial.count);
+        // The packets beyond the limit are not acknowledged.
+        try testing.expectEqual(@as(u64, packets - 1), c.pn_initial.max);
+        try testing.expect(initialBufferSize(c) <= 36 * 1024);
+        try testing.expect(!c.closed);
+    }
+}
+
+test "a ClientHello in many small pieces stays far below the limit" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var hello = try LargeHello.create();
+    defer hello.bytes.deinit(a);
+    var s: Server = undefined;
+    try s.start(.{ .alpn = &.{}, .enable_retry = false, .inline_server_cert_der = id.cert, .inline_server_priv_p256 = id.key });
+    defer s.stop();
+    const data = hello.bytes.items;
+    const piece = 40;
+    const pieces = std.math.divCeil(usize, data.len, piece) catch unreachable;
+    const datagrams = 4;
+    var most: usize = 0;
+    // The last datagram has the start, and each has every fourth piece.
+    for (0..datagrams) |d| {
+        var frames: std.ArrayList(u8) = .empty;
+        defer frames.deinit(a);
+        var i = pieces;
+        while (i > 0) {
+            i -= 1;
+            if (i % datagrams != datagrams - 1 - d) continue;
+            try support.appendCrypto(&frames, i * piece, data[i * piece .. @min((i + 1) * piece, data.len)]);
+        }
+        try s.injectInitial(5000, .{ .scid = hello.scid.bytes[0..hello.scid.len], .pn = @intCast(d), .frames = frames.items });
+        most = @max(most, (try s.connection()).crypto_buffer_initial.count);
+    }
+    const c = try s.connection();
+    try testing.expectEqual(data.len, c.crypto_rx_off_initial);
+    try testing.expect(c.hs_tx_keys != null);
+    try testing.expect(most > 20 and most < 256 / 4);
+}

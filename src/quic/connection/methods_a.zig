@@ -7,7 +7,7 @@ const recovery = @import("quic_recovery");
 const ks = @import("quic_tls");
 const logger = @import("quic_logger");
 const handshake_order = @import("../endpoint/handshake_order.zig");
-const max_client_initial_bytes = @import("crypto_buffer.zig").max_client_initial_bytes;
+const crypto_buffer = @import("crypto_buffer.zig");
 
 pub fn bind(comptime Connection: type) type {
     return struct {
@@ -805,15 +805,18 @@ pub fn bind(comptime Connection: type) type {
             offset: u64,
             data: []const u8,
         ) !bool {
-            if (space == .Initial and self.role == .Server and
-                offset +| data.len > max_client_initial_bytes) return error.BufferFull;
+            // Over a limit the packet is dropped without an ACK. RFC 9000 §7.5
+            // asks for CRYPTO_BUFFER_EXCEEDED, but anyone who saw the first
+            // Initial can forge this packet and would end the connection.
+            const limits: crypto_buffer.Limits = if (space == .Initial and self.role == .Server) crypto_buffer.client_initial_limits else .{};
+            if (space == .Initial and self.role == .Server and offset +| data.len > limits.bytes) return error.BufferFull;
             const expected = cryptoRxOffset(self, space).*;
             if (offset > expected) {
                 const buffer = switch (space) {
                     .Initial => &self.crypto_buffer_initial,
                     .Handshake => &self.crypto_buffer_handshake,
                 };
-                buffer.add(offset, data, allocator.*) catch |err| return switch (err) {
+                buffer.addWithin(limits, offset, data, allocator.*) catch |err| return switch (err) {
                     // Our failure, unlike an OutOfMemory from TLS: the peer
                     // sends the data again if it is not acknowledged.
                     error.OutOfMemory => error.CryptoNotStored,

@@ -26,6 +26,25 @@ pub const max_client_initial_bytes: usize = 16 * 1024;
 /// if every fragment holds a single byte.
 pub const max_fragments: usize = 4096;
 
+/// What a buffer holds at most.
+pub const Limits = struct {
+    fragments: usize = max_fragments,
+    bytes: usize = max_buffered_bytes,
+};
+
+/// Most fragments of a client's Initial CRYPTO data held by a server. A
+/// ClientHello in a few packets has some tens of them, also when the client
+/// splits and mixes it on purpose. Each costs up to 72 bytes of bookkeeping,
+/// so without this limit single bytes would cost far more than the data.
+/// The 4096 bytes of RFC 9000 §7.5 fit if the fragments average 16 bytes.
+pub const max_client_initial_fragments: usize = 256;
+
+/// The byte limit also covers fragments that repeat each other's data.
+pub const client_initial_limits: Limits = .{
+    .fragments = max_client_initial_fragments,
+    .bytes = max_client_initial_bytes,
+};
+
 /// Fragment representing a piece of CRYPTO data at a specific offset.
 pub const Fragment = struct {
     offset: u64,
@@ -56,6 +75,11 @@ pub const CryptoBuffer = struct {
     /// second copy, and fragments inside the new one are replaced by it.
     /// After an error the buffer is unchanged.
     pub fn add(self: *CryptoBuffer, offset: u64, data: []const u8, allocator: std.mem.Allocator) AddError!void {
+        return self.addWithin(.{}, offset, data, allocator);
+    }
+
+    /// `add` with limits other than the general ones.
+    pub fn addWithin(self: *CryptoBuffer, limits: Limits, offset: u64, data: []const u8, allocator: std.mem.Allocator) AddError!void {
         const end = std.math.add(u64, offset, data.len) catch return error.InvalidCryptoOffset;
         if (self.holds(offset, end)) return;
 
@@ -67,7 +91,7 @@ pub const CryptoBuffer = struct {
         }
         const count = self.count - (last - first) + 1;
         const bytes = self.bytes - replaced_bytes + data.len;
-        if (count > max_fragments or bytes > max_buffered_bytes) {
+        if (count > limits.fragments or bytes > limits.bytes) {
             logger.debugPrint("CryptoBuffer full (count={}, bytes={}), refusing {} bytes at offset {}\n", .{ self.count, self.bytes, data.len, offset });
             return error.BufferFull;
         }
