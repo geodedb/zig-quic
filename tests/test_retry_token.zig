@@ -95,6 +95,37 @@ test "a token of the previous release is not recognized" {
     try testing.expect(!token_mod.verifyNewToken(&old, &ip, secret, now));
 }
 
+test "the HMAC covers a label, so another layout is never taken for a token" {
+    // The previous release authenticated the bytes of its token alone.
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    const retry = try token_mod.encodeRetry(a, bound_to, &odcid, secret, now, lifetime);
+    defer a.free(retry);
+    const new = try token_mod.encodeNewToken(a, &ip, secret, now, lifetime);
+    defer a.free(new);
+    for ([_][]u8{ retry, new }) |token| {
+        const signed = token[0 .. token.len - 32];
+        var unlabelled: [32]u8 = undefined;
+        HmacSha256.create(&unlabelled, signed, secret);
+        try testing.expect(!std.mem.eql(u8, &unlabelled, token[signed.len..]));
+        @memcpy(token[signed.len..], &unlabelled);
+    }
+    try testing.expect(token_mod.checkRetry(retry, bound_to, secret, now) == .not_retry);
+    try testing.expect(!token_mod.verifyNewToken(new, &ip, secret, now));
+}
+
+test "a token issued in the future is refused, apart from a small clock difference" {
+    const tolerance_ms = 5_000;
+    for ([_]u64{ tolerance_ms, tolerance_ms + 1 }) |ahead| {
+        const retry = try token_mod.encodeRetry(a, bound_to, &odcid, secret, now + ahead, lifetime);
+        defer a.free(retry);
+        const new = try token_mod.encodeNewToken(a, &ip, secret, now + ahead, lifetime);
+        defer a.free(new);
+        const accepted = ahead == tolerance_ms;
+        try testing.expectEqual(accepted, token_mod.checkRetry(retry, bound_to, secret, now) == .valid);
+        try testing.expectEqual(accepted, token_mod.verifyNewToken(new, &ip, secret, now));
+    }
+}
+
 fn cacheId(n: u64) token_mod.RetryTokenCache.Id {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&n), &digest, .{});
@@ -149,6 +180,7 @@ test "threads that claim one token at the same time admit it once" {
 /// closed loopback port, and is captured.
 const Server = struct {
     ep: Endpoint,
+    version: u32 = packet.QUIC_V1,
 
     fn start() !Server {
         var config = support.cfg.QuicConfig{
@@ -171,8 +203,8 @@ const Server = struct {
     fn deliver(self: *Server, peer: SockAddr, dcid: []const u8, token: []const u8, pn: u32) !void {
         self.ep.captureClear();
         const payload = [_]u8{0x01} ++ [_]u8{0} ** 1200;
-        const keys = packet.initialAeadKeys(false, false, dcid).tx;
-        const bytes = try packet.encodeInitialProtected(a, packet.QUIC_V1, dcid, &client_scid, token, pn, 4, &payload, keys);
+        const keys = packet.initialAeadKeys(self.version == packet.QUIC_V2, false, dcid).tx;
+        const bytes = try packet.encodeInitialProtected(a, self.version, dcid, &client_scid, token, pn, 4, &payload, keys);
         defer a.free(bytes);
         self.ep.testInject(peer, bytes);
     }
@@ -206,7 +238,9 @@ const Server = struct {
         try testing.expect(self.connection() == null);
         const sent = self.ep.capturePop() orelse return error.NothingSent;
         defer a.free(sent.bytes);
-        const decoded = try packet.decodeInitialProtected(a, sent.bytes, packet.initialAeadKeys(false, false, dcid).rx);
+        try testing.expectEqual(self.version, std.mem.readInt(u32, sent.bytes[1..5], .big));
+        const keys = packet.initialAeadKeys(self.version == packet.QUIC_V2, false, dcid).rx;
+        const decoded = try packet.decodeInitialProtected(a, sent.bytes, keys);
         defer a.free(decoded.payload);
         const parsed = try frame.parse(decoded.payload);
         try testing.expectEqual(invalid_token, parsed.frame.connection_close.error_code);
@@ -306,6 +340,89 @@ test "a Retry token stays usable when the server had no room for the connection"
     try testing.expect(s.connection() == null);
     try s.deliver(client(1), &retry.scid, retry.token(), 3);
     try testing.expect(s.connection() != null);
+}
+
+test "a server without a record of used tokens accepts none" {
+    var s = try Server.start();
+    defer s.stop();
+    const retry = try s.requestRetry(client(1));
+    const cache = s.ep.retry_token_cache;
+    s.ep.retry_token_cache = null;
+    defer s.ep.retry_token_cache = cache;
+    try s.deliver(client(1), &retry.scid, retry.token(), 1);
+    try s.expectRefused(&retry.scid);
+}
+
+test "an endpoint does not start with a token secret shorter than 32 bytes" {
+    for ([_][]const u8{ "", secret[0..31], secret }) |configured| {
+        const config = support.cfg.QuicConfig{ .alpn = &support.alpn, .token_secret = configured };
+        // Both ways to create an endpoint. The second one borrows a transport.
+        var udp = try Endpoint.init(a, "127.0.0.1:0", &.{ .alpn = &support.alpn });
+        var allocator = a;
+        const results = [_]anyerror!Endpoint{
+            Endpoint.init(a, "127.0.0.1:0", &config),
+            Endpoint.initWithTransport(&allocator, udp.transport, &config, .Client),
+        };
+        var refused: usize = 0;
+        for (results, 0..) |result, i| {
+            var ep = result catch |err| {
+                try testing.expectEqual(error.TokenSecretTooShort, err);
+                refused += 1;
+                continue;
+            };
+            // Closing the borrowed transport is left to its owner.
+            if (i == 1) ep.transport.closeFn = struct {
+                fn keep(_: *anyopaque) void {}
+            }.keep;
+            ep.deinit();
+        }
+        udp.deinit();
+        try testing.expectEqual(if (configured.len < 32) results.len else 0, refused);
+    }
+}
+
+fn client6(address: [16]u8, port: u16) SockAddr {
+    var out: SockAddr = .{};
+    const sin6: std.posix.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = address, .scope_id = 0 };
+    out.storage = std.mem.zeroes(@TypeOf(out.storage));
+    out.len = @sizeOf(std.posix.sockaddr.in6);
+    @memcpy(std.mem.asBytes(&out.storage)[0..out.len], std.mem.asBytes(&sin6));
+    return out;
+}
+
+/// A token issued to `peer` admits `same`, and nobody in `others`.
+fn expectBound(version: u32, peer: SockAddr, same: SockAddr, others: []const SockAddr) !void {
+    var s = try Server.start();
+    defer s.stop();
+    s.version = version;
+    const retry = try s.requestRetry(peer);
+    for (others) |other| {
+        try s.deliver(other, &retry.scid, retry.token(), 1);
+        try s.expectRefused(&retry.scid);
+    }
+    try s.deliver(same, &retry.scid, retry.token(), 2);
+    const conn = s.connection() orelse return error.NotAccepted;
+    try testing.expect(conn.address_validated);
+    try testing.expectEqual(version, conn.version);
+    try testing.expectEqual(2, conn.pn_initial.max);
+}
+
+test "a Retry token is bound to IPv4, IPv6 and IPv4-mapped clients in QUIC v1 and v2" {
+    const v6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8 } ++ [_]u8{0} ** 11 ++ [_]u8{1};
+    var other_v6 = v6;
+    other_v6[15] = 2;
+    // ::ffff:127.0.0.1 is the client 127.0.0.1 seen by a dual-stack socket.
+    const mapped = [_]u8{0} ** 10 ++ [_]u8{ 0xff, 0xff, 127, 0, 0, 1 };
+    var other_mapped = mapped;
+    other_mapped[15] = 2;
+    for ([_]u32{ packet.QUIC_V1, packet.QUIC_V2 }) |version| {
+        try expectBound(version, client(1), client(1), &.{ client(2), client6(v6, 1) });
+        try expectBound(version, client6(v6, 1), client6(v6, 1), &.{ client6(v6, 2), client6(other_v6, 1) });
+        const not_mapped = [_]SockAddr{ client6(mapped, 2), client6(other_mapped, 1), client(2) };
+        try expectBound(version, client6(mapped, 1), client6(mapped, 1), &not_mapped);
+        try expectBound(version, client6(mapped, 1), client(1), &not_mapped);
+        try expectBound(version, client(1), client6(mapped, 1), &not_mapped);
+    }
 }
 
 test "a token that the server cannot validate counts as no token" {

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Upgrade servers that share `token_secret` together.** The format of address validation tokens changed. A server of v0.1.60 or older does not accept a token of a newer one, and the reverse, so a client that is moved between them during its Retry times out (SONNY-8294).
+- An endpoint does not start with a `token_secret` shorter than 32 bytes. It returns `error.TokenSecretTooShort` (SONNY-8294).
+
+### Fixed
+
+- A Retry token is valid only for the address, port and connection ID it was issued for, and each server accepts it for one connection. A server answers any other use of its token with INVALID_TOKEN, so the client need not time out (SONNY-8294).
+- A token issued more than 5 seconds in the future, by a clock that was wrong, is refused (SONNY-8294).
+
 ## [0.1.60] - 2026-12-21
 
 ### Changed

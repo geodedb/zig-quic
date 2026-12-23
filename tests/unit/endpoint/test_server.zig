@@ -471,8 +471,8 @@ test "RFC 9000 §8.1.1 - Retry token generation binds client address" {
     const token = try token_mod.encodeRetry(test_allocator, binding, &odcid, secret, 0, 60000);
     defer test_allocator.free(token);
 
-    // kind(1) + expiry(8) + port(2) + ip(1+4) + dcid(1+4) + scid(1+8) + hmac(32)
-    try testing.expectEqual(@as(usize, 62), token.len);
+    // kind(1) + issued(8) + expiry(8) + port(2) + ip(1+4) + dcid(1+4) + scid(1+8) + hmac(32)
+    try testing.expectEqual(@as(usize, 70), token.len);
 
     // Token should be different for different client IPs
     var other = binding;

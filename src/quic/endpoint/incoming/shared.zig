@@ -40,6 +40,7 @@ pub const RxContext = struct {
     // Shared across all server connections on this endpoint.
     // Null when anti-replay is disabled or endpoint is a client.
     anti_replay_cache: ?*conn_mod.AntiReplayCache = null,
-    // The Retry tokens that this endpoint has accepted. Null on a client.
+    // The Retry tokens that this endpoint has accepted. Null on a client;
+    // without it, no Retry token is accepted.
     retry_token_cache: ?*token_mod.RetryTokenCache = null,
 };

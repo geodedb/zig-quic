@@ -15,6 +15,11 @@ const compat = @import("compat");
 /// one that expires first. So a full cache never refuses a client: it forgets
 /// a used token early, which its owner can then use again until it expires,
 /// from the same address and port and for the same connection ID.
+///
+/// A client can also cause this on purpose: it sees the IDs of its tokens, and
+/// about `capacity` (8,000) Retry requests yield the `ways` tokens it takes to
+/// push one chosen token out of its set. So replay is limited here, as RFC 9000
+/// §8.1.4 allows, and not impossible.
 pub const RetryTokenCache = struct {
     /// A part of the token's HMAC. 128 bits make a collision, which would
     /// refuse a client, as unlikely as a forged token.

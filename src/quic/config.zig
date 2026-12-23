@@ -17,6 +17,10 @@ pub const MIN_INITIAL_DATAGRAM_SIZE: u16 = 1200;
 pub const default_max_data: u64 = 256 * 1024 * 1024;
 pub const default_max_stream_data: u64 = 16 * 1024 * 1024;
 
+/// Shortest token_secret: the output length of HMAC-SHA256, below which RFC 2104
+/// section 3 advises against a key. Whoever guesses the secret can forge tokens.
+pub const min_token_secret_len = 32;
+
 /// Configuration for a QUIC endpoint and connections.
 ///
 /// The defaults follow RFC 9000 §7 and §10 for handshake/path timeouts, RFC 9001
@@ -53,6 +57,10 @@ pub const QuicConfig = struct {
     // MAC secret for Retry tokens (RFC 9000 §8.1.4). Servers behind one address
     // share it to accept each other's tokens. Each of them records only the
     // tokens that it accepted itself, so a token admits one connection per server.
+    // The token format changed after v0.1.60. Servers that share a secret must be
+    // upgraded together, or a client that reaches a server of the other format
+    // during its Retry times out.
+    // An endpoint does not start with less than min_token_secret_len bytes.
     token_secret: ?[]const u8 = null,
     token_expiry_ms: u32 = 60000,
     // Optional pacing (RFC 9002 §6.7 suggests pacing to reduce bursts)

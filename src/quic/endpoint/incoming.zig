@@ -641,9 +641,10 @@ fn checkRetryToken(ctx: *const RxContext, peer: *const conn_mod.SockAddr, dcid: 
     return token_mod.checkRetry(token, binding, tokenSecret(ctx), now_ms);
 }
 
-/// Record the use of a valid Retry token. Returns false if it was used before.
+/// Record the use of a valid Retry token. Returns false if it was used before,
+/// or if there is no record to tell: every server endpoint has one.
 fn claimRetryToken(ctx: *RxContext, t: token_mod.RetryToken, now_ms: u64) bool {
-    const cache = ctx.retry_token_cache orelse return true;
+    const cache = ctx.retry_token_cache orelse return false;
     return cache.claim(t.id, t.expiry_ms, now_ms);
 }
 

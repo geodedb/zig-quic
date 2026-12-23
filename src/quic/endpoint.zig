@@ -777,6 +777,11 @@ pub const Endpoint = struct {
     // Note: mu_owner removed — timer ops now use separate timer_mu so
     // re-entrancy tracking is no longer needed.
 
+    fn checkTokenSecret(cfgp: *const cfg.QuicConfig) error{TokenSecretTooShort}!void {
+        const secret = cfgp.token_secret orelse return;
+        if (secret.len < cfg.min_token_secret_len) return error.TokenSecretTooShort;
+    }
+
     /// Initialize a UDP endpoint bound to bind_addr (e.g., "127.0.0.1:0").
     ///
     /// Phase 8c: Now uses UdpTransport internally for all socket operations.
@@ -786,6 +791,7 @@ pub const Endpoint = struct {
         // OpenSSL FIPS provider is absent / failed self-test. No-op under
         // -Dfips=false (comptime-folded to nothing).
         crypto_backend.assertActive();
+        try checkTokenSecret(cfgp);
 
         // Create UDP transport (handles socket creation, binding, configuration)
         // IMPORTANT: Must heap-allocate because Transport stores a pointer to it
@@ -877,6 +883,7 @@ pub const Endpoint = struct {
         // FIPS-140-3: hard-fail if -Dfips=true and the provider is absent.
         // No-op under -Dfips=false.
         crypto_backend.assertActive();
+        try checkTokenSecret(cfgp);
 
         // Generate cryptographically random token secret if not provided in config.
         var generated_secret: [32]u8 = undefined;
