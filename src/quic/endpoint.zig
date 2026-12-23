@@ -747,7 +747,8 @@ pub const Endpoint = struct {
     //     Also used by processIncomingDatagram which mutates connection state.
     //
     //     Lock order (acquire left to right, never the reverse):
-    //       pto_lifetime_mu -> mu -> timer_mu -> connection.mu
+    //       pto_lifetime_mu -> mu -> connection.mu -> timer_mu   (timer_mu is a
+    //              leaf lock: it is released before timer callbacks run)
     //       mu -> {closed_conn_mu, pto_dirty_mu, pending_hs_send_mu,
     //              short-header route-cache slot mu}   (leaf locks)
     //       connection.endpoint_rx_serial_mu -> mu   (onAuthenticatedPeerMoved);
