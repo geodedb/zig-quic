@@ -573,7 +573,7 @@ fn decryptHandshakePacket(
 
         const payload_cap = full_pn_and_payload.len - 16;
         const payload_buf = try allocator.alloc(u8, payload_cap);
-        errdefer allocator.free(payload_buf);
+        defer allocator.free(payload_buf);
 
         var header_first = first;
         var pn_masked: [4]u8 = [_]u8{0} ** 4;
@@ -591,18 +591,11 @@ fn decryptHandshakePacket(
             full_pn_and_payload,
             payload_buf,
             largest_pn,
-        ) catch {
-            allocator.free(payload_buf);
-            continue;
-        };
+        ) catch continue;
 
-        if (dec.payload_len > payload_buf.len) {
-            allocator.free(payload_buf);
-            return error.InvalidPacket;
-        }
+        if (dec.payload_len > payload_buf.len) return error.InvalidPacket;
         const exact_payload = try allocator.alloc(u8, dec.payload_len);
         @memcpy(exact_payload, payload_buf[0..dec.payload_len]);
-        allocator.free(payload_buf);
 
         return .{
             .payload = exact_payload,
