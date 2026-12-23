@@ -183,8 +183,9 @@ pub fn closeStaleConnectionsForPeer(ctx: *LifecycleContext, new_conn: *conn_mod.
         const c_peer_hash = hashSockaddr(&c.peer.storage, c.peer.len);
         if (c_peer_hash != peer_hash) continue;
         // A copied packet can bring a connection here whose peer is elsewhere.
-        // It returns when validation fails (RFC 9000 §9.3.2).
-        if (!c.address_validated) continue;
+        // It returns when validation fails (RFC 9000 §9.3.2). One that is still
+        // in its handshake is not spared: its client restarted.
+        if (c.path_validation_pending) continue;
 
         // Mark for closure
         to_close.append(ctx.allocator, c) catch continue;

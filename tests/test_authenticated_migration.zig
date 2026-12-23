@@ -49,7 +49,7 @@ const Setup = struct {
     conn: *Connection,
     home: SockAddr,
 
-    const Options = struct { disable_active_migration: bool = false };
+    const Options = struct { disable_active_migration: bool = false, enable_retry: bool = true };
 
     fn init(self: *Setup, options: Options) !void {
         self.id = try support.Identity.create();
@@ -62,6 +62,7 @@ const Setup = struct {
                 .inline_server_priv_p256 = self.id.key,
                 .exempt_localhost = false,
                 .disable_active_migration = options.disable_active_migration,
+                .enable_retry = options.enable_retry,
                 // Makes the server record when it last heard from the peer.
                 .dead_conn_reap_ms = std.time.ms_per_hour,
             },
@@ -1075,6 +1076,51 @@ test "a connection that a restarted client left behind is closed" {
     try testing.expect(left.closed);
     try testing.expect(!newer.closed);
     try testing.expect(!s.conn.closed);
+}
+
+/// Whether the server has an open connection at `peer` other than `except`.
+fn hasOtherAt(server: *Endpoint, peer: SockAddr, except: ?*const Connection) bool {
+    var it = server.conns.valueIterator();
+    while (it.next()) |c| {
+        if (c.* != except and !c.*.closed and SockAddr.eq(&c.*.peer, &peer)) return true;
+    }
+    return false;
+}
+
+test "a connection whose client restarted during the handshake is closed" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    // A Retry would validate the address before the connection exists.
+    try s.init(.{ .enable_retry = false });
+    defer s.deinit();
+    var client = try Endpoint.init(a, "127.0.0.1:0", &s.pair.client_cfg);
+    const port = api.getPort(&client);
+    const peer = SockAddr.ipv4(127, 0, 0, 1, port);
+    {
+        defer client.deinit();
+        var buf: [32]u8 = undefined;
+        const addr = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{api.getPort(s.server)});
+        _ = try api.connect(&client, addr, support.server_name);
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        // The client never reads the server's answer.
+        while (!hasOtherAt(s.server, peer, null)) {
+            if (support.nowMs() > deadline) return error.NoConnection;
+            _ = try client.pollWithStats(1);
+            try s.pair.pollServer();
+        }
+    }
+    // Leave the accept queue to the next connection.
+    const half_open = s.server.popAccepted() orelse return error.NotAccepted;
+    try testing.expect(!half_open.address_validated);
+    var buf: [32]u8 = undefined;
+    client = try Endpoint.init(a, try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{port}), &s.pair.client_cfg);
+    defer client.deinit();
+    const newer = try s.acceptFrom(&client);
+    try testing.expect(newer != half_open and newer.address_validated);
+    try testing.expect(SockAddr.eq(&newer.peer, &peer));
+    s.server.closeStaleConnectionsForPeer(newer);
+    try testing.expect(!hasOtherAt(s.server, peer, newer));
+    try testing.expect(!newer.closed);
 }
 
 test "a Handshake packet validates only the address that it came from" {
