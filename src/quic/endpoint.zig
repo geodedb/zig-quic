@@ -1238,26 +1238,6 @@ pub const Endpoint = struct {
         return .{ .id = 0, .role = .Server, .sock_fd = -1, .peer = peer, .tls_inbox = .empty };
     }
 
-    /// Enqueue accepted server connection for accept().
-    /// GAP-0200: Thread-safe - acquires endpoint mutex
-    fn pushAccepted(self: *Endpoint, c: *conn_mod.Connection) void {
-        var enqueued = false;
-        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        // OOM here drops the connection from the accept queue -- it will
-        // never be returned to the application.  Log so the operator can
-        // detect pressure on the allocator.
-        self.accepted.append(self.allocator, c) catch |err| {
-            self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            logger.debugPrint("[ENDPOINT] pushAccepted failed: {s} -- connection lost\n", .{@errorName(err)});
-            return;
-        };
-        enqueued = true;
-        // Wake any thread blocked in waitForAccepted().
-        self.accept_cv.signal(std.Io.Threaded.global_single_threaded.io());
-        self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        if (enqueued) self.wakeAcceptedWaiter();
-    }
-
     /// Pop next accepted server-side connection if available.
     /// GAP-0200: Thread-safe - acquires endpoint mutex.
     pub fn popAccepted(self: *Endpoint) ?*conn_mod.Connection {
@@ -1457,6 +1437,11 @@ pub const Endpoint = struct {
         // wait for it. Another worker may create the connection meanwhile.
         const conn = while (true) {
             {
+                // After the unlock below: the connection is complete then.
+                defer if (rx_ctx.accept_queued) {
+                    self.accept_cv.signal(std.Io.Threaded.global_single_threaded.io());
+                    self.wakeAcceptedWaiter();
+                };
                 self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
                 defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 

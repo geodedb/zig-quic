@@ -51,6 +51,9 @@ pub const RxContext = struct {
     /// Set when this packet drew an answer that belongs to no connection, such
     /// as a Retry. A datagram draws at most one.
     stateless_reply_sent: bool = false,
+    /// Set when prepareInitialConnection put a new connection into the accept
+    /// queue. The caller wakes a waiter once it has released Endpoint.mu.
+    accept_queued: bool = false,
     /// Protects `conns`. Set when the caller does not hold it.
     endpoint_mu: ?*std.Io.Mutex = null,
     /// Without these (and endpoint_ctx) the peer's address never changes.

@@ -706,6 +706,7 @@ pub fn prepareInitialConnection(
         // it into the endpoint's PTO-dirty set, which the failure paths above
         // do not clear, so it comes last.
         ctx.setup_sender_fn(c_new);
+        ctx.accept_queued = c_new.accepted_enqueued;
 
         break :blk c_new;
     };

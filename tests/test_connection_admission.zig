@@ -1286,3 +1286,46 @@ fn expectBounded(ep: *Endpoint, max_connections: usize) !void {
     try testing.expect(ep.unowned_retired <= max_connections);
     try testing.expect(ep.unvalidated_count.load(.acquire) <= max_connections / 2);
 }
+
+/// A thread that waits for a connection to accept.
+const Acceptor = struct {
+    ep: *Endpoint,
+    conn: ?*Connection = null,
+    waited_ms: i64 = 0,
+
+    const timeout_ms = 20_000;
+
+    fn run(self: *Acceptor) void {
+        const start = support.nowMs();
+        self.conn = self.ep.waitForAccepted(timeout_ms);
+        self.waited_ms = support.nowMs() - start;
+    }
+};
+
+test "a new connection wakes a thread that waits for it" {
+    for ([_]usize{ 1, 2 }) |count| {
+        errdefer std.debug.print("{d} threads\n", .{count});
+        var s: Server = undefined;
+        try s.start(.{ .alpn = &.{}, .enable_retry = false });
+        defer s.stop();
+        var acceptors: [2]Acceptor = @splat(.{ .ep = &s.ep });
+        var threads: [acceptors.len]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer for (threads[0..started]) |thread| thread.join();
+            for (acceptors[0..count]) |*acceptor| {
+                threads[started] = try std.Thread.spawn(.{}, Acceptor.run, .{acceptor});
+                started += 1;
+            }
+            // Let them fall asleep.
+            try std.Io.sleep(std.Io.Threaded.global_single_threaded.io(), .fromMilliseconds(200), .awake);
+            for (0..count) |i| try s.injectInitial(@intCast(7000 + i), .{});
+        }
+        for (acceptors[0..count]) |acceptor| {
+            try testing.expect(acceptor.conn != null);
+            try testing.expect(acceptor.waited_ms < Acceptor.timeout_ms / 2);
+        }
+        if (count == 2) try testing.expect(acceptors[0].conn != acceptors[1].conn);
+        try testing.expectEqual(@as(usize, 0), s.ep.accepted.items.len);
+    }
+}
