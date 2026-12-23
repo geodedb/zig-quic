@@ -232,8 +232,9 @@ fn processHandshakeResolvedWithHeader(
 
     // RFC 9000 §8.1: Successfully authenticating a packet at the Handshake level
     // proves the client received the server's Initial (which provided handshake keys).
-    // This validates the client's address for anti-amplification purposes.
-    if (conn.*.role == .Server and !conn.*.address_validated) {
+    // This validates the client's address for anti-amplification purposes, if
+    // the packet came from there: a client can have moved since (§9.3).
+    if (conn.*.role == .Server and !conn.*.address_validated and conn_mod.SockAddr.eq(&conn.peer, &peer)) {
         logger.debugPrint("processHandshake: Validating client address after Handshake packet\n", .{});
         conn.*.address_validated = true;
         conn.*.bytes_rx_unvalidated = 0;

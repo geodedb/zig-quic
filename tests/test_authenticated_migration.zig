@@ -1076,3 +1076,23 @@ test "a connection that a restarted client left behind is closed" {
     try testing.expect(!newer.closed);
     try testing.expect(!s.conn.closed);
 }
+
+test "a Handshake packet validates only the address that it came from" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    // As if the server still had the keys.
+    const rx = s.conn.app_rx_keys.?;
+    s.conn.hs_rx_keys = .{ .key = rx.key, .iv = rx.iv, .hp = rx.hp };
+    defer s.conn.hs_rx_keys = null;
+    _ = try s.deliver(address(4001), &ping);
+    try testing.expect(!s.conn.address_validated);
+    const pn: u32 = @intCast(s.conn.pn_handshake.max + 1);
+    const pkt = try packet.encodeHandshakeProtected(a, 1, s.conn.our_scid.bytes[0..s.conn.our_scid.len], &.{}, pn, 2, &(ping ** 8), s.conn.hs_rx_keys.?);
+    defer a.free(pkt);
+    s.server.testInject(s.home, pkt);
+    // It authenticated.
+    try testing.expectEqual(@as(u64, pn), s.conn.pn_handshake.max);
+    try testing.expect(!s.conn.address_validated);
+}
