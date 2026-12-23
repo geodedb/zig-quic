@@ -15,6 +15,7 @@ const testing = std.testing;
 const api = @import("quic_api");
 const cfg = @import("quic_config");
 const endpoint_mod = @import("quic_endpoint");
+const transport = @import("transport");
 
 const test_alpn = [_][]const u8{"h3"};
 
@@ -90,4 +91,84 @@ test "allocation failure at every point of endpoint setup and dial leaves nothin
     }
     // Reached an index past every allocation (a full successful run).
     try testing.expect(fail_index < 10_000);
+}
+
+/// The ways to connect a transport client.
+const Dial = enum {
+    connect,
+    connect_insecure,
+    connect_ex,
+
+    fn run(self: Dial, client: *transport.QuicClient, host: []const u8) !void {
+        return switch (self) {
+            .connect => client.connect(host, 9),
+            .connect_insecure => client.connectInsecure(host, 9, true),
+            .connect_ex => client.connectEx(host, 9, "ca.pem", null, null),
+        };
+    }
+};
+
+/// The failed connect left nothing behind; a second one works.
+fn expectReusable(dial: Dial, client: *transport.QuicClient) !void {
+    try testing.expect(client.endpoint == null);
+    try testing.expect(client.quic_config == null);
+    try testing.expect(client.quic_connection == null);
+    try dial.run(client, "127.0.0.1");
+    try testing.expect(client.quic_connection != null);
+}
+
+/// A host name that is not in /etc/hosts: the endpoint exists by then.
+const unknown_host = "no-such-host.invalid";
+
+test "a transport client whose dial fails can be freed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for (std.enums.values(Dial)) |dial| {
+        var client = transport.QuicClient.init(testing.allocator);
+        defer client.deinit();
+        try testing.expectError(error.HostNotFound, dial.run(&client, unknown_host));
+    }
+}
+
+test "a transport client whose dial fails can connect again" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for (std.enums.values(Dial)) |dial| {
+        var client = transport.QuicClient.init(testing.allocator);
+        defer client.deinit();
+        try testing.expectError(error.HostNotFound, dial.run(&client, unknown_host));
+        try expectReusable(dial, &client);
+    }
+}
+
+test "a transport client that runs out of memory at any point can be freed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for (std.enums.values(Dial)) |dial| {
+        // Some of these failures are in endpointInit, others before or after.
+        for (0..10_000) |fail_index| {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+            var client = transport.QuicClient.init(failing.allocator());
+            dial.run(&client, "127.0.0.1") catch {};
+            const induced = failing.has_induced_failure;
+            // The dial is under test. Endpoint.deinit needs memory itself.
+            failing.fail_index = std.math.maxInt(usize);
+            client.deinit();
+            // Neither a leak nor a second free.
+            try testing.expectEqual(failing.allocations, failing.deallocations);
+            if (!induced) break;
+        } else return error.TestUnexpectedResult; // never got past every allocation
+    }
+}
+
+test "a transport client that runs out of memory at any point can connect again" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for (std.enums.values(Dial)) |dial| {
+        for (0..10_000) |fail_index| {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+            var client = transport.QuicClient.init(failing.allocator());
+            defer client.deinit();
+            const first = dial.run(&client, "127.0.0.1");
+            failing.fail_index = std.math.maxInt(usize); // see above
+            if (!failing.has_induced_failure) break;
+            if (first) |_| {} else |_| try expectReusable(dial, &client);
+        } else return error.TestUnexpectedResult; // never got past every allocation
+    }
 }

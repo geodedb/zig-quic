@@ -1336,6 +1336,7 @@ pub fn build(b: *std.Build) void {
     test_connect_failure.root_module.addImport("quic_api", quic_api_mod);
     test_connect_failure.root_module.addImport("quic_config", quic_config_mod);
     test_connect_failure.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    test_connect_failure.root_module.addImport("transport", transport_public);
     const run_test_connect_failure = b.addRunArtifact(test_connect_failure);
     const connect_failure_step = b.step("test-connect-failure", "Test that failed dials leave the endpoint consistent");
     connect_failure_step.dependOn(&run_test_connect_failure.step);

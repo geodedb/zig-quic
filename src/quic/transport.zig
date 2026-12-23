@@ -941,8 +941,7 @@ pub const QuicClient = struct {
         const server_addr_str = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ normalized_address, port });
         defer self.allocator.free(server_addr_str);
 
-        const cfg = try self.allocator.create(api.QuicConfig);
-        cfg.* = .{
+        const config: api.QuicConfig = .{
             .version = .v1,
             .alpn = &[_][]const u8{"quic-zig/1"},
             .cc = .newreno,
@@ -966,17 +965,10 @@ pub const QuicClient = struct {
             .inline_server_cert_der = null,
             .inline_server_priv_p256 = null,
         };
-        self.quic_config = cfg;
-
-        // Create client endpoint
-        const bind_addr = "0.0.0.0:0";
-        self.endpoint = try api.endpointInit(&self.allocator, bind_addr, cfg);
 
         // With insecure mode, use localhost SNI to match self-signed CN defaults.
         const sni = if (allow_insecure) "localhost" else normalized_address;
-        self.quic_connection = try api.connect(self.endpoint.?, server_addr_str, sni);
-
-        self.is_quic = true;
+        try self.dial(config, server_addr_str, sni);
         self.server_addr = normalized_address;
         self.server_port = port;
     }
@@ -991,8 +983,6 @@ pub const QuicClient = struct {
         const server_addr_str = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ normalized_address, port });
         defer self.allocator.free(server_addr_str);
 
-        const cfg = try self.allocator.create(api.QuicConfig);
-        errdefer self.allocator.destroy(cfg);
         const has_ca = ca != null;
         if (!has_ca) {
             // Fail closed: do not implicitly disable certificate verification.
@@ -1010,7 +1000,7 @@ pub const QuicClient = struct {
             logger.warn("quic_client: connectEx requires a CA certificate (use connectInsecure for insecure testing)", .{});
             return QuicError.CertificateError;
         }
-        cfg.* = .{
+        const config: api.QuicConfig = .{
             .version = .v1,
             .alpn = &[_][]const u8{"quic-zig/1"},
             .cc = .newreno,
@@ -1034,17 +1024,28 @@ pub const QuicClient = struct {
             .inline_server_cert_der = null,
             .inline_server_priv_p256 = null,
         };
-        self.quic_config = cfg;
 
-        // Create client endpoint
-        const bind_addr = "0.0.0.0:0";
-        self.endpoint = try api.endpointInit(&self.allocator, bind_addr, cfg);
-
-        self.quic_connection = try api.connect(self.endpoint.?, server_addr_str, normalized_address);
-
-        self.is_quic = true;
+        try self.dial(config, server_addr_str, normalized_address);
         self.server_addr = normalized_address;
         self.server_port = port;
+    }
+
+    /// Create the endpoint and connect. On failure `self` is unchanged and
+    /// everything is freed, so the caller can connect again.
+    fn dial(self: *QuicClient, config: api.QuicConfig, server_addr: []const u8, sni: []const u8) !void {
+        const cfg = try self.allocator.create(api.QuicConfig);
+        errdefer self.allocator.destroy(cfg);
+        cfg.* = config;
+
+        // The endpoint uses cfg, so it is freed first.
+        const ep = try api.endpointInit(&self.allocator, "0.0.0.0:0", cfg);
+        errdefer api.endpointDeinit(ep);
+        const conn = try api.connect(ep, server_addr, sni);
+
+        self.quic_config = cfg;
+        self.endpoint = ep;
+        self.quic_connection = conn;
+        self.is_quic = true;
     }
 
     /// Waits for the TLS handshake to complete with a timeout.

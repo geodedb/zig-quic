@@ -283,11 +283,14 @@ pub const IncomingProcessor = struct {
 ///
 /// RFC 9000 §6.2: Client receiving VN MUST select a compatible version
 /// RFC 9369: QUIC v2 version negotiation
+///
+/// For tests only: it holds no reference to the connection.
 pub fn processVersionNegotiation(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
     bytes: []const u8,
 ) void {
+    if (!@import("builtin").is_test) @compileError("tests only: use findVersionNegotiationConnection under Endpoint.mu");
     // Arena allocator for temporary VN packet decoding
     var arena = std.heap.ArenaAllocator.init(ctx.allocator.*);
     defer arena.deinit();

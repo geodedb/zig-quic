@@ -2137,6 +2137,12 @@ pub const Connection = struct {
     /// Install an optional readable-stream callback. The callback is invoked
     /// after `pushStreamFrame()` releases `Connection.mu`, so it can enqueue
     /// application work without participating in QUIC's connection lock order.
+    ///
+    /// It runs inside a poll, on a thread that holds a reference to the
+    /// connection. It must not connect, destroy a connection or poll on the
+    /// same endpoint: that can wait for this thread itself. `ctx` must outlive
+    /// the connection, because clearRxReadyNotifier does not wait for a
+    /// callback that is running.
     pub fn setRxReadyNotifier(
         self: *Connection,
         ctx: *anyopaque,
