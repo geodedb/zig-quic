@@ -10,7 +10,11 @@ set -euo pipefail
 #   TESTS=handshake,transfer IMPL=quiche scripts/interop_local.sh
 
 ROOT=$(dirname "$0")/..
-LOCK="$(cd -- "$(dirname "$0")" && pwd)/interop-runner-requirements.lock"
+SCRIPT_DIR="$(cd -- "$(dirname "$0")" && pwd)"
+LOCK="${SCRIPT_DIR}/interop-runner-requirements.lock"
+ZIG_IMPL_JSON="${SCRIPT_DIR}/../interop/implementations.json"
+# shellcheck source=scripts/interop_images.sh
+. "${SCRIPT_DIR}/interop_images.sh"
 pushd "$ROOT" >/dev/null
 
 IMAGE_TAG=zig-qns:local
@@ -40,10 +44,17 @@ TESTS=${TESTS:-handshake,transfer}
 IMPL=${IMPL:-quic-go}
 
 echo "[interop] Running tests $TESTS against $IMPL"
-# The retry testcase reads this from the environment. Never put it in arguments:
-# other users can read the process list.
-if [[ -n "${RETRY_TOKEN_SECRET:-}" ]]; then
-	export RETRY_TOKEN_SECRET
+# The runner pulls whatever its own files name, so pin them for this run.
+RUNNER_ABS="$(pwd)"
+trap 'interop_restore_runner "$RUNNER_ABS"' EXIT
+interop_pin_runner "$RUNNER_ABS" "$ZIG_IMPL_JSON"
+if [[ "$IMPL" != "all" ]]; then
+	for name in ${IMPL//,/ }; do
+		if ! jq -e --arg name "$name" 'has($name)' implementations.json >/dev/null; then
+			echo "[interop] ERROR: '${name}' is unknown or has no pinned digest" >&2
+			exit 1
+		fi
+	done
 fi
 
 # Prepare a local logs directory for this invocation (mirrors runner output layout)
@@ -70,29 +81,12 @@ EOF
 
 # Run interop tests; always continue to allow log summarization even on failure.
 if [[ "$IMPL" == "all" ]]; then
-	# Build list of all implementations except zig (prefer jq, fallback to python)
-	if command -v jq >/dev/null 2>&1; then
-		ALL_SERVERS=$(PYTHONPATH="$PYTHONPATH" python - <<'EOF'
-import os
-import importlib
-from implementations import IMPLEMENTATIONS
-print(','.join([k for k in IMPLEMENTATIONS.keys() if k!='zig']))
-EOF
-)
-	else
-		ALL_SERVERS=$(PYTHONPATH="$PYTHONPATH" python - <<'EOF'
-import importlib
-from implementations import IMPLEMENTATIONS
-print(','.join([k for k in IMPLEMENTATIONS.keys() if k!='zig']))
-EOF
-)
-	fi
+	# Every pinned implementation except zig.
+	ALL_SERVERS=$(jq -r '[keys[] | select(. != "zig")] | join(",")' implementations.json)
 	ZIG_VERBOSE=1 python run.py -t $TESTS -c zig -s "$ALL_SERVERS" -r zig=$IMAGE_TAG --no-auto-unsupported zig || true
 else
 	ZIG_VERBOSE=1 python run.py -t $TESTS -c zig -s $IMPL -r zig=$IMAGE_TAG --no-auto-unsupported zig,$IMPL || true
 fi
-
-# No restore needed; modification is idempotent and minimal.
 
 LOG_DIR="logs"
 echo "[interop] Parsing path validation events in $LOG_DIR (server/client/endpoint logs if present)"

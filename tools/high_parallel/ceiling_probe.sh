@@ -44,7 +44,7 @@ fi
 duration_ms="${QUIC_HEAVY_DURATION_MS:-1000}"
 dirty_threads="${QUIC_HEAVY_DIRTY_THREADS:-8}"
 dirty_rounds="${QUIC_HEAVY_DIRTY_ROUNDS:-8}"
-log_path="${QUIC_CEILING_LOG:-/tmp/quic-high-parallel-ceiling-$(date +%Y%m%d-%H%M%S).log}"
+log_path="${QUIC_CEILING_LOG:-$(mktemp "${TMPDIR:-/tmp}/quic-high-parallel-ceiling.XXXXXX")}"
 
 highest=0
 failed_at=0

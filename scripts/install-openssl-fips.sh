@@ -158,6 +158,10 @@ fi
 
 # --- GPG signature verification ---------------------------------------------
 if command -v gpg >/dev/null 2>&1; then
+  # A keyring of our own: keys already in the user's keyring play no part.
+  export GNUPGHOME="${WORK}/gnupg"
+  mkdir -p "${GNUPGHOME}"
+  chmod 700 "${GNUPGHOME}"
   if wget -q "${BASE_URL}/${TARBALL}.asc" -O "${TARBALL}.asc"; then
     # Import pinned OpenSSL release signing keys from the canonical keyserver.
     # We import both the current and previous keys so that any 3.x release in
@@ -177,21 +181,24 @@ if command -v gpg >/dev/null 2>&1; then
       fi
     done
     # Require the signature to be from one of the two pinned fingerprints.
-    GPG_SIGNER="$(gpg --verify "${TARBALL}.asc" "${TARBALL}" 2>&1)" || {
+    # Only the status lines are trusted; message text carries user IDs. The
+    # previous key has expired: gpg still exits 0 and reports VALIDSIG for it.
+    GPG_STATUS="$(gpg --batch --status-fd 1 --verify "${TARBALL}.asc" "${TARBALL}")" || {
       log "ERROR: GPG signature verification FAILED for ${TARBALL}"
       exit 1
     }
-    # Confirm the signing key is one of the two pinned fingerprints.
-    if echo "${GPG_SIGNER}" | grep -qE "${OPENSSL_RELEASE_KEY_CURRENT}|${OPENSSL_RELEASE_KEY_PREVIOUS}"; then
+    # The last VALIDSIG field is the primary key fingerprint.
+    if echo "${GPG_STATUS}" | grep -qE "^\[GNUPG:\] VALIDSIG .* (${OPENSSL_RELEASE_KEY_CURRENT}|${OPENSSL_RELEASE_KEY_PREVIOUS})$"; then
       GPG_VERIFIED=yes
     else
       log "ERROR: GPG signature is valid but was NOT made by a pinned OpenSSL release key"
       log "       Expected one of:"
       log "         ${OPENSSL_RELEASE_KEY_CURRENT}"
       log "         ${OPENSSL_RELEASE_KEY_PREVIOUS}"
-      log "       Got: ${GPG_SIGNER}"
+      log "       Got: ${GPG_STATUS}"
       exit 1
     fi
+    gpgconf --kill all >/dev/null 2>&1 || true
   else
     log "WARNING: could not download ${TARBALL}.asc — GPG check skipped"
     if [ "${REQUIRE_GPG}" = "1" ]; then

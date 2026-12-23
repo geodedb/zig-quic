@@ -269,7 +269,7 @@ skip_reason_for_case() {
     local impl
     # Not overridable by INTEROP_FORCE_RUN_SKIPS: there is no image to run.
     for impl in "$server_impl" "$client_impl"; do
-        if [[ "$impl" != "zig" ]] && ! interop_image "$impl" >/dev/null; then
+        if interop_unpinned "$impl"; then
             echo "no confirmed image digest for ${impl}"
             return 0
         fi
@@ -719,6 +719,9 @@ done | sort
 # Exit with appropriate code
 if [[ $FAILED -gt 0 ]]; then
     echo -e "\n${RED}Some tests failed. Check ${LOG_DIR}/interop_*.log for details.${NC}"
+    exit 1
+elif [[ $PASSED -eq 0 ]]; then
+    echo -e "\n${RED}No test ran, so nothing passed.${NC}"
     exit 1
 else
     echo -e "\n${GREEN}All tests passed!${NC}"

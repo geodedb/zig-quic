@@ -140,11 +140,8 @@ done
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/interop-replay.XXXXXX")"
 RUN_JSON="${WORK_DIR}/result.json"
-BACKUP_IMPL_JSON=""
 cleanup() {
-  if [[ -n "$BACKUP_IMPL_JSON" && -f "$BACKUP_IMPL_JSON" ]]; then
-    mv "$BACKUP_IMPL_JSON" "$RUNNER_DIR/implementations.json"
-  fi
+  interop_restore_runner "$RUNNER_DIR"
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -179,6 +176,7 @@ if [[ ! -d "$RUNNER_DIR/.git" ]]; then
   git clone https://github.com/quic-interop/quic-interop-runner.git "$RUNNER_DIR"
 fi
 
+interop_restore_runner "$RUNNER_DIR" # a modified file would block the checkout
 if [[ "$NO_FETCH" -eq 0 ]]; then
   git -C "$RUNNER_DIR" fetch origin --tags --prune
   git -C "$RUNNER_DIR" checkout --detach "$RUNNER_REF"
@@ -195,15 +193,14 @@ if [[ "$NO_BUILD" -eq 0 ]]; then
   (cd "$ROOT" && docker build --platform "$DOCKER_PLATFORM" -f interop/Dockerfile -t "$IMAGE_TAG" .)
 fi
 
-LOCAL_IMPL_JSON="$RUNNER_DIR/implementations.local.json"
-# Run only digest-pinned images: an implementation without a pin is dropped.
-jq -s --argjson pins "$(interop_pins_json)" \
-  '(.[0] | with_entries(select($pins[.key]) | .value.image = $pins[.key])) * .[1]' \
-  "$RUNNER_DIR/implementations.json" "$ROOT/interop/implementations.json" >"$LOCAL_IMPL_JSON"
+interop_pin_runner "$RUNNER_DIR" "$ROOT/interop/implementations.json"
 
-BACKUP_IMPL_JSON="$RUNNER_DIR/implementations.json.bak"
-cp "$RUNNER_DIR/implementations.json" "$BACKUP_IMPL_JSON"
-cp "$LOCAL_IMPL_JSON" "$RUNNER_DIR/implementations.json"
+finished() {
+  echo "Interop replay finished. $1"
+  if [[ -n "$INTEROP_DROPPED" ]]; then
+    echo "SKIPPED (no pinned digest): ${INTEROP_DROPPED}"
+  fi
+}
 
 build_runner_cmd() {
   local log_dir="$1"
@@ -274,7 +271,7 @@ fi
 
 if [[ "$PAIRWISE" -eq 0 ]]; then
   run_runner_cmd "$LOG_DIR" "" "" ""
-  echo "Interop replay finished. Logs written to: ${LOG_DIR}"
+  finished "Logs written to: ${LOG_DIR}"
   exit 0
 fi
 
@@ -305,4 +302,4 @@ if [[ "$pair_count" -eq 0 ]]; then
   exit 1
 fi
 
-echo "Interop replay finished. Logs written under prefix: ${LOG_DIR}-server_*"
+finished "Logs written under prefix: ${LOG_DIR}-server_*"

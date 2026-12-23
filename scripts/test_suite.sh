@@ -77,17 +77,17 @@ run_test "Basic handshake" \
 
 # Test 2: Server accepts connection
 run_test "Server accepts connection" \
-    "cat ${LOG_DIR}/quic-server.log" \
+    "cat \"\$LOG_DIR/quic-server.log\"" \
     "accepted connection"
 
 # Test 3: TLS negotiation
 run_test "TLS 1.3 negotiation" \
-    "cat ${LOG_DIR}/quic-server.log" \
+    "cat \"\$LOG_DIR/quic-server.log\"" \
     "Derived handshake secrets"
 
 # Test 4: Application keys derived
 run_test "Application keys derived" \
-    "cat ${LOG_DIR}/quic-server.log" \
+    "cat \"\$LOG_DIR/quic-server.log\"" \
     "Deriving application secrets"
 
 # Kill server
