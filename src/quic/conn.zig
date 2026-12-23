@@ -600,6 +600,8 @@ pub const Connection = struct {
     /// Installing packet protection keys from a TLS secret failed. TLS has
     /// consumed the message by then, so the handshake cannot continue.
     key_install_error: ?anyerror = null,
+    /// Code of the CONNECTION_CLOSE with which the peer ended the handshake.
+    peer_close_code: ?u64 = null,
     /// Deferred handshake output. A client sets it while its Finished waits in
     /// pending_hs_messages, a server while HANDSHAKE_DONE could not be sent.
     /// On the server, also set when `processInitial`
@@ -1388,6 +1390,7 @@ pub const Connection = struct {
         self.pending_hs_send = false;
         self.last_handshake_error = null;
         self.key_install_error = null;
+        self.peer_close_code = null;
         self.session_ticket_sent = false;
         self.zero_rtt_keys = null;
         self.zero_rtt_enabled = false;

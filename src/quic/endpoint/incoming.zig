@@ -698,6 +698,9 @@ pub fn processInitialResolved(
     token_bytes: []const u8,
     conn: *conn_mod.Connection,
 ) void {
+    // RFC 9000 §10.2: a closed connection takes no more input.
+    if (conn.closed) return;
+
     // RFC 9001 §4.9.1: Once Initial keys are discarded, endpoints MUST drop
     // all Initial packets. Never re-derive Initial keys after key discard.
     if (conn.initial_keys_dropped) {
@@ -925,11 +928,16 @@ pub fn processInitialResolved(
                 // PING frames are ack-eliciting
                 saw_ack_eliciting = true;
             },
-            else => {
-                // Only CONNECTION_CLOSE gets here, see checkInitialFrames.
-                // It proves nothing about its sender, so it is not obeyed.
-                logger.debugPrint("processInitial: CONNECTION_CLOSE in Initial packet ignored\n", .{});
+            .connection_close => |close| if (conn.role == .Client and conn.hs_rx_keys == null) {
+                // The server refused our ClientHello and has no other keys to
+                // say so (RFC 9000 §10.2.3). Once there are Handshake keys, it
+                // uses those, and this packet may be forged.
+                conn.peer_close_code = close.error_code;
+                conn.last_handshake_error = error.ConnectionClosedByPeer;
+                conn.markClosed();
+                return;
             },
+            else => unreachable, // refused by checkInitialFrames
         }
     }
 

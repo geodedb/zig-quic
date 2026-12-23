@@ -70,6 +70,15 @@ const Fixture = struct {
         return error.ServerFlightNotSent;
     }
 
+    /// Let the client read until it has accepted the ServerHello.
+    fn clientKeys(self: *Fixture) !void {
+        const deadline = nowMs() + wait_ms;
+        while (self.pair.conn.hs_rx_keys == null) {
+            if (nowMs() > deadline) return error.NoServerHello;
+            try self.pair.pollClient();
+        }
+    }
+
     /// Give the client a Retry whose integrity tag is valid.
     fn injectRetry(self: *Fixture, scid: []const u8, token: []const u8) !void {
         const c = self.pair.conn;
@@ -371,7 +380,7 @@ test "an application thread can write while a Retry is processed" {
 
 /// Frames that must not appear in an Initial packet, or not like this.
 const bad_frames = [_]struct { name: []const u8, bytes: []const u8 }{
-    .{ .name = "unknown type", .bytes = &.{0x3f} },
+    .{ .name = "unknown type", .bytes = &.{0x21} },
     .{ .name = "truncated CRYPTO", .bytes = &.{ 0x06, 0x00, 0x20, 0x01 } },
     .{ .name = "truncated ACK", .bytes = &.{ 0x02, 0x00 } },
     .{ .name = "ACK of a packet that was not sent", .bytes = &.{ 0x02, 0x3f, 0x00, 0x00, 0x00 } },
@@ -411,13 +420,20 @@ test "an Initial packet with a frame that is not allowed is dropped whole" {
     try support.skipUnsupported();
     const id = try support.Identity.create();
     defer id.deinit();
-    for ([_]support.api.Role{ .Client, .Server }) |role| for (bad_frames) |bad| {
-        errdefer std.debug.print("{s}: {s}\n", .{ @tagName(role), bad.name });
+    for ([_]enum { client, client_with_keys, server }{ .client, .client_with_keys, .server }) |target| for (bad_frames) |bad| {
+        errdefer std.debug.print("{s}: {s}\n", .{ @tagName(target), bad.name });
+        const role: support.api.Role = if (target == .server) .Server else .Client;
         var f: Fixture = undefined;
         try f.start(id, false);
         defer f.pair.stop();
+        var fault: support.SendFault = undefined;
+        fault.install(&f.pair.server, 0);
+        defer fault.remove();
+        fault.hold_handshake = true;
         const s = try f.serverFlight();
         const conn = if (role == .Client) f.pair.conn else s;
+        if (target == .client_with_keys) try f.clientKeys();
+        try testing.expectEqual(target != .client, conn.hs_rx_keys != null);
 
         // Before the bad frame: PADDING, a PING, which would be acknowledged,
         // and CRYPTO data behind a gap, which would be buffered.
@@ -431,6 +447,7 @@ test "an Initial packet with a frame that is not allowed is dropped whole" {
         const before = RxState.of(conn);
         try injectInitial(&f, if (role == .Client) .client else .server, payload.items, 40, null);
         try testing.expectEqualDeep(before, RxState.of(conn));
+        try fault.releaseHandshake();
         try f.complete();
     };
 }
@@ -446,21 +463,54 @@ test "a malformed packet in front of the ClientHello does not disturb the handsh
     try f.complete();
 }
 
-test "a CONNECTION_CLOSE in an Initial packet does not close" {
+/// PADDING and the transport's CONNECTION_CLOSE with CONNECTION_REFUSED.
+const refused_close = [_]u8{0} ** 1100 ++ [_]u8{ 0x1c, 0x02, 0x00, 0x00 };
+
+test "a server ignores a CONNECTION_CLOSE in an Initial packet" {
     try support.skipUnsupported();
     const id = try support.Identity.create();
     defer id.deinit();
-    for ([_]support.api.Role{ .Client, .Server }) |role| {
-        errdefer std.debug.print("{s}\n", .{@tagName(role)});
+    var f: Fixture = undefined;
+    try f.start(id, false);
+    defer f.pair.stop();
+    const s = try f.serverFlight();
+    try injectInitial(&f, .server, &refused_close, 40, null);
+    try testing.expectEqual(@as(u64, 40), s.pn_initial.max); // the packet is valid
+    try testing.expect(!s.closed);
+    try f.complete();
+}
+
+test "a client obeys a CONNECTION_CLOSE in an Initial packet until it has Handshake keys" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    for ([_]bool{ false, true }) |has_keys| {
+        errdefer std.debug.print("Handshake keys: {}\n", .{has_keys});
         var f: Fixture = undefined;
         try f.start(id, false);
         defer f.pair.stop();
-        const s = try f.serverFlight();
-        const conn = if (role == .Client) f.pair.conn else s;
-        try injectInitial(&f, if (role == .Client) .client else .server, &([_]u8{0} ** 1100 ++ [_]u8{ 0x1c, 0x02, 0x00, 0x00 }), 0, null);
-        try testing.expect(conn.pn_initial.have_any); // the packet is valid
-        try testing.expect(!conn.closed);
-        try f.complete();
+        const c = f.pair.conn;
+        var fault: support.SendFault = undefined;
+        fault.install(&f.pair.server, 0);
+        defer fault.remove();
+        fault.hold_handshake = true;
+        _ = try f.serverFlight();
+        if (has_keys) try f.clientKeys();
+        try testing.expect(!c.initial_keys_dropped);
+        try injectInitial(&f, .client, &refused_close, 40, null);
+        if (has_keys) {
+            try testing.expectEqual(@as(u64, 40), c.pn_initial.max); // the packet is valid
+            try testing.expect(!c.closed);
+            try testing.expectEqual(@as(?u64, null), c.peer_close_code);
+            try fault.releaseHandshake();
+            try f.complete();
+        } else {
+            try testing.expect(c.closed);
+            try testing.expectEqual(@as(?u64, 0x02), c.peer_close_code);
+            // The ServerHello that arrives now changes nothing.
+            for (0..20) |_| try f.pair.pollClient();
+            try testing.expect(c.hs_rx_keys == null);
+        }
     }
 }
 
@@ -488,11 +538,7 @@ test "the server's connection ID comes from the packet with the ServerHello" {
             try testing.expect(!c.peer_initial_scid_set);
         }
         // Read the ServerHello alone. From then on the connection ID is fixed.
-        const deadline = nowMs() + wait_ms;
-        while (c.hs_rx_keys == null) {
-            try testing.expect(nowMs() < deadline);
-            try f.pair.pollClient();
-        }
+        try f.clientKeys();
         const server_scid = s.our_scid.bytes[0..s.our_scid.len];
         try testing.expectEqualSlices(u8, server_scid, c.peer_initial_scid.bytes[0..c.peer_initial_scid.len]);
         try injectInitial(&f, .client, &ping, 50, &other_cid);
