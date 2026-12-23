@@ -251,6 +251,7 @@ pub const QuicTransport = struct {
     /// loading adheres to RFC 9001 §4.4 expectations for TLS server endpoints.
     pub fn listen(self: *QuicTransport) !void {
         // CANARY: REQ=REQ-GQL-074; FEATURE="Network Transport"; ASPECT=QUICListener; STATUS=TESTED; TEST=e2e_quic_startup; OWNER=wire; UPDATED=2025-09-25
+        if (self.endpoint != null) return error.AlreadyListening;
 
         const cert_path = self.cert_path orelse {
             logger.debugPrint("{{\"component\":\"transport\",\"error\":\"missing certificate path\"}}\n", .{});
@@ -1058,8 +1059,10 @@ pub const QuicClient = struct {
     }
 
     /// Create the endpoint and connect. On failure `self` is unchanged and
-    /// everything is freed, so the caller can connect again.
+    /// everything is freed, so the caller can connect again. After a success
+    /// it needs `deinit` first: streams may still use the old connection.
     fn dial(self: *QuicClient, config: api.QuicConfig, server_addr: []const u8, sni: []const u8) !void {
+        if (self.endpoint != null) return error.AlreadyConnected;
         const cfg = try self.allocator.create(api.QuicConfig);
         errdefer self.allocator.destroy(cfg);
         cfg.* = config;

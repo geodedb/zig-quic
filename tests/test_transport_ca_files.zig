@@ -224,6 +224,19 @@ test "a transport does not listen with a ca_path that it cannot use" {
     try testing.expectError(error.CaPathWithoutRequireClientCert, listen(&files, &id, ca, false));
 }
 
+test "a listening transport refuses to listen again" {
+    try support.skipUnsupported();
+    const id = try Identity.createNamed(names);
+    defer id.deinit();
+    var files = Files.init();
+    defer files.deinit();
+    var qt = try listen(&files, &id, null, false);
+    defer qt.deinit();
+    const ep = qt.endpoint;
+    try testing.expectError(error.AlreadyListening, qt.listen());
+    try testing.expectEqual(ep, qt.endpoint);
+}
+
 test "a transport that runs out of memory in listen frees everything once" {
     try support.skipUnsupported();
     const id = try Identity.createNamed(names);

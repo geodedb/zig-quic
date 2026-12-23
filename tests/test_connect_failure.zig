@@ -209,3 +209,20 @@ test "a transport client that runs out of memory at any point can connect again"
         } else return error.TestUnexpectedResult; // never got past every allocation
     }
 }
+
+test "a connected transport client refuses to connect again until it is freed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var files = try Files.create();
+    defer files.tmp.cleanup();
+    var client = transport.QuicClient.init(testing.allocator);
+    defer client.deinit();
+    for (std.enums.values(Dial)) |first| {
+        try first.run(&files, &client, "127.0.0.1");
+        const conn = client.quic_connection;
+        for (std.enums.values(Dial)) |second| {
+            try testing.expectError(error.AlreadyConnected, second.run(&files, &client, "127.0.0.1"));
+        }
+        try testing.expectEqual(conn, client.quic_connection);
+        client.deinit();
+    }
+}
