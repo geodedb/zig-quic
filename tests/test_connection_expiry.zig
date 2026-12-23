@@ -739,6 +739,23 @@ test "a connection in the accept queue ends by the idle timeout, not before" {
     }
 }
 
+test "without an idle timeout a closed connection still leaves the accept queue" {
+    try support.skipUnsupported();
+    var cfg = serverConfig();
+    cfg.max_idle_timeout_ms = 0;
+    var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
+    defer server.deinit();
+    var conns: [1]*Connection = undefined;
+    try makeConns(&server, &conns);
+    conns[0].peer_finished_verified = true; // as if the handshake had completed
+    _ = try server.pollWithStats(0);
+    try testing.expectEqual(@as(u64, 0), conns[0].idle.peer_timeout_ms.load(.monotonic));
+    try sweepAtAge(&server, conns[0], 25_000);
+    try testing.expectEqual(@as(usize, 1), server.accepted.items.len);
+    try sweepAtAge(&server, conns[0], 60_000);
+    try expectEmpty(&server);
+}
+
 test "a client whose server is gone stops probing and reports a handshake timeout" {
     try support.skipUnsupported();
     const server_cfg = serverConfig();

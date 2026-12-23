@@ -674,6 +674,11 @@ const conn_sweep_interval_ms: i64 = 1000;
 /// other poll workers need, is not held for long. The rest follows in the next.
 const max_undelivered_frees_per_poll_cycle: usize = 64;
 
+/// How long a closed connection waits in the accept queue when neither side has
+/// an idle timeout: the default idle timeout. An open one may stay for ever
+/// then, but this one can only be read, and its memory must come back.
+const undelivered_timeout_ms: u64 = 30_000;
+
 /// A PING frame (RFC 9000 §19.2).
 const ping_frame: u8 = 0x01;
 
@@ -3502,7 +3507,9 @@ pub const Endpoint = struct {
                 c.lockForEndpoint();
                 const pto_ns = c.rec.rtt.computePtoNs();
                 c.mu.unlock(io);
-                if (!lifecycle_mod.idleExpired(c, self.cfg.max_idle_timeout_ms, pto_ns, now_ns)) continue;
+                const none = self.cfg.max_idle_timeout_ms == 0 and c.idle.peer_timeout_ms.load(.monotonic) == 0;
+                const timeout_ms = if (none) undelivered_timeout_ms else self.cfg.max_idle_timeout_ms;
+                if (!lifecycle_mod.idleExpired(c, timeout_ms, pto_ns, now_ns)) continue;
                 logger.warn("quic: a closed connection reached its idle timeout before the application accepted it", .{});
             }
             batch[n] = c;
