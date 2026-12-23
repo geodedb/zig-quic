@@ -60,7 +60,10 @@ pub const QuicConfig = struct {
     // The token format changed after v0.1.60. Servers that share a secret must be
     // upgraded together, or a client that reaches a server of the other format
     // during its Retry times out.
-    // An endpoint does not start with less than min_token_secret_len bytes.
+    // They must also keep their clocks within 5 s of each other, or a client that
+    // is moved during its Retry can be refused with INVALID_TOKEN.
+    // A server does not start with less than min_token_secret_len bytes. A client
+    // ignores the secret.
     token_secret: ?[]const u8 = null,
     token_expiry_ms: u32 = 60000,
     // Optional pacing (RFC 9002 §6.7 suggests pacing to reduce bursts)

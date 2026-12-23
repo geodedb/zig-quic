@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Upgrade servers that share `token_secret` together.** The format of address validation tokens changed. A server of v0.1.60 or older does not accept a token of a newer one, and the reverse, so a client that is moved between them during its Retry times out (SONNY-8294).
-- An endpoint does not start with a `token_secret` shorter than 32 bytes. It returns `error.TokenSecretTooShort` (SONNY-8294).
+- Servers that share `token_secret` must keep their clocks within 5 seconds of each other. Otherwise a client that is moved between them during its Retry can be refused with INVALID_TOKEN (SONNY-8294).
+- A server does not start with a `token_secret` shorter than 32 bytes: creating the endpoint returns `error.TokenSecretTooShort`. A client ignores the secret, as before (SONNY-8294).
 
 ### Fixed
 

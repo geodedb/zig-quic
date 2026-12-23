@@ -353,31 +353,43 @@ test "a server without a record of used tokens accepts none" {
     try s.expectRefused(&retry.scid);
 }
 
-test "an endpoint does not start with a token secret shorter than 32 bytes" {
-    for ([_][]const u8{ "", secret[0..31], secret }) |configured| {
-        const config = support.cfg.QuicConfig{ .alpn = &support.alpn, .token_secret = configured };
-        // Both ways to create an endpoint. The second one borrows a transport.
-        var udp = try Endpoint.init(a, "127.0.0.1:0", &.{ .alpn = &support.alpn });
-        var allocator = a;
-        const results = [_]anyerror!Endpoint{
-            Endpoint.init(a, "127.0.0.1:0", &config),
-            Endpoint.initWithTransport(&allocator, udp.transport, &config, .Client),
+/// Whether an endpoint starts with `configured` as its token secret, in both
+/// ways to create one.
+fn expectStart(role: @FieldType(Endpoint, "role"), configured: []const u8, starts: bool) !void {
+    var config = support.cfg.QuicConfig{ .alpn = &support.alpn, .token_secret = configured };
+    if (role == .Server) {
+        config.inline_server_cert_der = test_certs.server_cert_der;
+        config.inline_server_priv_p256 = test_certs.server_key_der;
+    }
+    var udp = try Endpoint.init(a, "127.0.0.1:0", &.{ .alpn = &support.alpn });
+    defer udp.deinit();
+    // It only borrows the transport, so it must not close it.
+    var borrowed = udp.transport;
+    borrowed.closeFn = struct {
+        fn keep(_: *anyopaque) void {}
+    }.keep;
+    var allocator = a;
+    const results = [_]anyerror!Endpoint{
+        Endpoint.init(a, "127.0.0.1:0", &config),
+        Endpoint.initWithTransport(&allocator, borrowed, &config, role),
+    };
+    var started: usize = 0;
+    for (results) |result| {
+        var ep = result catch |err| {
+            try testing.expectEqual(error.TokenSecretTooShort, err);
+            continue;
         };
-        var refused: usize = 0;
-        for (results, 0..) |result, i| {
-            var ep = result catch |err| {
-                try testing.expectEqual(error.TokenSecretTooShort, err);
-                refused += 1;
-                continue;
-            };
-            // Closing the borrowed transport is left to its owner.
-            if (i == 1) ep.transport.closeFn = struct {
-                fn keep(_: *anyopaque) void {}
-            }.keep;
-            ep.deinit();
-        }
-        udp.deinit();
-        try testing.expectEqual(if (configured.len < 32) results.len else 0, refused);
+        defer ep.deinit();
+        try testing.expectEqual(role, ep.role);
+        started += 1;
+    }
+    try testing.expectEqual(if (starts) results.len else 0, started);
+}
+
+test "a server does not start with a token secret shorter than 32 bytes, a client ignores it" {
+    for ([_][]const u8{ "", secret[0..31], secret }) |configured| {
+        try expectStart(.Server, configured, configured.len >= 32);
+        try expectStart(.Client, configured, true);
     }
 }
 

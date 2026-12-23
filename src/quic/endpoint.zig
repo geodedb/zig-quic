@@ -777,6 +777,7 @@ pub const Endpoint = struct {
     // Note: mu_owner removed — timer ops now use separate timer_mu so
     // re-entrancy tracking is no longer needed.
 
+    /// For a server. A client does not use the secret.
     fn checkTokenSecret(cfgp: *const cfg.QuicConfig) error{TokenSecretTooShort}!void {
         const secret = cfgp.token_secret orelse return;
         if (secret.len < cfg.min_token_secret_len) return error.TokenSecretTooShort;
@@ -791,7 +792,6 @@ pub const Endpoint = struct {
         // OpenSSL FIPS provider is absent / failed self-test. No-op under
         // -Dfips=false (comptime-folded to nothing).
         crypto_backend.assertActive();
-        try checkTokenSecret(cfgp);
 
         // Create UDP transport (handles socket creation, binding, configuration)
         // IMPORTANT: Must heap-allocate because Transport stores a pointer to it
@@ -809,6 +809,7 @@ pub const Endpoint = struct {
         // which was fragile and incorrect for non-standard ports.
         const is_server = cfgp.cert_path != null or cfgp.inline_server_cert_der != null;
         const endpoint_role = if (is_server) EndpointRole.Server else EndpointRole.Client;
+        if (is_server) try checkTokenSecret(cfgp);
 
         logger.debugPrint("Endpoint role determined as: {any}\n", .{endpoint_role});
 
@@ -883,7 +884,7 @@ pub const Endpoint = struct {
         // FIPS-140-3: hard-fail if -Dfips=true and the provider is absent.
         // No-op under -Dfips=false.
         crypto_backend.assertActive();
-        try checkTokenSecret(cfgp);
+        if (endpoint_role == .Server) try checkTokenSecret(cfgp);
 
         // Generate cryptographically random token secret if not provided in config.
         var generated_secret: [32]u8 = undefined;
