@@ -574,6 +574,7 @@ pub fn bind(comptime Connection: type) type {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.lockForSend();
             defer self.mu.unlock(io);
+            if (self.closed) return error.ConnectionClosed;
             if (!self.hasConfirmedAppTxKeys()) return error.KeysNotReady;
             try self.checkDatagramSize(data.len);
             const tx = self.app_tx_keys.?;
@@ -634,6 +635,7 @@ pub fn bind(comptime Connection: type) type {
 
         /// openStream for callers that hold Connection.mu.
         pub fn openStreamUnlocked(self: *Connection, bidi: bool) !u64 {
+            if (self.closed) return error.ConnectionClosed;
             if (bidi) {
                 if (self.opened_bidi >= self.peer_max_streams_bidi) {
                     // #163: stack buffer for single STREAMS_BLOCKED_BIDI frame (< 16 bytes).
@@ -745,6 +747,7 @@ pub fn bind(comptime Connection: type) type {
 
         /// Internal unlocked version of writeStream (caller must hold mu)
         pub fn writeStreamUnlocked(self: *Connection, id: u64, data: []const u8, fin: bool) !usize {
+            if (self.closed) return error.ConnectionClosed;
             // Support multi-chunk writes: caller may pass > max_payload; we send one chunk per call.
             // Higher-level loop (server echo) retries remaining bytes.
             trace("DEBUG writeStream: stream_id={}, data_len={}, fin={}\n", .{ id, data.len, fin });
@@ -975,8 +978,8 @@ pub fn bind(comptime Connection: type) type {
             return to_send;
         }
 
-        /// Read from STREAM into buf; returns number of bytes or WouldBlock.
-        /// Read reassembled bytes from a stream into buf; returns number copied or WouldBlock.
+        /// Read reassembled bytes from a stream into buf; returns number copied,
+        /// WouldBlock, or ConnectionClosed when no more can arrive.
         /// GAP-0200: Thread-safe - acquires connection mutex
         pub fn readStream(self: *Connection, id: u64, buf: []u8) !usize {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -1005,7 +1008,7 @@ pub fn bind(comptime Connection: type) type {
             if (s.available() == 0) {
                 // If FIN offset reached and no buffered data remains, surface FIN as 0-length read.
                 if (s.isFinished()) return 0;
-                return error.WouldBlock;
+                return self.nothingReceived();
             }
             const n = s.readInto(buf);
             if (id == 0) {
@@ -1065,6 +1068,7 @@ pub fn bind(comptime Connection: type) type {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             _ = app_error_code;
+            if (self.closed) return error.ConnectionClosed;
             if (id == 0) {
                 if (!self.stream_send_state.canWrite() or self.stream_send_aborted) return error.StreamStopped;
             } else {
@@ -1122,6 +1126,7 @@ pub fn bind(comptime Connection: type) type {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
+            if (self.closed) return error.ConnectionClosed;
             // Validate stream exists
             if (id == 0) {
                 if (!self.stream_send_state.canWrite() or self.stream_send_aborted) return error.StreamStopped;
@@ -1832,7 +1837,9 @@ pub fn bind(comptime Connection: type) type {
 
         /// Close the connection with an application error code using a 1-RTT CONNECTION_CLOSE.
         /// Build and send CONNECTION_CLOSE (application or transport) with reason string.
+        /// No effect on a connection that ended already.
         pub fn sendConnectionClose(self: *Connection, app_error_code: u64, reason: []const u8) !void {
+            if (self.closed) return;
             logger.debugPrint("DEBUG: sendConnectionClose called with error_code={}, reason=\"{s}\"\n", .{ app_error_code, reason });
             if (!self.hasConfirmedAppTxKeys()) return error.KeysNotReady;
             const tx = self.app_tx_keys.?;

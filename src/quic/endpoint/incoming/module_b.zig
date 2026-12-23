@@ -317,7 +317,7 @@ fn processHandshakeResolvedWithHeader(
                 // Note: Actual timer cancellation requires endpoint access - handled by caller
             },
             .connection_close => {
-                conn.*.markClosed();
+                conn.*.markClosedBecause(.closed_by_peer);
                 return;
             },
             .padding => {},

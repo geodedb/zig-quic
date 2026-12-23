@@ -298,7 +298,7 @@ pub fn processShortHeaderResolved(
             if (ctx.test_capture_enabled) {
                 logger.debugPrint("stateless-reset: closing connection\n", .{});
             }
-            conn.markClosed();
+            conn.markClosedBecause(.closed_by_peer);
         }
         return;
     };
@@ -552,7 +552,8 @@ pub fn processShortHeaderResolved(
 
     // Handle CONNECTION_CLOSE frame (RFC 9000 §10.2)
     if (frame_result.saw_close) {
-        conn.markClosed();
+        // Our own close, for a frame that was refused, has its reason already.
+        conn.markClosedBecause(.closed_by_peer);
 
         if (ctx.test_capture_enabled) {
             logger.debugPrint("❌ CONNECTION_CLOSE received, closing connection\n", .{});

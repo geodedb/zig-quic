@@ -282,6 +282,16 @@ pub fn isDrained(conn: *Connection) bool {
     return conn.closed;
 }
 
+pub const CloseReason = conn_mod.CloseReason;
+
+/// Why the connection ended, or null while it is open.
+///
+/// Writes to a connection that ended return `error.ConnectionClosed`. Reads
+/// return what arrived before, and then the same error.
+pub fn closeReason(conn: *const Connection) ?CloseReason {
+    return conn.closeReason();
+}
+
 /// Retrieve the negotiated ALPN protocol string, if any.
 ///
 /// RFC 9001 §4.6 negotiates application protocols via TLS ALPN. QUIC exposes

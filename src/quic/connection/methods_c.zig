@@ -371,7 +371,7 @@ pub fn bind(comptime Connection: type) type {
             defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
             if (self.incoming_stream_queue.items.len == 0) {
-                return error.WouldBlock;
+                return self.nothingReceived();
             }
 
             // Remove and return a stream from the queue.
@@ -380,7 +380,7 @@ pub fn bind(comptime Connection: type) type {
             // were read to the end and must not get new state.
             var stream_id = self.incoming_stream_queue.swapRemove(0);
             while (self.isStreamRetired(stream_id)) {
-                if (self.incoming_stream_queue.items.len == 0) return error.WouldBlock;
+                if (self.incoming_stream_queue.items.len == 0) return self.nothingReceived();
                 stream_id = self.incoming_stream_queue.swapRemove(0);
             }
 

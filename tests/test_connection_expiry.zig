@@ -350,6 +350,7 @@ test "dead_conn_reap_ms still closes a silent peer with a CONNECTION_CLOSE" {
     hooks.sweepConnections(&pair.server, (nowMs() + 11_000) * std.time.ns_per_ms);
     try testing.expect(server.closed);
     try testing.expectEqual(@as(?u64, 0), try support.sentAppCloseCode(&pair.server, server));
+    try testing.expectEqual(@as(?api.CloseReason, .peer_silent), api.closeReason(server));
 }
 
 /// An Initial packet that opens a connection and then breaks it.
@@ -583,6 +584,7 @@ test "a client whose server is gone stops probing and reports a handshake timeou
     try sweepAtAge(&client, conn, 11_000);
     try testing.expect(conn.closed);
     try testing.expectEqual(@as(?anyerror, error.HandshakeTimeout), conn.last_handshake_error);
+    try testing.expectEqual(@as(?api.CloseReason, .handshake_timeout), api.closeReason(conn));
     client.test_capture_enabled = true;
     client.forceExpireAllTimers();
     for (0..20) |_| _ = try client.pollWithStats(5);
@@ -640,6 +642,67 @@ test "a keep-alive holds a quiet connection open, but not one whose peer is gone
     hooks.sweepConnections(&pair.server, (now + 35_000) * std.time.ns_per_ms);
     try testing.expect(server.closed);
     try testing.expectEqual(@as(usize, 0), dropCaptures(&pair.server));
+}
+
+/// Every way to send on `conn` fails, and nothing leaves the endpoint.
+fn expectRefusesWrites(ep: *Endpoint, conn: *Connection, stream: u64) !void {
+    _ = try ep.pollWithStats(0);
+    _ = dropCaptures(ep);
+    ep.test_capture_enabled = true;
+    try testing.expectError(error.ConnectionClosed, api.writeStream(conn, stream, "late", false));
+    try testing.expectError(error.ConnectionClosed, api.openStream(conn, true));
+    try testing.expectError(error.ConnectionClosed, api.openStream(conn, false));
+    try testing.expectError(error.ConnectionClosed, api.resetStream(conn, stream, 1));
+    try testing.expectError(error.ConnectionClosed, api.closeStream(conn, stream, 0));
+    try testing.expectError(error.ConnectionClosed, api.sendDatagram(conn, "late"));
+    try api.close(conn, 0, ""); // not an error, but nothing to do
+    try testing.expectEqual(@as(usize, 0), dropCaptures(ep));
+}
+
+test "an expired connection refuses writes and says why it ended" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    try pair.start();
+    defer pair.stop();
+    try finishHandshake(&pair);
+    const stream = try api.openStream(pair.conn, true);
+    try testing.expectEqual(@as(?api.CloseReason, null), api.closeReason(pair.conn));
+    pinRtt(pair.conn, 1);
+    try sweepAfter(&pair.client, 40_000);
+    try testing.expectEqual(@as(?api.CloseReason, .idle_timeout), api.closeReason(pair.conn));
+    try expectRefusesWrites(&pair.client, pair.conn, stream);
+    var buf: [8]u8 = undefined;
+    try testing.expectError(error.ConnectionClosed, api.readStream(pair.conn, stream, &buf));
+    try testing.expectError(error.ConnectionClosed, api.acceptStream(pair.conn));
+    try testing.expectError(error.ConnectionClosed, api.recvDatagram(pair.conn, &buf));
+}
+
+test "a connection that the peer closed still gives out what it received" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    try pair.start();
+    defer pair.stop();
+    try finishHandshake(&pair);
+    const stream = try api.openStream(pair.conn, true);
+    try testing.expectEqual(@as(usize, 2), try api.writeStream(pair.conn, stream, "hi", false));
+    const server = pair.accepted.?;
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (!api.hasIncomingStreams(server)) {
+        if (nowMs() > deadline) return error.NoStream;
+        try pair.poll();
+    }
+    try api.close(pair.conn, 0, "");
+    try testing.expectEqual(@as(?api.CloseReason, .closed_locally), api.closeReason(pair.conn));
+    while (!api.isDrained(server)) {
+        if (nowMs() > deadline) return error.NotClosed;
+        _ = try pair.server.pollWithStats(1);
+    }
+    try testing.expectEqual(@as(?api.CloseReason, .closed_by_peer), api.closeReason(server));
+    try testing.expectEqual(stream, try api.acceptStream(server));
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 2), try api.readStream(server, stream, &buf));
+    try testing.expectError(error.ConnectionClosed, api.readStream(server, stream, &buf));
+    try expectRefusesWrites(&pair.server, server, stream);
 }
 
 test "a long poll wakes up to expire connections" {

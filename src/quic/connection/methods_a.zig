@@ -1081,7 +1081,7 @@ pub fn bind(comptime Connection: type) type {
         /// Pop next DATAGRAM payload into provided buffer; returns bytes copied or WouldBlock if none.
         /// Uses swapRemove for O(1) dequeue — datagram delivery order is not guaranteed.
         pub fn popDatagram(self: *Connection, buf: []u8) !usize {
-            if (self.dgram_inbox.items.len == 0) return error.WouldBlock;
+            if (self.dgram_inbox.items.len == 0) return self.nothingReceived();
             const p = self.dgram_inbox.swapRemove(0);
             const n = @min(buf.len, p.len);
             @memcpy(buf[0..n], p[0..n]);

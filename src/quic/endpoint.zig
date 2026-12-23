@@ -3556,11 +3556,12 @@ pub const Endpoint = struct {
             // validated, and a client's server did not answer at all.
             .handshake_timeout => {
                 if (c.last_handshake_error == null) c.last_handshake_error = error.HandshakeTimeout;
-                c.markClosed();
+                c.markClosedBecause(.handshake_timeout);
             },
             // RFC 9000 §10.1: closed silently and its state discarded.
-            .idle_timeout => c.markClosed(),
+            .idle_timeout => c.markClosedBecause(.idle_timeout),
             .dead_peer => {
+                c.setCloseReason(.peer_silent); // before the send, which closes
                 c.sendConnectionClose(0x00, "idle: no packets within dead_conn_reap budget") catch |err| {
                     logger.warn("reapDeadConnections: sendConnectionClose failed: {s}", .{@errorName(err)});
                 };

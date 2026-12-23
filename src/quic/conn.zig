@@ -62,6 +62,21 @@ pub const ResetTokenEntry = struct {
 /// Role of this endpoint for a connection.
 pub const Role = enum { Client, Server };
 
+/// Why a connection ended.
+pub const CloseReason = enum(u8) {
+    /// The peer sent CONNECTION_CLOSE or a stateless reset.
+    closed_by_peer,
+    /// The application closed it, or this endpoint did because of an error; an
+    /// error in the handshake is in `Connection.last_handshake_error`.
+    closed_locally,
+    /// Nothing from the peer for the idle timeout (RFC 9000 §10.1).
+    idle_timeout,
+    /// The handshake took longer than `QuicConfig.handshake_timeout_ms`.
+    handshake_timeout,
+    /// Nothing from the peer for `QuicConfig.dead_conn_reap_ms`.
+    peer_silent,
+};
+
 /// Portable socket address wrapper used by endpoint/connection.
 pub const SockAddr = struct {
     storage: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage), // CRITICAL FIX: Zero-initialize to avoid undefined behavior
@@ -642,6 +657,9 @@ pub const Connection = struct {
     resumption_secret: ?[32]u8 = null,
     // Connection close state
     closed: bool = false,
+    /// Set before `closed`, and only once: what follows a close is not its
+    /// reason. See `closeReason`.
+    close_reason: std.atomic.Value(u8) = .init(no_close_reason),
     /// Read by the endpoint's connection sweep: handshake deadline, idle
     /// timeout (RFC 9000 §10.1) and QuicConfig.dead_conn_reap_ms.
     idle: idle_mod.IdleTimer = .{},
@@ -1412,6 +1430,7 @@ pub const Connection = struct {
         self.server_hello_sent = false;
         self.handshake_packet_sent = false;
         self.closed = false;
+        self.close_reason = .init(no_close_reason);
         self.idle = .init(idle_mod.nowNs());
         self.stale_swept = false;
         self.app_owned = false;
@@ -2166,7 +2185,31 @@ pub const Connection = struct {
         _ = count.fetchSub(1, .acq_rel);
     }
 
+    /// The error for a read that finds nothing.
+    pub fn nothingReceived(self: *const Connection) error{ WouldBlock, ConnectionClosed } {
+        return if (self.closed) error.ConnectionClosed else error.WouldBlock;
+    }
+
+    const no_close_reason = std.math.maxInt(u8);
+
+    /// Why the connection ended, null while it is open.
+    pub fn closeReason(self: *const Connection) ?CloseReason {
+        if (!self.closed) return null;
+        const reason = self.close_reason.load(.acquire);
+        return if (reason == no_close_reason) .closed_locally else @enumFromInt(reason);
+    }
+
+    /// For a caller that closes right after it.
+    pub fn setCloseReason(self: *Connection, reason: CloseReason) void {
+        _ = self.close_reason.cmpxchgStrong(no_close_reason, @intFromEnum(reason), .acq_rel, .monotonic);
+    }
+
     pub fn markClosed(self: *Connection) void {
+        self.markClosedBecause(.closed_locally);
+    }
+
+    pub fn markClosedBecause(self: *Connection, reason: CloseReason) void {
+        self.setCloseReason(reason);
         self.closed = true;
         self.notifyClosed();
     }

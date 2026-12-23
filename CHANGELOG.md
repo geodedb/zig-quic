@@ -15,10 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The endpoint frees a closed connection that the application never accepted. One that completed its handshake and waits in the accept queue stays until its idle timeout, so that it can still be accepted and read. Such connections count towards `max_connections` until then. A connection from `accept` or `connect` still belongs to the application, which frees it with `api.destroy`.
 - `dead_conn_reap_ms` counts only authenticated, new packets as a sign of life, and closes older connections of the same address only after the new peer's Finished is verified.
 - `poll` returns after at most one second while the endpoint has connections.
+- Calls that send on a connection that ended return `error.ConnectionClosed`: `writeStream`, `openStream`, `closeStream`, `resetStream` and `sendDatagram`. Before, they succeeded and sent packets to a peer that was gone. `readStream`, `acceptStream` and `recvDatagram` return what arrived before the end, and then this error instead of `error.WouldBlock`.
 - Destroying connections searches the endpoint's route cache once per batch, and not at all for connections without 1-RTT packets. A server searched all 65,536 slots for each connection while it held the endpoint lock.
 
 ### Added
 
+- `api.closeReason` tells why a connection ended: closed by the peer, closed locally, idle timeout, handshake timeout, or a silent peer (`dead_conn_reap_ms`).
 - `QuicConfig.handshake_timeout_ms`, `max_half_open_connections` (default 1024) and `keep_alive_interval_ms` (default 0, off).
 
 ## [0.1.60] - 2026-12-21
