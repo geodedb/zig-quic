@@ -117,6 +117,7 @@ pub fn createClientConnection(
     c.setUseCubic(cfg.cc == .cubic);
     // NOTE: allow_insecure is now handled via TLS Context configuration during creation
     c.allowed_alpns = cfg.alpn;
+    c.setReceiveWindows(cfg.max_data, cfg.max_stream_data);
 
     // Enable optional pacing, localhost exemption, and set CC max_datagram_size
     c.enable_pacing = cfg.enable_pacing;

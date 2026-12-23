@@ -537,24 +537,15 @@ pub fn handleMaxStreamsUni(
 /// RFC 9000 §4.1: "A sender sends a DATA_BLOCKED frame when it wishes to
 /// send data but is unable to do so due to connection-level flow control."
 ///
-/// When received, we proactively expand local_max_data and send MAX_DATA
-/// so the peer can continue sending. This prevents connection stalls when
-/// the peer has exhausted the initial_max_data allowance.
+/// The current limit is sent again if the peer has not seen it. The limit does
+/// not rise: that takes data the application consumed, or a peer could make us
+/// buffer any amount by asking.
 pub fn handleDataBlocked(ctx: *FrameContext, db: frame.DataBlocked) FrameResult {
-    _ = db;
     // The MAX_DATA answer is a 1-RTT packet: send it under Connection.mu like
     // every other (SONNY-4379).
     ctx.conn.lockForEndpoint();
     defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-    // Expand the connection-level receive window by the initial window size.
-    // This ensures the peer can always send more data.
-    const conn_receive_window: u64 = 10 * 1024 * 1024; // 10MB
-    const new_max = ctx.conn.conn_recv_total + conn_receive_window;
-    if (new_max > ctx.conn.local_max_data) {
-        ctx.conn.local_max_data = new_max;
-        // Trigger MAX_DATA frame emission
-        ctx.conn.advertiseInitialFlowControl();
-    }
+    ctx.conn.onDataBlocked(db.limit);
     return .{ .saw_ack_eliciting = true };
 }
 

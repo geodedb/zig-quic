@@ -3160,6 +3160,20 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-stream-limits", "Verify that no frame names a stream beyond the peer's limit and that credit wakes the application").dependOn(&run_stream_limits.step);
     if (filter == null) test_step.dependOn(&run_stream_limits.step);
 
+    const conn_credit_tests = addTst(b, testlog_mod, compat_mod, "tests/test_connection_flow_control.zig", target, optimize);
+    conn_credit_tests.root_module.addImport("quic_api", quic_api_mod);
+    conn_credit_tests.root_module.addImport("quic_config", quic_config_mod);
+    conn_credit_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    conn_credit_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    conn_credit_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    conn_credit_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    conn_credit_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    conn_credit_tests.root_module.addImport("test_certs", test_certs_mod);
+    conn_credit_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_conn_credit = b.addRunArtifact(conn_credit_tests);
+    b.step("test-connection-flow-control", "Verify that receive credit follows the bytes consumed and never stalls a transfer").dependOn(&run_conn_credit.step);
+    if (filter == null) test_step.dependOn(&run_conn_credit.step);
+
     const handshake_order_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order.zig", target, optimize);
     handshake_order_tests.root_module.addImport("quic_api", quic_api_mod);
     handshake_order_tests.root_module.addImport("quic_config", quic_config_mod);

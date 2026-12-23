@@ -13,6 +13,10 @@ const std = @import("std");
 /// drift from the protocol floor.
 pub const MIN_INITIAL_DATAGRAM_SIZE: u16 = 1200;
 
+/// Default receive windows; see QuicConfig.max_data and max_stream_data.
+pub const default_max_data: u64 = 256 * 1024 * 1024;
+pub const default_max_stream_data: u64 = 16 * 1024 * 1024;
+
 /// Configuration for a QUIC endpoint and connections.
 ///
 /// The defaults follow RFC 9000 §7 and §10 for handshake/path timeouts, RFC 9001
@@ -28,6 +32,12 @@ pub const QuicConfig = struct {
     alpn: []const []const u8,
     // Congestion control selection (RFC 9002 §3)
     cc: enum { newreno, cubic } = .newreno,
+    /// Bytes a peer may have sent on a connection beyond what the application
+    /// consumed (RFC 9000 §4.1). Sent as initial_max_data.
+    max_data: u64 = default_max_data,
+    /// The same for one stream, whatever its type. Sent as the three
+    /// initial_max_stream_data_* parameters.
+    max_stream_data: u64 = default_max_stream_data,
     // Feature toggles (RFC 9221 §4 for DATAGRAM, RFC 9000 §17.4 for spin bit)
     enable_datagram: bool = false,
     enable_spin_bit: bool = false,

@@ -236,13 +236,13 @@ test "MAX_* thresholds bump on receive" {
     try std.testing.expect(rx0.local_max_stream_data > init_stream);
 
     // Bump connection-level MAX_DATA. Use a fresh connection with a modest
-    // initial connection window so the quinn-style growth (consumed + 10 MiB)
+    // connection window so the growth (consumed + window)
     // lifts local_max_data observably after a read, while every push stays
     // within both the per-stream window (16 MiB) and the connection window
     // (RFC 9000 §4.1; receive-side flow control is now enforced — QC-01).
     var c2 = makeConn(&A);
     defer c2.deinit();
-    c2.local_max_data = 12 * 1024 * 1024; // 12 MiB initial connection window
+    c2.setReceiveWindows(12 * 1024 * 1024, c2.local_max_stream_data);
     const init_conn2 = c2.local_max_data;
     const chunk = try A.alloc(u8, 8 * 1024 * 1024); // 8 MiB: within stream and conn windows
     defer A.free(chunk);

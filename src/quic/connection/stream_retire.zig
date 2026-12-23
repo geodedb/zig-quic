@@ -117,6 +117,7 @@ pub fn bind(comptime Connection: type) type {
             if (self.streams_rx_init) {
                 if (self.streams_rx.fetchRemove(id)) |kv| {
                     var rx = kv.value;
+                    self.creditDiscarded(&rx, 0);
                     rx.deinit(self.allocator);
                 }
             }
@@ -125,6 +126,7 @@ pub fn bind(comptime Connection: type) type {
                 _ = self.stream_txs.remove(id);
             }
             if (!had_state) return;
+            self.flushMaxData();
             self.streams_retired +%= 1;
             if (!self.isPeerInitiatedStream(id)) return;
             // RFC 9000 §4.6: a closed peer-initiated stream frees a slot.

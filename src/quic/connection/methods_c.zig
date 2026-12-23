@@ -16,15 +16,18 @@ pub fn bind(comptime Connection: type) type {
         const StreamTx = @FieldType(StreamTxMap.KV, "value");
         const StreamRx = @FieldType(StreamRxMap.KV, "value");
 
+        /// Read from any stream that has data, like readStream.
         pub fn readAnyStream(self: *Connection, buf: []u8) !struct { id: u64, n: usize } {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
             if (!self.streams_rx_init) return error.WouldBlock;
             var it2 = self.streams_rx.iterator();
             while (it2.next()) |e| {
                 const sid = e.key_ptr.*;
-                var sr = e.value_ptr; // pointer to StreamRx
-                if (sr.available() == 0) continue;
-                const n = sr.readInto(buf);
-                return .{ .id = sid, .n = n };
+                if (e.value_ptr.available() == 0) continue;
+                // Returns credit, and may release the stream: `it2` ends here.
+                return .{ .id = sid, .n = try self.readStreamUnlocked(sid, buf) };
             }
             return error.WouldBlock;
         }

@@ -174,7 +174,7 @@ test "an omitted limit is zero until a MAX_ frame arrives" {
         const receiver = if (is_client) pair.accepted.? else pair.conn;
         try applyAsPeer(sender, .{}, "");
         // Nothing the receiver sends by itself may raise a limit.
-        receiver.last_sent_max_data = receiver.local_max_data;
+        limits.enforceConnectionLimit(receiver, 0);
 
         try testing.expectError(error.OutOfStreams, sender.openStream(true));
         try testing.expectError(error.OutOfStreams, sender.openStream(false));
@@ -194,6 +194,7 @@ test "an omitted limit is zero until a MAX_ frame arrives" {
             for (0..20) |_| try pair.poll();
             try testing.expectError(error.FlowControlBlocked, sender.writeStream(id, "data", false));
             try testing.expectEqual(sent_before, sender.conn_send_off);
+            limits.enforceConnectionLimit(receiver, sent_before + credit);
             try sendFrames(receiver, &.{.{ .max_data = .{ .max = sent_before + credit } }});
             const data_deadline = nowMs() + support.exchange_timeout_ms;
             while (nowMs() < data_deadline and sender.peer_max_data < sent_before + credit) try pair.poll();

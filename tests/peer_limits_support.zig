@@ -87,6 +87,13 @@ pub fn enforceStreamLimit(receiver: *Connection, id: u64, limit: u64) void {
     rx.initial_window_size = limit;
 }
 
+/// The same for the whole connection. Otherwise `receiver` answers DATA_BLOCKED
+/// with the larger limit it really has.
+pub fn enforceConnectionLimit(receiver: *Connection, limit: u64) void {
+    receiver.local_max_data = limit;
+    receiver.last_sent_max_data = limit;
+}
+
 /// Send `frames` from `conn` in one 1-RTT packet.
 pub fn sendFrames(conn: *Connection, frames: []const frame.Frame) !void {
     var buf: [128]u8 = undefined;

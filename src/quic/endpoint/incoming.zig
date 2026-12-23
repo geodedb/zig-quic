@@ -520,6 +520,8 @@ pub fn prepareInitialConnection(
             .use_cubic = (ctx.cfg.cc == .cubic),
             .allow_insecure = ctx.cfg.allow_insecure,
             .allowed_alpns = ctx.cfg.alpn,
+            .max_data = ctx.cfg.max_data,
+            .max_stream_data = ctx.cfg.max_stream_data,
             .enable_pacing = ctx.cfg.enable_pacing,
             .max_datagram_size = ctx.cfg.max_datagram_size,
             .initial_congestion_window_packets = ctx.cfg.initial_congestion_window_packets,

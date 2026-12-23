@@ -946,7 +946,10 @@ pub fn bind(comptime Connection: type) type {
 
             // Data for a retired stream was already delivered; the frame is
             // still acknowledged by the caller (SONNY-6478).
-            if (!self.admitStream(stream_id)) return;
+            if (!self.admitStream(stream_id)) {
+                const end_off = std.math.add(u64, offset, @as(u64, data.len)) catch return error.FlowControlError;
+                return self.dropRetiredData(stream_id, end_off, fin);
+            }
 
             logger.debugPrint("Calling ensureStreamRx({})...\n", .{stream_id});
             const s = self.ensureStreamRx(stream_id);
@@ -1047,8 +1050,6 @@ pub fn bind(comptime Connection: type) type {
             // causing FINAL_SIZE_ERROR because the client sees two different final sizes (11 vs actual).
             // Applications should handle their own echo logic (see cmd/quic-server.zig).
             _ = self.app_echo_sent; // Suppress unused field warning
-            // Update connection RX accounting
-            self.conn_recv_total +%= data.len;
             // A FIN arriving after the application read everything finishes
             // the receive side (RFC 9000 §3.2 Data Read).
             if (s.state.terminal()) self.maybeRetireStream(stream_id);
@@ -1056,7 +1057,7 @@ pub fn bind(comptime Connection: type) type {
             // (max_stream_data = bytes_consumed + receive_window)
             // We no longer expand windows here based on recv_off, as that conflicts with the quinn approach.
             // Window updates are triggered when the application consumes data via readStream().
-            // Connection-level flow control expansion is handled separately if needed.
+            // Connection-level credit follows consumption too (recv_credit.zig).
         }
 
         /// Ingest a DATAGRAM frame payload (owned copy).
@@ -1389,10 +1390,12 @@ pub fn bind(comptime Connection: type) type {
                 }
             }
 
+            var max_data_written = false;
             if (self.local_max_data > self.last_sent_max_data) {
-                _ = (frame.Frame{ .max_data = .{ .max = self.local_max_data } }).write(w) catch 0;
-                self.last_sent_max_data = self.local_max_data;
-                wrote = true;
+                if ((frame.Frame{ .max_data = .{ .max = self.local_max_data } }).write(w)) |_| {
+                    max_data_written = true;
+                    wrote = true;
+                } else |err| logger.err("MAX_DATA frame write failed: {s}", .{@errorName(err)});
             }
             // Stream-count credit returned by retired streams rides along when
             // a packet goes out anyway; otherwise it waits for half the limit
@@ -1406,7 +1409,10 @@ pub fn bind(comptime Connection: type) type {
                 _ = (frame.Frame{ .max_streams_uni = .{ .max = self.local_max_streams_uni } }).write(w) catch 0;
                 self.last_sent_max_streams_uni = self.local_max_streams_uni;
             }
+            const pn = self.pn_app_tx;
             if (frames.items.len > 0) sendControlFrames(self, frames.items);
+            // Still due if no packet went out: the peer may wait for it.
+            if (max_data_written and self.pn_app_tx != pn) self.last_sent_max_data = self.local_max_data;
         }
     };
 }

@@ -551,8 +551,8 @@ test "RFC 9000 §4.1 - readStream updates connection-level flow control" {
     // Record initial connection flow control state
     const initial_max_data = server.local_max_data;
 
-    // Simulate receiving data: set conn_recv_total to near the limit
-    server.conn_recv_total = initial_max_data - 1024;
+    // Almost a whole window was consumed before.
+    server.conn_consumed_total = initial_max_data - 1024;
 
     // Create a stream with data to read
     const stream_id: u64 = 0;
@@ -569,7 +569,7 @@ test "RFC 9000 §4.1 - readStream updates connection-level flow control" {
             try std.testing.expect(n > 0);
 
             // After reading, local_max_data should have increased beyond initial value
-            // because conn_recv_total was near the limit and readStream now updates it
+            // because it is the consumed data plus the window
             try std.testing.expect(server.local_max_data > initial_max_data);
         }
     }
@@ -593,8 +593,8 @@ test "RFC 9000 §4.1 - local_max_data tracks cumulative data consumption" {
     const stream_id: u64 = 0;
     if (server.streams_rx_init) {
         if (server.streams_rx.getPtr(stream_id)) |s| {
-            // First batch: consume data to push conn_recv_total past initial limit
-            server.conn_recv_total = initial_max_data + 1024 * 1024; // 1MB past initial
+            // Data consumed before the first batch
+            server.conn_consumed_total = initial_max_data;
 
             const test_data = "batch one";
             s.inbox.appendSlice(allocator, test_data) catch return error.SkipZigTest;
@@ -605,8 +605,9 @@ test "RFC 9000 §4.1 - local_max_data tracks cumulative data consumption" {
             const after_first = server.local_max_data;
             try std.testing.expect(after_first > initial_max_data);
 
-            // Second batch: consume more, verify window keeps growing
-            server.conn_recv_total += 5 * 1024 * 1024; // 5MB more
+            // Second batch: consume more, verify window keeps growing. The
+            // limit rises in steps of 1/8 of the window.
+            server.conn_consumed_total += initial_max_data / 8;
 
             const test_data2 = "batch two";
             s.inbox.appendSlice(allocator, test_data2) catch return error.SkipZigTest;

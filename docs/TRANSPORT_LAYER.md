@@ -150,8 +150,8 @@ Server-side configuration options:
 | `port` | `u16` | `7567` | Bind port |
 | `max_connections` | `usize` | `1000` | Maximum concurrent connections |
 | `idle_timeout_ms` | `u64` | `30000` | Idle timeout in milliseconds |
-| `max_stream_data` | `u64` | `10MB` | Maximum data per stream |
-| `max_data` | `u64` | `100MB` | Maximum data per connection |
+| `max_stream_data` | `u64` | `16 MiB` | Received data per stream that the application has not read yet |
+| `max_data` | `u64` | `256 MiB` | The same for all streams of a connection together |
 | `cert_path` | `?[]const u8` | `null` | Path to TLS certificate |
 | `key_path` | `?[]const u8` | `null` | Path to TLS private key |
 | `ca_path` | `?[]const u8` | `null` | Path to CA certificate (for mTLS) |

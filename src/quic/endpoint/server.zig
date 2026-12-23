@@ -282,6 +282,9 @@ pub const ServerConnectionConfig = struct {
     allow_insecure: bool = false,
     /// Allowed ALPN protocols
     allowed_alpns: []const []const u8 = &[_][]const u8{},
+    /// Receive windows of the connection and of each stream (RFC 9000 §4.1)
+    max_data: u64 = cfg.default_max_data,
+    max_stream_data: u64 = cfg.default_max_stream_data,
     /// Enable pacing
     enable_pacing: bool = false,
     /// Maximum datagram size for congestion control
@@ -417,6 +420,7 @@ pub fn createServerConnection(
 
     // Set ALPN
     c.allowed_alpns = config.allowed_alpns;
+    c.setReceiveWindows(config.max_data, config.max_stream_data);
 
     // Configure pacing, localhost exemption, and congestion control max datagram size
     c.enable_pacing = config.enable_pacing;

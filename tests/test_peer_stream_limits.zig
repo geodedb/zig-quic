@@ -238,6 +238,7 @@ fn awaitWritable(pair: *Pair, conn: *Connection, out: *[8]u64) ![]u64 {
 
 /// Give `conn` credit with `f` and wait until it arrived.
 fn grant(pair: *Pair, conn: *Connection, f: frame.Frame) !void {
+    if (f == .max_data) limits.enforceConnectionLimit(pair.accepted.?, f.max_data.max);
     try sendFrames(pair.accepted.?, &.{f});
     const before = conn.pn_app.max;
     const deadline = nowMs() + support.exchange_timeout_ms;
@@ -253,8 +254,8 @@ test "MAX_DATA and MAX_STREAM_DATA wake the streams they unblock" {
     try limits.finishHandshake(&pair);
     const conn = pair.conn;
     const server = pair.accepted.?;
-    server.last_sent_max_data = server.local_max_data;
     for (0..20) |_| try pair.poll();
+    limits.enforceConnectionLimit(server, 100);
     var params = limits.unequal;
     params.initial_max_data = 100;
     params.initial_max_stream_data_bidi_remote = 150;

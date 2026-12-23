@@ -164,10 +164,11 @@ pub const QuicTransport = struct {
         max_connections: usize = 1000,
         // RFC 9000 §10.1 idle timeout (converted to transport config later)
         idle_timeout_ms: u64 = 30000,
-        // RFC 9000 §4.1 STREAM flow control credit (per-stream offset limit)
-        max_stream_data: u64 = 10 * 1024 * 1024, // 10MB per stream
-        // RFC 9000 §4.2 connection-level flow control (MAX_DATA)
-        max_data: u64 = 100 * 1024 * 1024, // 100MB per connection
+        // RFC 9000 §4.1 flow control: received data that the application has
+        // not read yet, per stream and per connection. The defaults are those
+        // of QuicConfig.
+        max_stream_data: u64 = 16 * 1024 * 1024,
+        max_data: u64 = 256 * 1024 * 1024,
         /// Path to the TLS certificate file.
         /// Required for secure server operation.
         cert_path: ?[]const u8 = null,
@@ -352,6 +353,8 @@ pub const QuicTransport = struct {
             .token_expiry_ms = 60000,
             .enable_pacing = false,
             .max_datagram_size = 1200,
+            .max_data = self.config.max_data,
+            .max_stream_data = self.config.max_stream_data,
             .max_idle_timeout_ms = @intCast(self.config.idle_timeout_ms),
             .max_udp_payload = 1350,
             .cert_path = cert_path,

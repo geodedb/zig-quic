@@ -57,8 +57,11 @@ fn createTestConnection() !*conn_mod.Connection {
     // or the accounting arithmetic reads garbage.
     conn.local_max_stream_data = 16 * 1024 * 1024;
     conn.local_max_data = 256 * 1024 * 1024;
-    conn.conn_recv_total = 0;
+    conn.conn_receive_window = 256 * 1024 * 1024;
     conn.conn_recv_highest_total = 0;
+    conn.conn_consumed_total = 0;
+    conn.aborted_recv = .empty;
+    conn.data_blocked_answered_ns = 0;
     conn.last_sent_max_data = 0;
     conn.peer_max_data = 0;
     conn.peer_max_stream_data = 0;

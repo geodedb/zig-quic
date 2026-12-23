@@ -9,6 +9,7 @@ const logger = @import("quic_logger");
 const builtin = @import("builtin");
 const crypto_utils = @import("crypto_utils.zig");
 const stream_mod = @import("stream.zig");
+const max_limit = @import("recv_credit.zig").max_limit;
 const key_update = @import("quic_key_update");
 
 /// Compile-time toggle for verbose method-level tracing in connection helpers.
@@ -1023,23 +1024,16 @@ pub fn bind(comptime Connection: type) type {
                 // Calculate max_stream_data like quinn: bytes_consumed + receive_window
                 // Use initial_window_size as the fixed receive window (like quinn's stream_receive_window)
                 const receive_window = if (s.initial_window_size > 0) s.initial_window_size else self.local_max_stream_data;
-                const new_max_stream_data = s.bytes_consumed_total + receive_window;
+                const new_max_stream_data = @min(s.bytes_consumed_total + receive_window, max_limit);
 
                 const old_max = s.local_max_stream_data;
                 s.local_max_stream_data = new_max_stream_data;
                 self.markStreamFlowControlDirty(id);
                 logger.debugPrint("[FC] Stream {} read {} bytes (total consumed: {}), max_stream_data: {} -> {} (receive_window={})\n", .{ id, bytes_consumed, s.bytes_consumed_total, old_max, s.local_max_stream_data, receive_window });
 
-                // Connection-level flow control: update local_max_data as data is consumed.
-                // RFC 9000 §4.1: The receiver MUST send MAX_DATA frames to allow the
-                // sender to continue sending. Without this, the peer gets DATA_BLOCKED
-                // after sending initial_max_data bytes and the connection stalls/resets.
-                // Quinn-style: local_max_data = conn_recv_total + connection_receive_window
-                const conn_receive_window: u64 = 10 * 1024 * 1024; // 10MB connection window
-                const new_max_data = self.conn_recv_total + conn_receive_window;
-                if (new_max_data > self.local_max_data) {
-                    self.local_max_data = new_max_data;
-                }
+                // The same for the connection (RFC 9000 §4.1).
+                s.conn_credited += bytes_consumed;
+                self.creditConnection(bytes_consumed);
 
                 // PHASE 46: Trigger flow control frame generation after window update
                 // This ensures timely updates when data is consumed (quinn-style)
@@ -1262,7 +1256,7 @@ pub fn bind(comptime Connection: type) type {
             }
             try self.validatePeerStreamLimit(stream_id);
             // A retired stream already finished (SONNY-6478).
-            if (!self.admitStream(stream_id)) return;
+            if (!self.admitStream(stream_id)) return self.dropRetiredData(stream_id, final_size, true);
             // Only stream 0 supported in this slice, but apply generically.
             var s = self.ensureStreamRx(stream_id);
             // Validate the final size BEFORE mutating receive state (RFC 9000
@@ -1320,8 +1314,15 @@ pub fn bind(comptime Connection: type) type {
                 // We didn't have contiguous data up to final_size; treat the gap as discarded.
                 s.recv_off = final_size;
             }
+            // Segments left now lie behind a gap that will never be filled.
+            // They count as discarded, so they must not stay in memory.
+            for (s.bufs.items) |seg| stream_mod.freeSegment(self.allocator.*, seg);
+            s.bufs.clearAndFree(self.allocator.*);
+            s.buffered_bytes = 0;
+            self.creditDiscarded(s, s.available());
             if (stream_id == 0) self.stream_recv_fin = true;
             self.maybeRetireStream(stream_id);
+            self.flushMaxData();
         }
 
         /// Explicitly tear down stream RX state and clear flags for the given stream.
@@ -1332,8 +1333,10 @@ pub fn bind(comptime Connection: type) type {
         /// automatically once both directions are done (SONNY-6478). This
         /// releases the state at once, retires the id (later frames for it are
         /// ignored) and, for a peer-initiated stream, returns its stream-count
-        /// credit.
+        /// credit. Unread data and what the peer still sends on the stream
+        /// return to the connection window.
         pub fn teardownStream(self: *Connection, stream_id: u64) void {
+            self.noteStreamAborted(stream_id);
             self.releaseStreamState(stream_id);
             if (stream_id == 0) {
                 self.stream_opened = false;

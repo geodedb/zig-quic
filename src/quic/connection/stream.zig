@@ -88,6 +88,9 @@ pub const StreamRx = struct {
     // per-stream contribution to connection-level flow control.
     buffered_bytes: u64 = 0,
     highest_off: u64 = 0,
+    /// Bytes of this stream returned to the connection window: read or
+    /// discarded (connection/recv_credit.zig).
+    conn_credited: u64 = 0,
     /// Diagnostic counter (SONNY-6475): buffered segments examined by
     /// insert() and tryDrain(). Lets tests bound the reassembly work per
     /// received packet.
@@ -109,6 +112,7 @@ pub const StreamRx = struct {
             .fc_dirty = false,
             .buffered_bytes = 0,
             .highest_off = 0,
+            .conn_credited = 0,
             .reassembly_steps = 0,
         };
     }

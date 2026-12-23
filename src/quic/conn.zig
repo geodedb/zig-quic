@@ -270,6 +270,7 @@ const AckDesc = struct { largest: u64, first_range: u64, ranges: []const frame.A
 // Reassembly support – canonical definitions live in connection/stream.zig
 const stream_mod = @import("connection/stream.zig");
 const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
+const recv_credit_mod = @import("connection/recv_credit.zig");
 pub const crypto_retx = @import("connection/crypto_retx.zig");
 pub const retx_diag = @import("connection/retx_diag.zig");
 const Segment = stream_mod.Segment;
@@ -808,7 +809,11 @@ pub const Connection = struct {
     /// The peer's initial limits by stream type; null until its transport
     /// parameters are applied (see initialPeerStreamLimit).
     peer_stream_limits: ?tparams.StreamDataLimits = null,
+    /// The limit the peer has to keep to. It rises in steps, and each new
+    /// value is sent (connection/recv_credit.zig).
     local_max_data: u64 = 256 * 1024 * 1024,
+    /// QuicConfig.max_data: received bytes not consumed yet stay below it.
+    conn_receive_window: u64 = 256 * 1024 * 1024,
     peer_max_data: u64 = 256 * 1024 * 1024,
     peer_max_streams_bidi: u64 = 4096,
     peer_max_streams_uni: u64 = 4096,
@@ -832,11 +837,18 @@ pub const Connection = struct {
     /// retransmission when lost (SONNY-6486, connection/ctrl_retx.zig).
     ctrl_retx: std.AutoHashMapUnmanaged(u64, ctrl_retx_mod.Entry) = .empty,
     conn_send_off: u64 = 0,
-    conn_recv_total: u64 = 0,
     // RFC 9000 §4.1 connection-level receive flow control (QC-01): running sum
     // of the highest received offset across all streams. Enforced against
     // local_max_data so a peer cannot pin unbounded buffered data connection-wide.
     conn_recv_highest_total: u64 = 0,
+    /// Bytes of conn_recv_highest_total that need no buffer any more: read by
+    /// the application or discarded. MAX_DATA is this plus the window
+    /// (connection/recv_credit.zig).
+    conn_consumed_total: u64 = 0,
+    /// Torn down streams on which the peer may still send.
+    aborted_recv: std.AutoHashMapUnmanaged(u64, recv_credit_mod.AbortedRecv) = .empty,
+    /// When DATA_BLOCKED was last answered.
+    data_blocked_answered_ns: i128 = 0,
     // Address validation / anti-amplification
     address_validated: bool = false,
     bytes_rx_unvalidated: u64 = 0,
@@ -1410,11 +1422,13 @@ pub const Connection = struct {
         // realistic batch-ingest workloads (1000-stmt chunks ≈ 9.5 MiB)
         // don't stall at the connection-level MAX_DATA window.  Matches
         // quic-go / quinn defaults; wire-compatible with all RFC 9000
-        // peers.  Keep in sync with the field-level defaults above.
+        // peers.  Keep in sync with the field-level defaults above and with
+        // QuicConfig, whose limits an endpoint sets with setReceiveWindows.
         self.local_max_stream_data = 16 * 1024 * 1024; // 16 MiB per stream
         self.peer_max_stream_data = 16 * 1024 * 1024;
         self.peer_stream_limits = null;
         self.local_max_data = 256 * 1024 * 1024; // 256 MiB connection-level
+        self.conn_receive_window = self.local_max_data;
         self.peer_max_data = 256 * 1024 * 1024;
         self.peer_max_streams_bidi = 4096;
         self.peer_max_streams_uni = 4096;
@@ -1423,8 +1437,10 @@ pub const Connection = struct {
         self.local_max_streams_uni = 1000;
         self.opened_uni = 0;
         self.conn_send_off = 0;
-        self.conn_recv_total = 0;
         self.conn_recv_highest_total = 0;
+        self.conn_consumed_total = 0;
+        self.aborted_recv = .empty;
+        self.data_blocked_answered_ns = 0;
         self.address_validated = (role == .Client); // Clients don't need address validation
         self.bytes_rx_unvalidated = 0;
         self.bytes_tx_unvalidated = 0;
@@ -1640,6 +1656,7 @@ pub const Connection = struct {
         }
         if (self.stream_txs_init) self.stream_txs.deinit();
         self.peer_stream_gaps.deinit(self.allocator.*);
+        self.aborted_recv.deinit(self.allocator.*);
         self.deinitControlTracking();
         self.retx_diag.deinit(self.allocator.*);
         if (self.app_stream_retx_init) {
@@ -2293,6 +2310,7 @@ pub const Connection = struct {
     const methods_c = @import("connection/methods_c.zig").bind(@This());
     const methods_retire = @import("connection/stream_retire.zig").bind(@This());
     const methods_writable = @import("connection/writable.zig").bind(@This());
+    const methods_credit = recv_credit_mod.bind(@This());
     const methods_ctrl = ctrl_retx_mod.bind(@This());
     const methods_crypto = crypto_retx.bind(@This());
 
@@ -2437,6 +2455,13 @@ pub const Connection = struct {
     pub const noteStreamPacketTracked = methods_retire.noteStreamPacketTracked;
     pub const noteStreamPacketReleased = methods_retire.noteStreamPacketReleased;
     pub const maybeSendMaxStreams = methods_retire.maybeSendMaxStreams;
+    pub const setReceiveWindows = methods_credit.setReceiveWindows;
+    pub const creditConnection = methods_credit.creditConnection;
+    pub const creditDiscarded = methods_credit.creditDiscarded;
+    pub const flushMaxData = methods_credit.flushMaxData;
+    pub const onDataBlocked = methods_credit.onDataBlocked;
+    pub const noteStreamAborted = methods_credit.noteStreamAborted;
+    pub const dropRetiredData = methods_credit.dropRetiredData;
     pub const requirePeerStreamCredit = methods_writable.requirePeerStreamCredit;
     pub const waitForCredit = methods_writable.waitForCredit;
     pub const wakeStream = methods_writable.wakeStream;

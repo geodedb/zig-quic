@@ -227,6 +227,8 @@ test "transport geode compat: listen applies config and tryAccept is null when i
         .address = "localhost",
         .port = allocatePort(),
         .max_connections = 17,
+        .max_data = 5000,
+        .max_stream_data = 3000,
         .cert_path = "tests/certs/cert.pem",
         .key_path = "tests/certs/key.pem",
         .allow_insecure = true,
@@ -235,6 +237,9 @@ test "transport geode compat: listen applies config and tryAccept is null when i
 
     try qt.listen();
     try testing.expect(qt.endpoint != null);
+    // tests/test_connection_flow_control.zig checks what the endpoint does with these.
+    try testing.expectEqual(@as(u64, 5000), qt.endpoint.?.cfg.max_data);
+    try testing.expectEqual(@as(u64, 3000), qt.endpoint.?.cfg.max_stream_data);
     try testing.expect(qt.tryAccept() == null);
     try qt.poll(1);
 }
