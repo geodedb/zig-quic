@@ -2809,11 +2809,15 @@ pub const Endpoint = struct {
     /// Whether the packet of `packet_len` bytes at the start of `rest` is
     /// followed by a well-formed Initial packet for the same connection.
     fn followedByInitial(rest: []const u8, packet_len: usize, version: u32) bool {
-        const next = rest[packet_len..];
-        if (parseLongHeaderVersion(next) != version or packet.longHeaderPacketType(version, next[0]) != .Initial) return false;
         const cid_end = 6 + @as(usize, rest[5]);
-        return longHeaderPacketLength(next, version) != null and next.len >= cid_end and
-            std.mem.eql(u8, next[5..cid_end], rest[5..cid_end]);
+        var next = rest[packet_len..];
+        while (parseLongHeaderVersion(next) == version) {
+            const len = longHeaderPacketLength(next, version) orelse return false;
+            if (packet.longHeaderPacketType(version, next[0]) == .Initial and next.len >= cid_end and
+                std.mem.eql(u8, next[5..cid_end], rest[5..cid_end])) return true;
+            next = next[len..];
+        }
+        return false;
     }
 
     fn processIncomingDatagram(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, ecn_bits: ?u8) void {
@@ -3066,7 +3070,17 @@ pub const Endpoint = struct {
             logger.debugPrint("path: rejected address change after advertising disable_active_migration (dcid_len={d})\n", .{dcid_len});
             return false;
         }
-        c.setPeer(new_peer);
+        // Insert/refresh mapping keyed by new peer and our DCID
+        const new_key = Key{ .peer_hash = new_peer_hash, .dcid_hash = hashBytes(c.our_scid.bytes[0..dcid_len]) };
+        // OOM prevents registering the migrated path -- the connection becomes
+        // unreachable for future inbound packets on the new address.
+        _ = self.conns.put(new_key, c) catch |err| {
+            logger.debugPrint("[ENDPOINT] path migration map insert failed: {s}\n", .{@errorName(err)});
+        };
+        // Under Connection.mu, like every 1-RTT send (SONNY-4379), so that no
+        // sender sees the new address with the credit of the old one.
+        c.lockForEndpoint();
+        defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         c.address_validated = false;
         c.bytes_rx_unvalidated = 0;
         c.bytes_tx_unvalidated = 0;
@@ -3078,18 +3092,9 @@ pub const Endpoint = struct {
         c.path_validation_attempts = 0;
         c.path_validation_deadline_ns = 0;
         c.path_validation_failed = false;
-        // Insert/refresh mapping keyed by new peer and our DCID
-        const new_key = Key{ .peer_hash = new_peer_hash, .dcid_hash = hashBytes(c.our_scid.bytes[0..dcid_len]) };
-        // OOM prevents registering the migrated path -- the connection becomes
-        // unreachable for future inbound packets on the new address.
-        _ = self.conns.put(new_key, c) catch |err| {
-            logger.debugPrint("[ENDPOINT] path migration map insert failed: {s}\n", .{@errorName(err)});
-        };
-        // Trigger PATH_CHALLENGE if 1-RTT keys are available (§9.3), under
-        // Connection.mu like every 1-RTT send (SONNY-4379):
-        c.lockForEndpoint();
+        c.setPeer(new_peer);
+        // Trigger PATH_CHALLENGE if 1-RTT keys are available (§9.3).
         c.sendPathChallenge();
-        c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         logger.debugPrint("path: change detected dcid_len={d} triggering validation (phase={d})\n", .{ dcid_len, @intFromBool(c.tx_key_phase) });
         return true;
     }

@@ -374,6 +374,23 @@ test "many Initial packets in one datagram draw one ACK" {
     try testing.expectEqual(before + 1, r.client.datagrams);
     try testing.expectEqual(@as(u64, 119), c.pn_initial.max);
 
+    // Packets of another type between them change nothing.
+    var mixed: std.ArrayList(u8) = .empty;
+    defer mixed.deinit(a);
+    for (0..5) |i| {
+        try appendPing(&mixed, s, initialKeys(c, .server), @intCast(200 + i), 65);
+        const at = mixed.items.len;
+        try appendPing(&mixed, s, initialKeys(c, .server), 300, 65);
+        // A Handshake packet has no token length. Nobody can decrypt it.
+        mixed.items[at] = (mixed.items[at] & 0x0f) | 0xe0;
+        _ = mixed.orderedRemove(at + 7 + c.our_scid.len + s.our_scid.len);
+    }
+    try appendPing(&mixed, s, initialKeys(c, .server), 210, 65);
+    before = r.client.datagrams;
+    r.pair.client.testInject(c.peer, mixed.items);
+    try testing.expectEqual(before + 1, r.client.datagrams);
+    try testing.expectEqual(@as(u64, 210), c.pn_initial.max);
+
     // To the server. The last packet is damaged: the ACK for the others still
     // goes out.
     var to_server: std.ArrayList(u8) = .empty;
@@ -451,6 +468,140 @@ test "a client ignores Version Negotiation after any other packet" {
     try r.complete();
     r.pair.client.testInject(c.peer, vn);
     try testing.expectEqual(packet.QUIC_V1, c.version);
+}
+
+/// A client address that the server does not know, after the handshake. The
+/// meter counts from the change on.
+const Moved = struct {
+    r: Run = undefined,
+    s: *Connection = undefined,
+    peer: SockAddr = undefined,
+    pn: u64 = 0,
+
+    fn start(self: *Moved, id: *const support.Identity) !void {
+        try self.r.start(id, .{});
+        errdefer self.r.stop();
+        try self.r.complete();
+        // Let the last datagrams pass that belong to the old address.
+        for (0..20) |_| try self.r.pair.poll();
+        self.s = self.r.pair.accepted.?;
+        self.peer = SockAddr.ipv4(127, 0, 0, 2, 9);
+        self.pn = self.r.pair.conn.pn_app_tx + 100;
+        self.r.server.sent = 0;
+        self.r.server.received = 0;
+        self.r.server.excess = 0;
+        self.r.server.validated = false;
+    }
+
+    /// A 1-RTT packet with a PING, `size` bytes long.
+    fn ping(self: *Moved, size: usize) ![]u8 {
+        const c = self.r.pair.conn;
+        const dcid = self.s.our_scid.bytes[0..self.s.our_scid.len];
+        var payload: [1200]u8 = @splat(0);
+        payload[0] = @intFromEnum(frame.FrameType.PING);
+        const tx = c.app_tx_keys.?;
+        defer self.pn += 1;
+        return packet.encodeShortProtected(a, dcid, self.pn, 4, payload[0 .. size - (1 + dcid.len + 4 + 16)], .{ .key = tx.key, .iv = tx.iv, .hp = tx.hp }, c.tx_key_phase);
+    }
+
+    fn inject(self: *Moved, datagram: []const u8) void {
+        self.r.server.received += datagram.len;
+        self.r.pair.server.testInject(self.peer, datagram);
+    }
+
+    fn injectPing(self: *Moved, size: usize) !void {
+        const datagram = try self.ping(size);
+        defer a.free(datagram);
+        self.inject(datagram);
+    }
+
+    /// The connection counts what the transport saw.
+    fn expectCounted(self: *Moved) !void {
+        try testing.expect(!self.s.address_validated);
+        try testing.expectEqual(self.r.server.received, self.s.bytes_rx_unvalidated);
+        try testing.expectEqual(self.r.server.sent, self.s.bytes_tx_unvalidated);
+        try testing.expectEqual(@as(usize, 0), self.r.server.excess);
+    }
+};
+
+test "the limit applies again after the client's address changes" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var m: Moved = .{};
+    try m.start(&id);
+    defer m.r.stop();
+    // PATH_CHALLENGE answers the first packet, which is counted once.
+    try m.injectPing(60);
+    try testing.expect(m.r.server.sent > 0);
+    try m.expectCounted();
+    for (0..10) |_| {
+        try m.injectPing(60);
+        try m.expectCounted();
+    }
+    // An ACK has no exception: without credit nothing goes out.
+    const counted = m.s.bytes_tx_unvalidated;
+    m.s.bytes_tx_unvalidated = 1 << 20;
+    var sent = m.r.server.sent;
+    for (0..4) |_| try m.injectPing(60);
+    try testing.expectEqual(sent, m.r.server.sent);
+    m.s.bytes_tx_unvalidated = counted;
+    sent = m.r.server.sent;
+    for (0..4) |_| try m.injectPing(60);
+    try testing.expect(m.r.server.sent > sent);
+    try m.expectCounted();
+}
+
+test "a damaged packet from a new address takes no credit from the next one" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var m: Moved = .{};
+    try m.start(&id);
+    defer m.r.stop();
+    const damaged = try m.ping(60);
+    defer a.free(damaged);
+    damaged[damaged.len - 1] ^= 1;
+    m.inject(damaged);
+    try m.expectCounted();
+    try m.injectPing(60);
+    try m.expectCounted();
+}
+
+test "an address change waits for a sender that holds the connection" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var m: Moved = .{};
+    try m.start(&id);
+    defer m.r.stop();
+    const datagram = try m.ping(60);
+    defer a.free(datagram);
+    const s = m.s;
+    const old = s.peer;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    {
+        s.mu.lockUncancelable(io);
+        defer s.mu.unlock(io);
+        const waiting = s.mu_endpoint_waiters.load(.acquire);
+        const other = try std.Thread.spawn(.{}, Moved.inject, .{ &m, @as([]const u8, datagram) });
+        defer other.detach();
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (s.mu_endpoint_waiters.load(.acquire) == waiting) {
+            try testing.expect(support.nowMs() < deadline);
+            std.Thread.yield() catch {};
+        }
+        // The sender sees the old address with its state, not a part of the new.
+        try testing.expect(SockAddr.eq(&old, &s.peer));
+        try testing.expect(s.address_validated);
+    }
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (true) {
+        try testing.expect(support.nowMs() < deadline);
+        s.mu.lockUncancelable(io);
+        defer s.mu.unlock(io);
+        if (s.bytes_rx_unvalidated == datagram.len and m.r.server.sent > 0) break;
+    }
 }
 
 /// A long header packet of 17 bytes with nothing in it.

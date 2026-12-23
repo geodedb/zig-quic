@@ -294,6 +294,8 @@ pub fn processShortHeaderResolved(
                 },
             );
         }
+        // The credit was for this packet only.
+        conn.rx_credited_early = 0;
         if (err == error.StatelessReset) {
             if (ctx.test_capture_enabled) {
                 logger.debugPrint("stateless-reset: closing connection\n", .{});

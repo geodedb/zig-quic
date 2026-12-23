@@ -211,6 +211,8 @@ fn processHandshakeResolvedWithHeader(
         conn.*.initial_keys_dropped = true;
         conn.*.initial_rx_keys = null;
         conn.*.initial_tx_keys = null;
+        if (conn.*.pending_initial_packet) |pkt| conn.*.allocator.free(pkt);
+        conn.*.pending_initial_packet = null;
         conn.*.discardSpaceRecovery(.Initial);
         conn.*.pto_initial_active = false;
         conn.*.pto_initial_id = 0;
