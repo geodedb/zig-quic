@@ -64,8 +64,15 @@ test "Version Negotiation pins the connection and waits for its owner without th
     try std.testing.expect(c.pn_initial_tx > sent_before);
     try std.testing.expectEqual(@as(u32, 0), c.endpoint_rx_refs.load(.acquire));
 
-    // A destroy that has begun refuses the pin, and the packet is dropped.
+    // Only the first one counts (RFC 9000 §6.2).
+    const sent_after = c.pn_initial_tx;
     c.version = c.initial_version;
+    ep.testInject(c.peer, bytes);
+    try std.testing.expectEqual(@as(u32, 0x0a0a0a0a), c.version);
+    try std.testing.expectEqual(sent_after, c.pn_initial_tx);
+
+    // A destroy that has begun refuses the pin, and the packet is dropped.
+    c.version_negotiated = false;
     c.endpoint_destroying.store(true, .release);
     defer c.endpoint_destroying.store(false, .release);
     ep.testInject(c.peer, bytes);

@@ -389,6 +389,51 @@ test "many Initial packets in one datagram draw one ACK" {
     try testing.expectEqual(counted + to_server.items.len, s.bytes_rx_unvalidated);
 }
 
+test "Version Negotiation packets draw nothing from a server" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(&id, .{});
+    defer r.stop();
+    const s = try r.accept();
+    r.pair.server.cfg.compatible_vn = true;
+    const dcid = r.pair.conn.peer_initial_dcid;
+    const vn = try packet.encodeVersionNegotiation(a, dcid.bytes[0..dcid.len], "12345678", &.{packet.QUIC_V2});
+    defer a.free(vn);
+    try testing.expectEqual(@as(usize, 27), vn.len);
+    const before = .{ r.server.sent, s.pn_initial_tx, s.version };
+    for (0..20) |_| r.inject(vn);
+    try testing.expectEqual(before, .{ r.server.sent, s.pn_initial_tx, s.version });
+    try testing.expectEqual(@as(usize, 0), r.server.excess);
+}
+
+test "a client ignores Version Negotiation after any other packet" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(&id, .{});
+    defer r.stop();
+    const s = try r.accept();
+    const c = r.pair.conn;
+    r.pair.client.cfg.compatible_vn = true;
+    const vn = try packet.encodeVersionNegotiation(a, c.our_scid.bytes[0..c.our_scid.len], "12345678", &.{packet.QUIC_V2});
+    defer a.free(vn);
+    var ping: std.ArrayList(u8) = .empty;
+    defer ping.deinit(a);
+    try appendPing(&ping, s, initialKeys(c, .server), 100, 65);
+    r.pair.client.testInject(c.peer, ping.items);
+    try testing.expect(c.pn_initial.have_any);
+    const sent = r.client.sent;
+    r.pair.client.testInject(c.peer, vn);
+    try testing.expectEqual(packet.QUIC_V1, c.version);
+    try testing.expectEqual(sent, r.client.sent);
+    try r.complete();
+    r.pair.client.testInject(c.peer, vn);
+    try testing.expectEqual(packet.QUIC_V1, c.version);
+}
+
 /// A long header packet of 17 bytes with nothing in it.
 fn appendEmptyPacket(out: *std.ArrayList(u8), first: u8, version: u32, dcid: u64) !void {
     var bytes: [17]u8 = @splat(0);

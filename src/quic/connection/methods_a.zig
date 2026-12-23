@@ -270,13 +270,20 @@ pub fn bind(comptime Connection: type) type {
         }
 
         const DirectSendFn = *const fn (peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize;
+        const ContextSendFn = *const fn (ctx: ?*anyopaque, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize;
+        const Route = union(enum) {
+            /// The endpoint's paced sender.
+            paced,
+            direct: DirectSendFn,
+            context: struct { ctx: ?*anyopaque, send_fn: ContextSendFn },
+        };
 
         /// Send one datagram through the endpoint's paced sender. Without a
         /// sender (tests) it only counts the bytes. Congestion control is
         /// enforced by the callers and the recovery module, not here.
         /// error.WouldBlock: the anti-amplification limit or the socket.
         pub fn send(self: *Connection, data: []const u8) !usize {
-            return transmit(self, null, self.peer, data) catch |err| switch (err) {
+            return transmit(self, .paced, self.peer, data) catch |err| switch (err) {
                 error.AmplificationLimited => error.WouldBlock,
                 else => err,
             };
@@ -285,24 +292,31 @@ pub fn bind(comptime Connection: type) type {
         /// Send one datagram at once through `send_fn`, for the paths that
         /// answer a received packet.
         pub fn sendDirect(self: *Connection, send_fn: DirectSendFn, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize {
-            return transmit(self, send_fn, peer, data);
+            return transmit(self, .{ .direct = send_fn }, peer, data);
+        }
+
+        /// As `sendDirect`, for a `send_fn` that takes a context.
+        pub fn sendThrough(self: *Connection, ctx: ?*anyopaque, send_fn: ContextSendFn, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize {
+            return transmit(self, .{ .context = .{ .ctx = ctx, .send_fn = send_fn } }, peer, data);
         }
 
         /// The one place where a connection hands over a datagram. Until the
         /// peer's address is validated, the bytes sent stay within three times
-        /// the bytes received, this datagram included (RFC 9000 §8.1). The
-        /// ClientHello alone does not pass here: a client has no limit.
-        fn transmit(self: *Connection, direct: ?DirectSendFn, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize {
+        /// the bytes received, this datagram included (RFC 9000 §8.1). A
+        /// client has no limit: its address counts as validated from the start.
+        fn transmit(self: *Connection, route: Route, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize {
             if (!self.withinAmplification(data.len)) {
                 self.amplification_blocked.store(true, .release);
                 return error.AmplificationLimited;
             }
-            const sent = if (direct) |f|
-                try f(peer, data)
-            else if (self.sender_fn) |f|
-                (if (self.sender_ctx) |ctx| try f(ctx, self, data) else data.len)
-            else
-                data.len;
+            const sent = switch (route) {
+                .direct => |f| try f(peer, data),
+                .context => |r| try r.send_fn(r.ctx, peer, data),
+                .paced => if (self.sender_fn) |f|
+                    (if (self.sender_ctx) |ctx| try f(ctx, self, data) else data.len)
+                else
+                    data.len,
+            };
             self.addTxUnvalidated(sent);
             return sent;
         }

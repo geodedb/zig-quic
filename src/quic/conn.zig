@@ -857,6 +857,8 @@ pub const Connection = struct {
     // Retry tracking (RFC 9000 §7.4.1 / RFC 9001 §5.8).
     retry_sent: bool = false,
     retry_received: bool = false,
+    /// Client: a Version Negotiation packet has chosen the version.
+    version_negotiated: bool = false,
     retry_packets_observed: u32 = 0,
     retry_apply_count: u32 = 0,
     retry_reject_integrity: u32 = 0,
@@ -1446,6 +1448,7 @@ pub const Connection = struct {
         self.initial_flight_owed = false;
         self.retry_sent = false;
         self.retry_received = false;
+        self.version_negotiated = false;
         self.retry_packets_observed = 0;
         self.retry_apply_count = 0;
         self.retry_reject_integrity = 0;
@@ -2328,6 +2331,7 @@ pub const Connection = struct {
     pub const setPtoExpiredHandshake = methods_a.setPtoExpiredHandshake;
     pub const setPtoExpiredApp = methods_a.setPtoExpiredApp;
     pub const sendDirect = methods_a.sendDirect;
+    pub const sendThrough = methods_a.sendThrough;
     pub const sendPathChallenge = methods_a.sendPathChallenge;
     pub const sendPathChallengeAt = methods_a.sendPathChallengeAt;
     pub const onPathValidationTimeout = methods_a.onPathValidationTimeout;

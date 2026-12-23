@@ -395,7 +395,7 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
     // After a failed send the number is skipped (RFC 9000 §12.3 permits it).
     const pn = c.pn_initial_tx;
     c.pn_initial_tx +%= 1;
-    const sent = try ctx.send_fn(ctx.sender_ctx, ctx.peer, pkt);
+    const sent = try c.sendThrough(ctx.sender_ctx, ctx.send_fn, ctx.peer, pkt);
     c.noteCryptoSent(.Initial, pn, crypto_range.offset, crypto_range.len);
     c.onPacketSent(.Initial, pn, sent, true);
 }

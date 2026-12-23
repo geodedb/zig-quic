@@ -306,7 +306,7 @@ pub fn processVersionNegotiation(
     const io = std.Io.Threaded.global_single_threaded.io();
     c.endpoint_rx_serial_mu.lockUncancelable(io);
     defer c.endpoint_rx_serial_mu.unlock(io);
-    if (c.closed) return;
+    if (c.closed or !awaitsVersionNegotiation(c)) return;
 
     // Validate VN packet per RFC 9000 §6.2.1
     if (!packet.shouldAcceptVersionNegotiation(c.initial_version, vn.versions)) return;
@@ -337,6 +337,7 @@ pub fn processVersionNegotiation(
     // Update connection to use chosen version
     c.version = chosen;
     c.version_v2 = (chosen == packet.QUIC_V2);
+    c.version_negotiated = true;
 
     // Send new Initial packet with chosen version -- failure is non-fatal;
     // client will retransmit on PTO expiry.
@@ -345,7 +346,16 @@ pub fn processVersionNegotiation(
     };
 }
 
-/// The connection that a Version Negotiation packet names, pinned.
+/// Whether nothing has come from the server yet: a client discards a Version
+/// Negotiation packet after any other packet, an earlier one of its kind
+/// included (RFC 9000 §6.2). Caller holds endpoint_rx_serial_mu.
+fn awaitsVersionNegotiation(c: *const conn_mod.Connection) bool {
+    return !c.version_negotiated and !c.retry_received and
+        !c.pn_initial.have_any and !c.pn_handshake.have_any and !c.pn_app.have_any;
+}
+
+/// The client connection that a Version Negotiation packet names, pinned.
+/// A server does not process these packets (RFC 9000 §6.2).
 fn pinVersionNegotiationConnection(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -358,6 +368,7 @@ fn pinVersionNegotiationConnection(
     const ph = hashSockaddr(&peer.storage, peer.len);
     const c = ctx.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(dcid) }) orelse
         ctx.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(scid) }) orelse return null;
+    if (c.role != .Client) return null;
     return if (c.acquireEndpointRxRef()) c else null;
 }
 
