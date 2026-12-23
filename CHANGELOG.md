@@ -56,7 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Three more cases in which a connection could be freed while the endpoint still used it: a failed `connect` while another thread polls the endpoint, a teardown in a cancelled `std.Io` task, and a new server connection that runs out of memory.
 - A Retry token is valid only for the address, port and connection ID it was issued for.
 - A server creates a connection only for an Initial packet that it can decrypt and whose destination connection ID has at least 8 bytes.
-- A server drops long header packets without a destination connection ID, together with the rest of their datagram, and Retry packets, before it looks at its connections. Before, each of them searched all connections. A short header packet with an unknown connection ID still does, once per datagram.
+- A server drops long header packets without a destination connection ID, together with the rest of their datagram, before it looks at its connections. A Retry packet with an unknown connection ID costs a server one lookup. Before, each of these packets searched all connections. A short header packet with an unknown connection ID still does, once per datagram.
 - A client takes the server's connection ID only from a packet that it can decrypt.
 - A server takes at most 16 KiB of CRYPTO data from a client in Initial packets, and holds at most 256 pieces of it that arrive out of order.
 - A server connection moves to a new peer address only after a packet from there has authenticated, has the highest packet number so far, and carries more than path probes (RFC 9000 §9.3). The connection goes back to the last validated address when the peer does, and the map entries of other superseded addresses are removed.

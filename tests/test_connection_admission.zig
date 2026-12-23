@@ -899,7 +899,6 @@ test "a server drops long header packets for no connection before it takes the e
         .{ .first_byte = handshake, .per_packet = 9 },
         .{ .first_byte = handshake, .per_packet = min_datagram },
         .{ .first_byte = retry, .per_packet = min_datagram },
-        .{ .first_byte = retry, .per_packet = min_datagram, .dcid = &(.{0x77} ** 8) },
     }) |case| for ([_]bool{ false, true }) |polled| {
         errdefer std.debug.print("{any}, polled {}\n", .{ case, polled });
         var s: Server = undefined;
@@ -1009,4 +1008,56 @@ test "closed connections that the application still holds draw no Retry on new c
         try s.injectInitial(6000, .{});
         try s.expectConnections(1);
     }
+}
+
+/// A Retry packet for the connection ID `dcid` that nobody asked for.
+fn injectRetry(ep: *Endpoint, peer: SockAddr, dcid: []const u8) !void {
+    const retry = try packet.encodeRetry(a, packet.QUIC_V1, dcid, &(.{0x52} ** 8), &(.{0x53} ** 8), "token");
+    defer a.free(retry);
+    ep.testInject(peer, retry);
+}
+
+test "an endpoint with a server certificate follows a Retry for a connection that it opened" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    // Both have a certificate. `client` accepts connections and opens one.
+    var pair = support.Pair{
+        .server_cfg = .{ .alpn = &support.alpn, .inline_server_cert_der = id.cert, .inline_server_priv_p256 = id.key, .enable_retry = true },
+        .client_cfg = .{ .alpn = &support.alpn, .inline_server_cert_der = id.cert, .inline_server_priv_p256 = id.key, .inline_ca_chain_der = &anchors, .enable_retry = false },
+    };
+    try pair.start();
+    defer pair.stop();
+    const both = &pair.client;
+    try testing.expectEqual(.Server, both.role);
+
+    // Nothing goes to the ports that stand for its clients.
+    both.test_capture_enabled = true;
+    for (0..8) |i| {
+        const bytes = try (Initial{}).datagram();
+        defer a.free(bytes);
+        both.testInject(SockAddr.ipv4(127, 0, 0, 1, @intCast(5000 + i)), bytes);
+    }
+    const accepted = both.popAccepted() orelse return error.NotAccepted;
+    try testing.expectEqual(.Server, accepted.role);
+    try testing.expectEqual(@as(usize, 9), try countConnections(both));
+
+    // Of nobody, from the address of either connection, and of the accepted
+    // one, which has to ignore it.
+    for ([_]*Connection{ accepted, pair.conn }) |c| try injectRetry(both, c.peer, &(.{0x77} ** 8));
+    try injectRetry(both, accepted.peer, accepted.our_scid.bytes[0..accepted.our_scid.len]);
+    try testing.expectEqual(@as(usize, 0), both.retry_conn_searches);
+    for ([_]*Connection{ accepted, pair.conn }) |c| {
+        try testing.expectEqual(@as(u32, 0), c.retry_packets_observed);
+        try testing.expect(!c.retry_received);
+    }
+
+    // The genuine one.
+    both.captureClear();
+    both.test_capture_enabled = false;
+    try completeHandshake(&pair);
+    try testing.expect(pair.conn.retry_received);
+    try testing.expect(!accepted.retry_received);
+    try testing.expectEqual(@as(usize, 0), both.retry_conn_searches);
 }

@@ -849,6 +849,8 @@ pub const Endpoint = struct {
     undelivered_due: std.atomic.Value(bool) = .init(false),
     // How often expired timers searched the connection table. (protected by mu)
     timer_conn_searches: usize = 0,
+    // How often a Retry searched the connection table. (protected by mu)
+    retry_conn_searches: usize = 0,
     // How often a destroy searched the whole route cache. (protected by mu)
     route_cache_searches: usize = 0,
 
@@ -2773,9 +2775,6 @@ pub const Endpoint = struct {
 
     // Helper: Process Retry packet (RFC 9000 §17.2.5, RFC 9001 §5.8)
     fn processRetryPacket(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32) void {
-        // Only servers send Retry (RFC 9000 §17.2.5). Before `mu`, because a
-        // Retry for no connection searches the whole connection table.
-        if (self.role == .Server) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         // Parse Retry header
         var i: usize = 5;
@@ -2811,7 +2810,8 @@ pub const Endpoint = struct {
     }
 
     /// The client connection whose Initial packets carried `retry_dcid` as
-    /// source connection ID. Caller holds `mu`.
+    /// source connection ID. A connection that this endpoint accepted never
+    /// matches: only servers send Retry (RFC 9000 §17.2.5). Caller holds `mu`.
     fn findRetryConnection(self: *Endpoint, peer: conn_mod.SockAddr, retry_dcid: []const u8) ?*conn_mod.Connection {
         const matches = struct {
             fn matches(candidate: *const conn_mod.Connection, dcid: []const u8) bool {
@@ -2828,8 +2828,13 @@ pub const Endpoint = struct {
                 if (matches(candidate, retry_dcid)) return candidate;
             }
         }
+        // A server may have opened connections too, but connectClient registers
+        // each under its ID. Anybody can send a Retry with an unknown ID, so
+        // that must not search the connections of all clients.
+        if (self.role == .Server) return null;
         // Fallback to same-peer candidates if an older or test-only path failed
         // to register the client's SCID key.
+        self.retry_conn_searches += 1;
         var it = self.conns.iterator();
         while (it.next()) |e| {
             if (e.key_ptr.peer_hash == ph and matches(e.value_ptr.*, retry_dcid)) return e.value_ptr.*;
@@ -2952,11 +2957,13 @@ pub const Endpoint = struct {
     }
 
     /// Whether a long header with the destination connection ID `dcid` cannot
-    /// belong to any connection of this endpoint. A server chooses IDs of 8
-    /// bytes, and so does a client for its first packet to it (RFC 9000 §7.2),
-    /// so an empty one is not worth a look at the connection table: that costs
-    /// `mu`, and a datagram has room for more than 100 such packets. A client
-    /// may have an empty ID of its own.
+    /// belong to any connection of this endpoint. A server never has an empty
+    /// ID: it chooses 8 bytes, or keeps the ID of its Retry. The connections
+    /// that it opens itself have 8 bytes too (createClientConnection), and the
+    /// ID that a client chooses for its first packet has at least 8 (RFC 9000
+    /// §7.2). So an empty one is not worth a look at the connection table: that
+    /// costs `mu`, and a datagram has room for more than 100 such packets. An
+    /// endpoint that is only a client may get an empty ID one day.
     fn isForNoConnection(self: *const Endpoint, dcid: []const u8) bool {
         return self.role == .Server and dcid.len == 0;
     }
