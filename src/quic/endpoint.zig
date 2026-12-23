@@ -1916,7 +1916,9 @@ pub const Endpoint = struct {
     /// Returns the matching Connection, or null if no entry routes. This is
     /// read-only and holds no mutex -- the caller is responsible for ensuring
     /// the connection table is stable (e.g., no concurrent connectClient /
-    /// accept during the lookup window). Benchmarks satisfy this implicitly
+    /// accept during the lookup window). The result is valid only until the
+    /// next poll on any thread, because a poll frees closed connections that
+    /// the application has not accepted. Benchmarks satisfy this implicitly
     /// by running single-threaded against a pre-populated endpoint.
     pub fn findConnectionByDcid(
         self: *Endpoint,
@@ -2579,7 +2581,11 @@ pub const Endpoint = struct {
     }
 
     /// appears in a plausible short-header QUIC at some reasonable offset.
+    /// Takes `mu`, so that no connection is freed during the search.
     fn handleIcmpPtb(self: *Endpoint, peer: conn_mod.SockAddr, quoted_udp_payload: []const u8, reported_mtu: u16) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
         const ph = hashSockaddr(&peer.storage, peer.len);
         var it = self.conns.iterator();
         while (it.next()) |e| {
@@ -2659,6 +2665,26 @@ pub const Endpoint = struct {
     fn clientSendInitialProbeWrapper(ctx: ?*anyopaque, conn: *conn_mod.Connection) anyerror!void {
         const self: *Endpoint = @ptrCast(@alignCast(ctx.?));
         return self.clientSendInitialProbe(conn);
+    }
+
+    /// Process a Version Negotiation packet with an RX reference to its
+    /// connection. Caller holds neither `mu` nor endpoint_rx_serial_mu.
+    fn processVersionNegotiationConcurrent(self: *Endpoint, rx_ctx: *incoming.RxContext, peer: conn_mod.SockAddr, bytes: []const u8) void {
+        const vn = packet.decodeVersionNegotiation(self.allocator, bytes) catch |err| {
+            logger.debugPrint("[ENDPOINT] Version Negotiation packet dropped: {s}\n", .{@errorName(err)});
+            return;
+        };
+        defer self.allocator.free(vn.versions);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const c = blk: {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const found = incoming.findVersionNegotiationConnection(&self.conns, peer, vn.dcid, vn.scid) orelse return;
+            if (!found.acquireEndpointRxRef()) return;
+            break :blk found;
+        };
+        defer c.releaseEndpointRxRef();
+        incoming.processVersionNegotiationResolved(rx_ctx, c, vn.versions);
     }
 
     // Helper: Process Retry packet (RFC 9000 §17.2.5, RFC 9001 §5.8)
@@ -2924,15 +2950,9 @@ pub const Endpoint = struct {
 
             // Short header: Process and consume entire remaining buffer
             if (!is_long) {
-                // Handle NAT rebinding detection
-                const lookup_result = lookup.findConnectionByDcid(&self.conns, norm_peer, remaining, null);
-                if (lookup_result.conn) |c| {
-                    if (lookup_result.nat_rebinding or !conn_mod.SockAddr.eq(&c.peer, &norm_peer)) {
-                        const peer_h = hashSockaddr(&norm_peer.storage, norm_peer.len);
-                        if (!self.onPathAddressChanged(c, norm_peer, peer_h, lookup_result.dcid_len)) break;
-                    }
-                }
-                incoming.processShortHeaderResolved(&rx_ctx, norm_peer, remaining, ecn_bits, rx_ctx.send_fn, lookup_result);
+                // Looks the connection up under `mu` and holds an RX reference:
+                // another poll worker may close and free it meanwhile.
+                _ = self.processShortHeaderDatagramConcurrent(norm_peer, remaining, ecn_bits);
                 break; // Short header packet consumes rest of datagram
             }
 
@@ -3008,7 +3028,7 @@ pub const Endpoint = struct {
             // Re-parse packet type from THIS packet's first byte (for coalesced packets)
 
             if (version == 0) {
-                incoming.processVersionNegotiation(&rx_ctx, norm_peer, packet_bytes);
+                self.processVersionNegotiationConcurrent(&rx_ctx, norm_peer, packet_bytes);
             } else if (packet_kind == .Initial) {
                 // Server-side version negotiation for unsupported versions.
                 // This is required by the interop simulator readiness probe

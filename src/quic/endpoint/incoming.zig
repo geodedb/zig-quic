@@ -296,32 +296,33 @@ pub fn processVersionNegotiation(
     // Decode Version Negotiation packet
     const vn = packet.decodeVersionNegotiation(aa, bytes) catch return;
 
-    // Look up connection by peer + DCID or SCID
+    const c = findVersionNegotiationConnection(ctx.conns, peer, vn.dcid, vn.scid) orelse return;
+    processVersionNegotiationResolved(ctx, c, vn.versions);
+}
+
+/// The connection that a Version Negotiation packet is for, by peer and
+/// destination or source connection ID. Caller holds Endpoint.mu.
+pub fn findVersionNegotiationConnection(conns: *const std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection), peer: conn_mod.SockAddr, dcid: []const u8, scid: []const u8) ?*conn_mod.Connection {
     const ph = hashSockaddr(&peer.storage, peer.len);
-    var found: ?*conn_mod.Connection = null;
-    const k1 = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(vn.dcid) };
-    const k2 = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(vn.scid) };
+    return conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(dcid) }) orelse
+        conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(scid) });
+}
 
-    if (ctx.conns.getPtr(k1)) |e| {
-        found = e.*;
-    } else if (ctx.conns.getPtr(k2)) |e2| {
-        found = e2.*;
-    }
-
-    const c = found orelse return;
-
+/// Steps 3 to 5 of processVersionNegotiation. Caller holds an RX reference to
+/// `c`, and neither Endpoint.mu nor endpoint_rx_serial_mu.
+pub fn processVersionNegotiationResolved(ctx: *RxContext, c: *conn_mod.Connection, versions: []const u32) void {
     // Check if VN is enabled in config
     if (!ctx.cfg.compatible_vn) return; // Ignore VN when disabled
 
     // Validate VN packet per RFC 9000 §6.2.1
-    if (!packet.shouldAcceptVersionNegotiation(c.initial_version, vn.versions)) return;
+    if (!packet.shouldAcceptVersionNegotiation(c.initial_version, versions)) return;
 
     // Select compatible version (prefer v2 over v1 if both offered)
     var chosen: u32 = 0;
     var i_sel: usize = 0;
     // First check if v2 is available
-    while (i_sel < vn.versions.len) : (i_sel += 1) {
-        if (vn.versions[i_sel] == packet.QUIC_V2) {
+    while (i_sel < versions.len) : (i_sel += 1) {
+        if (versions[i_sel] == packet.QUIC_V2) {
             chosen = packet.QUIC_V2;
             break;
         }
@@ -329,8 +330,8 @@ pub fn processVersionNegotiation(
     // If v2 not found, check for v1
     if (chosen == 0) {
         i_sel = 0;
-        while (i_sel < vn.versions.len) : (i_sel += 1) {
-            if (vn.versions[i_sel] == packet.QUIC_V1) {
+        while (i_sel < versions.len) : (i_sel += 1) {
+            if (versions[i_sel] == packet.QUIC_V1) {
                 chosen = packet.QUIC_V1;
                 break;
             }

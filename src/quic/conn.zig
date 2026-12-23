@@ -1696,15 +1696,22 @@ pub const Connection = struct {
         self.crypto_order = .init(if (self.role == .Client) .client else .server);
     }
 
+    /// Pin the connection for a poll worker; false once a destroy has started.
+    /// The caller knows from a lock that it is alive: Endpoint.mu, or the lock
+    /// of a route cache slot or side set that holds it.
+    ///
+    /// Destroying is the reverse: set `endpoint_destroying`, then read the
+    /// refs. Both sides are sequentially consistent, so at least one sees the
+    /// other. With acquire and release alone, both could miss it.
     pub fn acquireEndpointRxRef(self: *Connection) bool {
         while (true) {
             if (self.endpoint_destroying.load(.acquire)) return false;
             const refs = self.endpoint_rx_refs.load(.acquire);
             if (refs == std.math.maxInt(u32)) return false;
-            if (self.endpoint_rx_refs.cmpxchgWeak(refs, refs + 1, .acq_rel, .acquire)) |_| {
+            if (self.endpoint_rx_refs.cmpxchgWeak(refs, refs + 1, .seq_cst, .acquire)) |_| {
                 continue;
             }
-            if (self.endpoint_destroying.load(.acquire)) {
+            if (self.endpoint_destroying.load(.seq_cst)) {
                 self.releaseEndpointRxRef();
                 return false;
             }
@@ -1735,7 +1742,7 @@ pub const Connection = struct {
     /// Refuse new endpoint RX refs from now on. Non-blocking; safe under
     /// `Endpoint.mu`.
     pub fn markEndpointDestroying(self: *Connection) void {
-        self.endpoint_destroying.store(true, .release);
+        self.endpoint_destroying.store(true, .seq_cst);
     }
 
     /// How long `lockForSend` defers to a waiting endpoint thread: at most
@@ -1787,7 +1794,7 @@ pub const Connection = struct {
 
     /// True while at least one poll worker still pins this connection.
     pub fn hasEndpointRxRefs(self: *const Connection) bool {
-        return self.endpoint_rx_refs.load(.acquire) != 0;
+        return self.endpoint_rx_refs.load(.seq_cst) != 0;
     }
 
     /// Block until no poll worker pins this connection. Call only after
@@ -1796,7 +1803,7 @@ pub const Connection = struct {
     pub fn waitEndpointRxRefsDrained(self: *Connection) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         while (true) {
-            const refs = self.endpoint_rx_refs.load(.acquire);
+            const refs = self.endpoint_rx_refs.load(.seq_cst);
             if (refs == 0) return;
             const timeout: std.Io.Timeout = .{ .duration = .{
                 .raw = std.Io.Duration.fromNanoseconds(10 * std.time.ns_per_ms),

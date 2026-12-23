@@ -9,6 +9,7 @@
 const std = @import("std");
 const testing = std.testing;
 const support = @import("peer_auth_support.zig");
+const packet = @import("quic_packet");
 
 const a = testing.allocator;
 const Endpoint = support.api.QuicEndpoint;
@@ -181,4 +182,211 @@ test "a closed connection that the application holds, or can still accept, stays
         support.api.destroy(&server, conn);
         try testing.expectEqual(@as(usize, 0), server.retired.items.len);
     }
+}
+
+// Several poll workers. The endpoint frees connections itself, so a worker
+// must hold an RX reference from the lookup until it is done with one.
+
+fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+/// How long a wrong order of events gets to show up.
+const observe_ms: i64 = 300;
+
+fn waitFor(context: anytype, comptime done: fn (@TypeOf(context)) bool) bool {
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline) {
+        if (done(context)) return true;
+        std.Io.sleep(io(), .fromMilliseconds(1), .awake) catch return false;
+    }
+    return false;
+}
+
+/// A 0-RTT packet, which the endpoint skips, and a short header packet for the
+/// same connection ID. Neither needs valid packet protection.
+fn appendCoalesced(out: *std.ArrayList(u8), dcid: []const u8) !void {
+    try out.appendSlice(a, &.{ 0xd0, 0, 0, 0, 1, @intCast(dcid.len) });
+    try out.appendSlice(a, dcid);
+    try out.appendSlice(a, &([_]u8{ 0, 20 } ++ .{0} ** 20)); // no SCID, length 20
+    try out.append(a, 0x40);
+    try out.appendSlice(a, dcid);
+    try out.appendNTimes(a, 0, 30);
+}
+
+/// One thread that delivers a datagram, one that polls, and their order.
+const Workers = struct {
+    ep: *Endpoint,
+    conn: *Connection,
+    datagram: []const u8,
+    finished: std.atomic.Value(u32) = .init(0),
+    delivered_at: std.atomic.Value(u32) = .init(0),
+    polled_at: std.atomic.Value(u32) = .init(0),
+
+    fn deliver(self: *Workers) void {
+        self.ep.testInject(self.conn.peer, self.datagram);
+        self.delivered_at.store(self.finished.fetchAdd(1, .acq_rel) + 1, .release);
+    }
+
+    fn poll(self: *Workers) void {
+        _ = self.ep.pollWithStats(0) catch |err| std.debug.panic("poll: {}", .{err});
+        self.polled_at.store(self.finished.fetchAdd(1, .acq_rel) + 1, .release);
+    }
+
+    fn pinned(self: *Workers) bool {
+        return self.conn.hasEndpointRxRefs();
+    }
+};
+
+test "a connection stays valid while another worker processes a coalesced packet for it" {
+    try support.skipUnsupported();
+    var setup: Setup = undefined;
+    try setup.init(false);
+    defer setup.deinit();
+    var server = try Endpoint.init(a, "127.0.0.1:0", &setup.server_config);
+    defer server.deinit();
+    var client = try Endpoint.init(a, "127.0.0.1:0", &setup.client_config);
+    defer client.deinit();
+    _ = try connect(&client, &server);
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and server.conns.count() == 0) try pollBoth(&client, &server);
+    var it = server.conns.valueIterator();
+    const conn = (it.next() orelse return error.NoConnection).*;
+
+    var datagram: std.ArrayList(u8) = .empty;
+    defer datagram.deinit(a);
+    try appendCoalesced(&datagram, conn.our_scid.bytes[0..conn.our_scid.len]);
+    var workers = Workers{ .ep = &server, .conn = conn, .datagram = datagram.items };
+    // The receiver waits for this mutex once it has found the connection.
+    conn.endpoint_rx_serial_mu.lockUncancelable(io());
+    const receiver = std.Thread.spawn(.{}, Workers.deliver, .{&workers}) catch |err| {
+        conn.endpoint_rx_serial_mu.unlock(io());
+        return err;
+    };
+    if (!waitFor(&workers, Workers.pinned)) {
+        conn.endpoint_rx_serial_mu.unlock(io());
+        receiver.join();
+        return error.ConnectionUsedWithoutReference;
+    }
+    conn.lockForEndpoint();
+    conn.markClosed();
+    conn.mu.unlock(io());
+    const poller = std.Thread.spawn(.{}, Workers.poll, .{&workers}) catch |err| {
+        conn.endpoint_rx_serial_mu.unlock(io());
+        receiver.join();
+        return err;
+    };
+    try std.Io.sleep(io(), .fromMilliseconds(observe_ms), .awake);
+    // The mutex is part of the connection: if it is gone, so is the way back.
+    if (workers.polled_at.load(.acquire) != 0) std.debug.panic("the connection was freed while a worker used it", .{});
+    conn.endpoint_rx_serial_mu.unlock(io());
+    receiver.join();
+    poller.join();
+    try testing.expect(workers.delivered_at.load(.acquire) != 0);
+    // The poll ends only after the reference is gone, and has then freed it.
+    try testing.expectEqual(@as(usize, 0), server.retired.items.len);
+    try testing.expectEqual(@as(u32, 0), server.conns.count());
+}
+
+test "a connection stays valid while a worker processes Version Negotiation for it" {
+    try support.skipUnsupported();
+    var setup: Setup = undefined;
+    try setup.init(false);
+    defer setup.deinit();
+    setup.client_config.compatible_vn = true;
+    var server = try Endpoint.init(a, "127.0.0.1:0", &setup.server_config);
+    defer server.deinit();
+    var client = try Endpoint.init(a, "127.0.0.1:0", &setup.client_config);
+    defer client.deinit();
+    const conn = try connect(&client, &server);
+
+    const scid = conn.our_scid.bytes[0..conn.our_scid.len];
+    const datagram = try packet.encodeVersionNegotiation(a, scid, &.{}, &.{packet.QUIC_V2});
+    defer a.free(datagram);
+    var workers = Workers{ .ep = &client, .conn = conn, .datagram = datagram };
+    conn.endpoint_rx_serial_mu.lockUncancelable(io());
+    const receiver = std.Thread.spawn(.{}, Workers.deliver, .{&workers}) catch |err| {
+        conn.endpoint_rx_serial_mu.unlock(io());
+        return err;
+    };
+    const pinned = waitFor(&workers, Workers.pinned);
+    conn.endpoint_rx_serial_mu.unlock(io());
+    receiver.join();
+    if (!pinned) return error.ConnectionUsedWithoutReference;
+    try testing.expectEqual(packet.QUIC_V2, conn.version);
+    try testing.expect(!conn.hasEndpointRxRefs());
+}
+
+/// Poll workers for one endpoint, until told to stop.
+const Pool = struct {
+    ep: *Endpoint,
+    stop: std.atomic.Value(bool) = .init(false),
+    threads: [4]std.Thread = undefined,
+    started: usize = 0,
+
+    fn start(self: *Pool) !void {
+        errdefer self.finish();
+        for (&self.threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, run, .{self});
+            self.started += 1;
+        }
+    }
+
+    fn run(self: *Pool) void {
+        while (!self.stop.load(.acquire)) {
+            _ = self.ep.pollWithStats(1) catch |err| std.debug.panic("poll: {}", .{err});
+        }
+    }
+
+    fn finish(self: *Pool) void {
+        self.stop.store(true, .release);
+        for (self.threads[0..self.started]) |thread| thread.join();
+        self.started = 0;
+    }
+
+    fn isEmpty(self: *Pool) bool {
+        self.ep.mu.lockUncancelable(io());
+        defer self.ep.mu.unlock(io());
+        return self.ep.conns.count() == 0 and self.ep.retired.items.len == 0;
+    }
+};
+
+const stress_connections = 16;
+/// Coalesced datagrams on each side of the packet that ends the connection.
+const stress_datagrams = 32;
+
+test "several workers free failed connections while coalesced packets arrive for them" {
+    try support.skipUnsupported();
+    var setup: Setup = undefined;
+    try setup.init(false);
+    defer setup.deinit();
+    var server = try Endpoint.init(a, "127.0.0.1:0", &setup.server_config);
+    defer server.deinit();
+    var pool = Pool{ .ep = &server };
+    try pool.start();
+    defer pool.finish();
+    for (0..stress_connections) |_| {
+        var client = try Endpoint.init(a, "127.0.0.1:0", &setup.client_config);
+        defer client.deinit();
+        var fault: support.SendFault = undefined;
+        fault.install(&client, 0);
+        defer fault.remove();
+        fault.hold_handshake = true;
+        const conn = try connect(&client, &server);
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (support.nowMs() < deadline and conn.hs_rx_keys == null) _ = try client.pollWithStats(1);
+        try testing.expect(conn.hs_rx_keys != null);
+
+        var coalesced: std.ArrayList(u8) = .empty;
+        defer coalesced.deinit(a);
+        try appendCoalesced(&coalesced, conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len]);
+        var last: std.ArrayList(u8) = .empty;
+        defer last.deinit(a);
+        try support.appendHandshakePacket(&last, conn, Ending.bad_finished.handshakeFrames().?);
+        for (0..2 * stress_datagrams + 1) |i| {
+            const bytes = if (i == stress_datagrams) last.items else coalesced.items;
+            _ = try fault.inner.send(conn.peer, bytes);
+        }
+    }
+    try testing.expect(waitFor(&pool, Pool.isEmpty));
 }
