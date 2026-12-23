@@ -388,3 +388,80 @@ test "many Initial packets in one datagram draw one ACK" {
     // The whole datagram counts as received, once.
     try testing.expectEqual(counted + to_server.items.len, s.bytes_rx_unvalidated);
 }
+
+/// A long header packet of 17 bytes with nothing in it.
+fn appendEmptyPacket(out: *std.ArrayList(u8), first: u8, version: u32, dcid: u64) !void {
+    var bytes: [17]u8 = @splat(0);
+    bytes[0] = first;
+    std.mem.writeInt(u32, bytes[1..5], version, .big);
+    bytes[5] = 8;
+    std.mem.writeInt(u64, bytes[6..14], dcid, .big);
+    // No source connection ID, no token, Length 0.
+    try out.appendSlice(a, &bytes);
+}
+
+/// A server alone, for datagrams that belong to no connection.
+const Lone = struct {
+    ep: Endpoint,
+    meter: Meter,
+
+    fn start(self: *Lone, enable_retry: bool) !void {
+        const cfg: support.api.QuicConfig = .{ .alpn = &support.alpn, .exempt_localhost = false, .enable_retry = enable_retry, .inline_server_cert_der = &.{0} };
+        self.ep = try Endpoint.init(a, "127.0.0.1:0", &cfg);
+        self.meter.drop = null;
+        self.meter.install(&self.ep);
+    }
+
+    fn stop(self: *Lone) void {
+        self.ep.transport = self.meter.inner;
+        self.ep.deinit();
+    }
+
+    fn inject(self: *Lone, datagram: []const u8) void {
+        self.meter.arrived(datagram);
+        self.ep.testInject(SockAddr.ipv4(127, 0, 0, 1, 9), datagram);
+    }
+};
+
+test "a datagram draws at most one stateless reply" {
+    const unknown_version = 0x0a0a0a0a;
+    for ([_]u32{ packet.QUIC_V1, unknown_version }) |version| for ([_]bool{ false, true }) |same_id| {
+        errdefer std.debug.print("version {x}, one connection ID: {}\n", .{ version, same_id });
+        var s: Lone = undefined;
+        try s.start(true);
+        defer s.stop();
+        var datagram: std.ArrayList(u8) = .empty;
+        defer datagram.deinit(a);
+        for (0..71) |i| try appendEmptyPacket(&datagram, 0xc0, version, if (same_id) 1 else i);
+        try testing.expectEqual(@as(usize, 1207), datagram.items.len);
+        s.inject(datagram.items);
+        try testing.expectEqual(@as(usize, 1), s.meter.datagrams);
+        try testing.expectEqual(@as(usize, 0), s.meter.excess);
+        try testing.expectEqual(@as(usize, 0), s.ep.conns.count());
+    };
+}
+
+test "an Initial packet in a small datagram draws no Retry behind another packet" {
+    var s: Lone = undefined;
+    try s.start(true);
+    defer s.stop();
+    var datagram: std.ArrayList(u8) = .empty;
+    defer datagram.deinit(a);
+    try appendEmptyPacket(&datagram, 0xe0, packet.QUIC_V1, 1);
+    _ = datagram.pop(); // a Handshake packet has no token length
+    try appendEmptyPacket(&datagram, 0xc0, packet.QUIC_V1, 1);
+    s.inject(datagram.items);
+    try testing.expectEqual(@as(usize, 0), s.meter.datagrams);
+}
+
+test "packets for another connection ID than the first in the datagram are ignored" {
+    var s: Lone = undefined;
+    try s.start(false);
+    defer s.stop();
+    var datagram: std.ArrayList(u8) = .empty;
+    defer datagram.deinit(a);
+    for (0..71) |i| try appendEmptyPacket(&datagram, 0xc0, packet.QUIC_V1, i);
+    s.inject(datagram.items);
+    // One connection has two entries.
+    try testing.expectEqual(@as(usize, 2), s.ep.conns.count());
+}

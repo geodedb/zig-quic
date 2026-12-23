@@ -1229,16 +1229,17 @@ pub const Endpoint = struct {
     }
 
     // CANARY: REQ=REQ-QUIC-HC-065; FEATURE="QUIC High-Concurrency Requests"; ASPECT=InitialAdmissionLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
-    fn processInitialDatagramConcurrent(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32, more_initials: bool, datagram_credit: ?*usize) void {
-        if (bytes.len == 0 or (bytes[0] & 0x80) == 0) return;
+    /// Returns whether the packet drew a Retry.
+    fn processInitialDatagramConcurrent(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32, more_initials: bool, datagram_credit: ?*usize) bool {
+        if (bytes.len == 0 or (bytes[0] & 0x80) == 0) return false;
 
         const norm_peer = normalizeAddr(&peer.storage, peer.len);
-        const header = incoming.parseInitialHeader(bytes) catch return;
+        const header = incoming.parseInitialHeader(bytes) catch return false;
         var token_offset = header.offset;
-        const tok_len_dec = varint.decode(bytes[token_offset..]) catch return;
+        const tok_len_dec = varint.decode(bytes[token_offset..]) catch return false;
         token_offset += tok_len_dec.n;
         const tok_len_usize = @as(usize, @intCast(@min(tok_len_dec.value, bytes.len - token_offset)));
-        if (token_offset + tok_len_usize > bytes.len) return;
+        if (token_offset + tok_len_usize > bytes.len) return false;
         const token_bytes = bytes[token_offset .. token_offset + tok_len_usize];
 
         const previous_io_endpoint = current_io_endpoint;
@@ -1300,10 +1301,10 @@ pub const Endpoint = struct {
             const prepared = incoming.prepareInitialConnection(&rx_ctx, norm_peer, header, token_bytes, version);
             switch (prepared) {
                 .ready => |c| {
-                    if (!c.acquireEndpointRxRef()) return;
+                    if (!c.acquireEndpointRxRef()) return false;
                     break :blk c;
                 },
-                .consumed => return,
+                .consumed => return rx_ctx.retry_sent,
             }
         };
         defer conn.releaseEndpointRxRef();
@@ -1312,6 +1313,7 @@ pub const Endpoint = struct {
         defer conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
         incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn);
+        return rx_ctx.retry_sent;
     }
 
     // CANARY: REQ=REQ-QUIC-HC-066; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -2188,7 +2190,7 @@ pub const Endpoint = struct {
                             (longHeaderPacketLength(datagram, long_version) orelse 0) == datagram.len)
                         {
                             const initial_start_ns = nowNsMonotonic();
-                            self.processInitialDatagramConcurrent(slot.peer, datagram, long_version, false, null);
+                            _ = self.processInitialDatagramConcurrent(slot.peer, datagram, long_version, false, null);
                             stats.recv_initial_ns += elapsedNsSince(initial_start_ns);
                         } else if (long_kind == .Handshake and
                             (long_version == packet.QUIC_V1 or long_version == packet.QUIC_V2) and
@@ -2765,6 +2767,11 @@ pub const Endpoint = struct {
         };
     }
 
+    fn longHeaderDcid(bytes: []const u8) ?[]const u8 {
+        if (bytes.len < 6 or bytes.len < 6 + @as(usize, bytes[5])) return null;
+        return bytes[6..][0..bytes[5]];
+    }
+
     /// Whether the packet of `packet_len` bytes at the start of `rest` is
     /// followed by a well-formed Initial packet for the same connection.
     fn followedByInitial(rest: []const u8, packet_len: usize, version: u32) bool {
@@ -2786,24 +2793,14 @@ pub const Endpoint = struct {
         // probe path (a bounded, non-amplifying VN reply) is unaffected, and
         // exempt loopback when cfg.exempt_localhost is set — mirroring the
         // anti-amplification localhost exemption (overAmplification/isLocalhost).
-        if (self.role == .Server and bytes.len < 1200 and bytes.len > 0 and (bytes[0] & 0x80) != 0) {
-            const localhost_exempt = self.cfg.exempt_localhost and isLoopbackAddr(norm_peer);
-            if (!localhost_exempt) {
-                if (parseLongHeaderVersion(bytes)) |ver| {
-                    if ((ver == packet.QUIC_V1 or ver == packet.QUIC_V2) and
-                        packet.longHeaderPacketType(ver, bytes[0]) == .Initial)
-                    {
-                        logger.debugPrint("RFC 9000 §14.1: discarding Initial in undersized datagram ({d} < 1200 bytes)\n", .{bytes.len});
-                        return;
-                    }
-                }
-            }
-        }
+        const too_small_for_initial = self.role == .Server and bytes.len < 1200 and
+            !(self.cfg.exempt_localhost and isLoopbackAddr(norm_peer));
 
         // Process all packets in the datagram (may be coalesced)
         // RFC 9000 §12.2: "Senders can coalesce multiple QUIC packets into one UDP datagram"
         var remaining = bytes;
         var datagram_credit = bytes.len;
+        var first_dcid: ?[]const u8 = null;
 
         // Temporarily set global endpoint pointer for callbacks
         const previous_io_endpoint = current_io_endpoint;
@@ -2868,6 +2865,7 @@ pub const Endpoint = struct {
 
             // Short header: Process and consume entire remaining buffer
             if (!is_long) {
+                if (first_dcid) |dcid| if (!std.mem.startsWith(u8, remaining[1..], dcid)) break;
                 // Handle NAT rebinding detection
                 const lookup_result = lookup.findConnectionByDcid(&self.conns, norm_peer, remaining, null);
                 if (lookup_result.conn) |c| {
@@ -2939,6 +2937,16 @@ pub const Endpoint = struct {
             // Extract just this packet
             const packet_bytes = remaining[0..packet_len];
 
+            // RFC 9000 §12.2: ignore a packet whose destination connection ID
+            // differs from that of the first packet in the datagram.
+            const packet_dcid = longHeaderDcid(packet_bytes) orelse break;
+            if (first_dcid) |first_id| {
+                if (!std.mem.eql(u8, first_id, packet_dcid)) {
+                    remaining = remaining[packet_len..];
+                    continue;
+                }
+            } else first_dcid = packet_dcid;
+
             // Debug: log packet extraction
             const packet_ty = (packet_bytes[0] >> 4) & 0x03;
             const packet_kind = packet.longHeaderPacketType(version, packet_bytes[0]);
@@ -2984,7 +2992,12 @@ pub const Endpoint = struct {
                             logger.debugPrint("[ENDPOINT] VN send failed: {s}\n", .{@errorName(err)});
                         };
                     } else |_| {}
+                    break; // one stateless reply for a datagram
                 } else {
+                    if (too_small_for_initial) {
+                        logger.debugPrint("RFC 9000 §14.1: discarding Initial in undersized datagram ({d} < 1200 bytes)\n", .{bytes.len});
+                        return;
+                    }
                     // CANARY: REQ=REQ-QUIC-HC-168; FEATURE="High-Concurrency Handshake"; ASPECT=GenericLongHeaderTlsSerialization; STATUS=TESTED; TEST=generic_long_header_dispatch_uses_serialized_tls_wrappers; OWNER=transport; UPDATED=2026-05-29
                     //
                     // `processIncomingDatagram` handles coalesced packets and
@@ -2996,7 +3009,8 @@ pub const Endpoint = struct {
                     // per-connection RX serializer. Calling incoming.* directly
                     // here reopened the pollCrypto ArrayList ownership race for
                     // coalesced Initial/Handshake datagrams.
-                    self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version, followedByInitial(remaining, packet_len, version), &datagram_credit);
+                    const retry_sent = self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version, followedByInitial(remaining, packet_len, version), &datagram_credit);
+                    if (retry_sent) break; // RFC 9000 §17.2.5.1: one for a datagram
                 }
             } else if (packet_kind == .Retry) {
                 self.processRetryPacket(norm_peer, packet_bytes, version);

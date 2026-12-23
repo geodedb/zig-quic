@@ -40,6 +40,8 @@ pub const RxContext = struct {
     /// of a datagram counts as received (RFC 9000 §8.1). null: the packet is
     /// the whole datagram.
     datagram_credit: ?*usize = null,
+    /// Set when this packet drew a Retry.
+    retry_sent: bool = false,
     /// Protects `conns`. Set when the caller does not hold it.
     endpoint_mu: ?*std.Io.Mutex = null,
     generated_token_secret: *const [32]u8 = undefined,

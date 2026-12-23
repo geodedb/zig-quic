@@ -494,6 +494,7 @@ pub fn prepareInitialConnection(
             ) catch return .consumed;
             defer ctx.allocator.free(retry_bytes);
 
+            ctx.retry_sent = true;
             _ = ctx.send_fn(peer, retry_bytes) catch |err| {
                 logger.debugPrint("[INCOMING] stateless Retry send failed: {s}\n", .{@errorName(err)});
             };
@@ -760,6 +761,7 @@ pub fn processInitialResolved(
 
         // Send Retry packet -- fire-and-forget: UDP send failures are
         // non-fatal; the client will retransmit its Initial.
+        ctx.retry_sent = true;
         _ = ctx.send_fn(peer, retry_bytes) catch |err| {
             logger.debugPrint("[INCOMING] Retry send failed: {s}\n", .{@errorName(err)});
         };
