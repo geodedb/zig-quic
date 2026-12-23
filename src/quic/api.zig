@@ -274,7 +274,7 @@ pub fn handshakeDoneSeen(conn: *Connection) bool {
 /// and verified the peer's Finished message. This is distinct from handshake
 /// confirmation (§4.1.2) which additionally requires key confirmation.
 pub fn handshakeComplete(conn: *Connection) bool {
-    return conn.peer_finished_verified;
+    return @atomicLoad(bool, &conn.peer_finished_verified, .acquire);
 }
 
 /// Determine if 1-RTT keys are confirmed per QUIC handshake rules.

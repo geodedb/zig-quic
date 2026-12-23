@@ -168,7 +168,7 @@ fn idleTimeoutNs(c: *const conn_mod.Connection, idle_timeout_ms: u64) u64 {
 pub fn expiryOf(c: *const conn_mod.Connection, limits: Limits, pto_ns: u64, now_ns: i64) Expiry {
     const ms = std.time.ns_per_ms;
     const t = &c.idle;
-    const established = c.peer_finished_verified;
+    const established = @atomicLoad(bool, &c.peer_finished_verified, .acquire);
     if (!established and limits.handshake_timeout_ms != 0 and
         idle_mod.exceeded(t.created_ns, now_ns, limits.handshake_timeout_ms *| ms)) return .handshake_timeout;
     if (established and shouldReapIdleConnection(t.last_rx_ns.load(.monotonic), now_ns, limits.dead_conn_reap_ms)) return .dead_peer;

@@ -210,3 +210,65 @@ test "waitForHandshake reports a closed connection without waiting" {
     try testing.expect(client.quic_connection.?.closed);
     try testing.expectError(error.HandshakeFailed, client.waitForHandshake(3));
 }
+
+/// Has no memory for a copy of the ALPN until the handshake is complete, and
+/// notes if one is made after that.
+const NoAlpnCopy = struct {
+    conn: *Connection,
+    refused: usize = 0,
+    late: usize = 0,
+
+    // No other allocation has this length.
+    const alpn = "a-protocol-of-its-own-length-41-bytes-xyz";
+
+    fn allocator(self: *NoAlpnCopy) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *NoAlpnCopy = @ptrCast(@alignCast(ctx));
+        if (len == alpn.len and alignment == .@"1") {
+            if (!support.api.handshakeComplete(self.conn)) {
+                self.refused += 1;
+                return null;
+            }
+            self.late += 1;
+        }
+        return testing.allocator.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        return testing.allocator.rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(memory, alignment, ra);
+    }
+};
+
+test "the negotiated protocol does not change once the handshake is complete" {
+    try support.skipUnsupported();
+    const id = try Identity.create();
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    var pair = mutualPair(&id, &anchors, false);
+    pair.server_cfg.alpn = &.{NoAlpnCopy.alpn};
+    pair.client_cfg.alpn = &.{NoAlpnCopy.alpn};
+    try pair.start();
+    defer pair.stop();
+
+    const original = pair.conn.allocator;
+    var memory: NoAlpnCopy = .{ .conn = pair.conn };
+    var allocator = memory.allocator();
+    pair.conn.allocator = &allocator;
+    defer pair.conn.allocator = original;
+
+    try finish(&pair);
+    try testing.expect(memory.refused > 0);
+    try testing.expectEqual(@as(usize, 0), memory.late);
+    try testing.expectEqualStrings(NoAlpnCopy.alpn, support.api.getNegotiatedAlpn(pair.conn).?);
+}

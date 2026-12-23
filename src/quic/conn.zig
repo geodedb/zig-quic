@@ -668,8 +668,9 @@ pub const Connection = struct {
     // Temporary demo flag: whether server auto-echo response on stream 0 was sent
     app_echo_sent: bool = false,
     /// Tracks when the TLS engine has verified the peer's Finished, enabling short-header traffic.
-    /// Set under `mu`, after the 1-RTT keys and peer_leaf_cert. Another thread
-    /// that sees it under `mu` sees those too; without `mu` it may not.
+    /// Set under `mu` with a release store, after the 1-RTT keys and
+    /// peer_leaf_cert. Another thread that sees it under `mu`, or with an
+    /// acquire load, also sees what was written before it.
     peer_finished_verified: bool = false,
     server_hello_sent: bool = false,
     /// Track whether we've sent at least one Handshake packet (for key drop timing)

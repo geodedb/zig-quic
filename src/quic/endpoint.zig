@@ -2916,7 +2916,7 @@ pub const Endpoint = struct {
         c.app_rx_secret = null;
         c.app_tx_secret = null;
         c.tls_inbox.clearRetainingCapacity();
-        c.peer_finished_verified = false;
+        @atomicStore(bool, &c.peer_finished_verified, false, .release);
 
         c.resetCryptoRecovery();
         if (c.crypto_retx_initial) |old| c.allocator.free(old);

@@ -377,3 +377,68 @@ test "threads ask for the peer certificate while the handshake completes" {
         try testing.expect(!client.failed.load(.acquire) and !server.failed.load(.acquire));
     }
 }
+
+/// Asks whether the handshake is complete, and then at once for the values
+/// that it negotiated.
+const CompletionWatcher = struct {
+    conn: *api.Connection,
+    done: Flag = .init(false),
+    seen: Flag = .init(false),
+    /// A value was missing or changed after the handshake was complete.
+    wrong: Flag = .init(false),
+
+    fn run(self: *CompletionWatcher) void {
+        var params: ?[]const u8 = null;
+        while (!self.done.load(.acquire)) : (pause(20)) {
+            _ = api.isHandshakeConfirmed(self.conn);
+            if (!api.handshakeComplete(self.conn)) {
+                if (params != null) self.wrong.store(true, .release);
+                continue;
+            }
+            const alpn = api.getNegotiatedAlpn(self.conn) orelse "";
+            const now = api.getPeerTransportParams(self.conn) orelse "";
+            const before = params orelse now;
+            if (!std.mem.eql(u8, alpn, test_alpn[0]) or now.len == 0 or now.ptr != before.ptr or !std.mem.eql(u8, now, before))
+                self.wrong.store(true, .release);
+            params = now;
+            self.seen.store(true, .release);
+        }
+    }
+
+    fn wait(self: *CompletionWatcher) !void {
+        const deadline = nowMs() + patience_ms;
+        while (!self.seen.load(.acquire)) {
+            if (nowMs() > deadline) return error.HandshakeTimeout;
+            pause(1_000);
+        }
+    }
+};
+
+test "threads read the negotiated values as soon as the handshake is complete" {
+    for (0..births) |_| {
+        var server: Side = .{ .config = serverConfig() };
+        try server.start();
+        defer server.stop();
+        var client: Side = .{ .config = clientConfig() };
+        try client.start();
+        defer client.stop();
+
+        const cc = try connectTo(&client, &server);
+        var c_watcher: CompletionWatcher = .{ .conn = cc };
+        const c_thread = try std.Thread.spawn(.{}, CompletionWatcher.run, .{&c_watcher});
+        defer c_thread.join();
+        defer c_watcher.done.store(true, .release);
+        const sc = api.waitForAccepted(&server.ep, patience_ms) orelse return error.NotAccepted;
+        var s_watcher: CompletionWatcher = .{ .conn = sc };
+        const s_thread = try std.Thread.spawn(.{}, CompletionWatcher.run, .{&s_watcher});
+        defer s_thread.join();
+        defer s_watcher.done.store(true, .release);
+
+        try c_watcher.wait();
+        try s_watcher.wait();
+        try waitConfirmed(cc);
+        try waitConfirmed(sc);
+        try testing.expect(!c_watcher.wrong.load(.acquire) and !s_watcher.wrong.load(.acquire));
+        try testing.expect(!client.failed.load(.acquire) and !server.failed.load(.acquire));
+    }
+}

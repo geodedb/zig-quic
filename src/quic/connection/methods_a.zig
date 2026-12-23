@@ -199,7 +199,7 @@ pub fn bind(comptime Connection: type) type {
 
         /// Returns true once the TLS stack has verified the peer's Finished and 1-RTT TX keys are ready.
         pub fn hasConfirmedAppTxKeys(self: *const Connection) bool {
-            return self.peer_finished_verified and self.app_tx_keys != null;
+            return @atomicLoad(bool, &self.peer_finished_verified, .acquire) and self.app_tx_keys != null;
         }
 
         /// Send the server HANDSHAKE_DONE control packet.
@@ -816,7 +816,9 @@ pub fn bind(comptime Connection: type) type {
 
             // Store negotiated ALPN (ALPN validation removed - was incorrectly revoking peer_finished_verified)
             // Note: Applications should validate ALPN after handshake completion if needed
-            if (tls_ctx.negotiatedAlpn()) |a| {
+            // Once the handshake is complete, other threads may read the value. If there
+            // was no memory for the copy until then, getNegotiatedAlpn uses the one of TLS.
+            if (!self.peer_finished_verified) if (tls_ctx.negotiatedAlpn()) |a| {
                 storeNegotiatedAlpn(self, a) catch |err| {
                     logger.err("storeNegotiatedAlpn failed (OOM): {s}", .{@errorName(err)});
                 };
@@ -824,7 +826,7 @@ pub fn bind(comptime Connection: type) type {
                 // The peer's Finished message was cryptographically verified by TLS
                 // If ALPN validation is needed, it should be done at application level
                 // and result in connection closure, not silent handshake stall
-            }
+            };
         }
 
         /// Feed buffered CRYPTO data that has become contiguous.

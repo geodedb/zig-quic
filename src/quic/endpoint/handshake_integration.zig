@@ -485,11 +485,12 @@ fn onPeerFinished(ctx: *tls13.Context) !void {
 
     // Mark that peer's Finished has been verified. Application threads may
     // send from now on: they look at this under Connection.mu, and must then
-    // see the keys that installApplicationKeys stored.
+    // see the keys that installApplicationKeys stored. Release: handshakeComplete
+    // and others look at it without the mutex.
     {
         conn.lockForEndpoint();
         defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        conn.peer_finished_verified = true;
+        @atomicStore(bool, &conn.peer_finished_verified, true, .release);
     }
     conn.releaseHalfOpenSlot();
     // The error of a packet that was dropped on the way here did not end the
