@@ -393,11 +393,16 @@ test "reset_stream rx below buffered data is FINAL_SIZE_ERROR; a consistent rese
     var c = makeConn(&A);
     defer c.deinit();
 
-    // Ensure stream 0 RX exists; insert out-of-order segment first so it stays buffered.
+    // The application knows the stream, so a reset does not release it.
+    var first: [1]u8 = undefined;
+    try c.pushStreamFrame(0, 0, "A", false);
+    try std.testing.expectEqual(@as(usize, 1), try c.readStream(0, &first));
+
+    // An out-of-order segment stays buffered.
     const seg = try A.alloc(u8, 4);
     defer A.free(seg);
     @memset(seg, 'X');
-    try c.pushStreamFrame(0, 5, seg, false); // offset 5, will not drain (recv_off=0)
+    try c.pushStreamFrame(0, 5, seg, false); // offset 5, will not drain (recv_off=1)
 
     // A RESET_STREAM with final_size=3 contradicts bytes [5, 9) already
     // received: FINAL_SIZE_ERROR (RFC 9000 §4.5). This used to be accepted,
