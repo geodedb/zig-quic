@@ -41,9 +41,7 @@ pub fn main(init: std.process.Init) !void {
     if (allow_insecure) {
         try client.connectInsecure(server_addr, server_port, true);
     } else if (ca_path) |ca| {
-        // The CA file is not loaded. The server's CA must be in the
-        // process-wide trust store, which is empty in this program, so the
-        // handshake fails. See "Connection with mTLS" in docs/TRANSPORT_LAYER.md.
+        // Trusts only the CAs in this PEM file.
         try client.connectEx(server_addr, server_port, ca, null, null);
     } else {
         std.debug.print("Missing CA certificate path. Provide a CA path as the third arg or use --insecure for local testing.\n", .{});

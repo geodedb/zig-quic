@@ -72,9 +72,11 @@ pub const QuicConfig = struct {
     // the files at its own cert_path and key_path into the inline fields.
     cert_path: ?[]const u8 = null,
     key_path: ?[]const u8 = null,
-    /// Has no effect. Trust anchors come from `inline_ca_chain_der` (client)
-    /// and `inline_client_ca_der` (server), or else from the process-wide
-    /// trust store. Only `require_client_cert` requires client certificates.
+    /// Has no effect: this level loads no files. The caller has to load the
+    /// CAs into `inline_ca_chain_der` (client) or `inline_client_ca_der`
+    /// (server); with neither, the process-wide trust store decides.
+    /// QuicTransport and QuicClient.connectEx load them. Only
+    /// `require_client_cert` requires client certificates.
     ca_path: ?[]const u8 = null,
     /// Controls TLS certificate validation only. When true, self-signed and
     /// expired certificates are accepted. Does NOT affect Retry integrity
@@ -121,14 +123,16 @@ pub const QuicConfig = struct {
     // server chain with them before path validation. The caller has to load them
     // (geode's cluster TLS does); `ca_path` is not read. null leaves only the
     // process-wide trust store, which trusts nothing unless the application sets it.
+    // An empty list is refused with error.EmptyTrustAnchors.
     // Backing memory must outlive every TLS context created from this config.
     inline_ca_chain_der: ?[]const []const u8 = null,
     // mTLS server: DER CA certificates trusted for CLIENT certificates (RFC 8446
     // §4.4.2, RFC 5280 §6.1). Handed to every server connection's TLS context
     // as its trust anchors, so only these CAs are trusted for client
     // certificates and a client chain sent without its CA is completed from
-    // them (SONNY-6457). null keeps the process-global trust store. Backing
-    // memory must outlive every TLS context created from this config.
+    // them (SONNY-6457). null keeps the process-global trust store; an empty
+    // list is refused with error.EmptyTrustAnchors. Backing memory must outlive
+    // every TLS context created from this config.
     inline_client_ca_der: ?[]const []const u8 = null,
     // Exempt localhost (127.0.0.1 / ::1) from anti-amplification and address validation.
     // Default true preserves existing behaviour; set false to enforce strict RFC 9000 §8.1
@@ -139,4 +143,12 @@ pub const QuicConfig = struct {
     // replayed 0-RTT data. Default true for production safety; set false only
     // for testing or when the application layer handles replay protection.
     zero_rtt_anti_replay: bool = true,
+
+    /// Refuse an empty list of trust anchors. TLS treats it like none, so
+    /// that "trust nobody" would become "ask the process-wide trust store".
+    pub fn checkTrustAnchors(self: *const QuicConfig) error{EmptyTrustAnchors}!void {
+        for ([_]?[]const []const u8{ self.inline_ca_chain_der, self.inline_client_ca_der }) |list| {
+            if (list) |ders| if (ders.len == 0) return error.EmptyTrustAnchors;
+        }
+    }
 };

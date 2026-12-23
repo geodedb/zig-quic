@@ -788,6 +788,7 @@ pub const Endpoint = struct {
         // -Dfips=false (comptime-folded to nothing).
         crypto_backend.assertActive();
         try handshake_integration.checkInsecureAllowed(cfgp.allow_insecure);
+        try cfgp.checkTrustAnchors();
 
         // Create UDP transport (handles socket creation, binding, configuration)
         // IMPORTANT: Must heap-allocate because Transport stores a pointer to it
@@ -872,6 +873,7 @@ pub const Endpoint = struct {
         // No-op under -Dfips=false.
         crypto_backend.assertActive();
         try handshake_integration.checkInsecureAllowed(cfgp.allow_insecure);
+        try cfgp.checkTrustAnchors();
 
         // Generate cryptographically random token secret if not provided in config.
         var generated_secret: [32]u8 = undefined;

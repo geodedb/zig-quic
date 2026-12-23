@@ -201,7 +201,7 @@ while (true) {
 var client = transport.QuicClient.init(allocator);
 defer client.deinit();
 
-// The CA file is not loaded; see "Connection with mTLS" in docs/TRANSPORT_LAYER.md
+// Trusts only the CAs in this PEM file
 try client.connectEx("127.0.0.1", 4433, "certs/ca.crt", null, null);
 const stream = try client.openStream(true);
 defer stream.close();

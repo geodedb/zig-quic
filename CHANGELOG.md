@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Known issues
-
-- `ca_path` in `QuicConfig` and `QuicTransport.Config`, and the paths given to `QuicClient.connectEx`, are not loaded. Trust anchors come from `inline_ca_chain_der` and `inline_client_ca_der`, or else from the process-wide trust store. Client certificates are required only with `require_client_cert`; `QuicTransport` now logs an error when `ca_path` is set without it.
-
 ### Added
 
 - `Connection.peer_close_code` holds the error code of the CONNECTION_CLOSE with which the peer ended the handshake.
@@ -20,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Require tls v0.1.32.
 - A server with `require_client_cert` also asks TLS to require the certificate. If the client sends none, `last_handshake_error` is now `ClientCertificateRequired` instead of `PeerNotAuthenticated`.
 - **Breaking:** `allow_insecure = true` now fails with `error.InsecureTestingNotEnabled` unless the build sets `-Dtls-insecure-testing=true` (as a dependency: `.@"tls-insecure-testing" = true`). The option is off by default. Set it in test builds only.
+- **Breaking:** `QuicClient.connectEx` loads its files. It trusts only the CAs in the `ca` file for that connection, and sends the client certificate at `cert` and `key`. A file that is missing, empty or malformed, or only one of `cert` and `key`, fails with `error.CertificateError`. Before, no file was read: the process-wide trust store decided, and a `cert` made the client's endpoint a server.
+- **Breaking:** `QuicTransport` loads `ca_path`, and accepts client certificates of these CAs only. Before, the file was not read and the process-wide trust store decided. `listen` fails with `error.CertificateError` if the file cannot be used, and with `error.CaPathWithoutRequireClientCert` if `require_client_cert` is not set. `ca_path` in `QuicConfig` still has no effect: use `inline_client_ca_der` and `inline_ca_chain_der` there.
+- **Breaking:** an empty `inline_ca_chain_der` or `inline_client_ca_der` fails with `error.EmptyTrustAnchors` when the endpoint is created. TLS would treat it like none and use the process-wide trust store.
 - The default build and `zig build cli` no longer install `qns-endpoint`, an interop test program that can skip peer authentication. Build it with `zig build qns-endpoint`.
 
 ### Fixed
@@ -28,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The endpoint now frees a server connection whose handshake fails before the application has accepted it. A connection that the application holds stays valid until the application destroys it.
 - `connect` returns the error when TLS cannot start, for example with a client certificate but no key. Before, it returned a connection that could never complete its handshake.
 - `QuicClient.connect`, `connectInsecure` and `connectEx` free everything when they fail. Before, `connectEx` freed its configuration while the endpoint still used it, and `deinit` freed it again; after a failure of the others, a second call leaked the first endpoint.
+- `QuicTransport` frees its configuration, certificate and private key in `deinit`, and when `listen` fails. Before, they leaked. Private keys loaded from files are wiped before they are freed.
 - After a TLS error, the endpoint sends no more CRYPTO frames.
 - With `defer_accept_until_stream`, a server connection that ended before the application saw it stayed in memory until the endpoint was destroyed. The endpoint now frees it.
 - With several poll workers, a worker could use a connection that another one had just freed. This concerned short header packets behind a long header packet in the same datagram, and Version Negotiation packets. Both now hold a reference to the connection.

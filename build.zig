@@ -880,6 +880,7 @@ pub fn build(b: *std.Build) void {
     transport_public.addImport("config.zig", quic_config_mod);
     transport_public.addImport("loop_backend.zig", loop_backend_mod);
     transport_public.addImport("quic_logger", quic_logger_mod);
+    transport_public.addImport("x509", x509_mod);
 
     // ========================================================================
     // Phase 14: Integration Test Framework Modules
@@ -1337,6 +1338,7 @@ pub fn build(b: *std.Build) void {
     test_connect_failure.root_module.addImport("quic_config", quic_config_mod);
     test_connect_failure.root_module.addImport("quic_endpoint", quic_endpoint_mod);
     test_connect_failure.root_module.addImport("transport", transport_public);
+    test_connect_failure.root_module.addImport("test_certs", test_certs_mod);
     const run_test_connect_failure = b.addRunArtifact(test_connect_failure);
     const connect_failure_step = b.step("test-connect-failure", "Test that failed dials leave the endpoint consistent");
     connect_failure_step.dependOn(&run_test_connect_failure.step);
@@ -3328,6 +3330,21 @@ pub fn build(b: *std.Build) void {
     const run_peer_identity = b.addRunArtifact(peer_identity_tests);
     b.step("test-transport-peer-identity", "Verify what the transport API reports about the peer's identity").dependOn(&run_peer_identity.step);
     if (filter == null) test_step.dependOn(&run_peer_identity.step);
+
+    const ca_files_tests = addTst(b, testlog_mod, compat_mod, "tests/test_transport_ca_files.zig", target, optimize);
+    ca_files_tests.root_module.addImport("transport", transport_public);
+    ca_files_tests.root_module.addImport("quic_api", quic_api_mod);
+    ca_files_tests.root_module.addImport("quic_config", quic_config_mod);
+    ca_files_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    ca_files_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    ca_files_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    ca_files_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    ca_files_tests.root_module.addImport("quic_x509", x509_mod);
+    ca_files_tests.root_module.addImport("test_certs", test_certs_mod);
+    ca_files_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_ca_files = b.addRunArtifact(ca_files_tests);
+    b.step("test-transport-ca-files", "Verify that the CA files given to the transport decide whom it trusts").dependOn(&run_ca_files.step);
+    if (filter == null) test_step.dependOn(&run_ca_files.step);
 
     const order_guard_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order_guard.zig", target, optimize);
     order_guard_tests.root_module.addImport("quic_conn", quic_conn_mod);
