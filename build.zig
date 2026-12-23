@@ -38,6 +38,9 @@ fn insecureGate(b: *std.Build, enabled: bool) *std.Build.Module {
 /// build() sets it before it adds the first executable.
 var insecure_tls: insecure_testing.Swap = undefined;
 
+/// Build the tests with ThreadSanitizer. build() sets it, as above.
+var sanitize_thread = false;
+
 fn addTst(
     b: *std.Build,
     testlog_mod: *std.Build.Module,
@@ -49,7 +52,9 @@ fn addTst(
     const root_mod = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
     root_mod.addImport("testlog", testlog_mod);
     root_mod.addImport("compat", compat_mod);
-    var tst = b.addTest(.{ .root_module = root_mod });
+    // Modules without a setting of their own take over that of the root.
+    if (sanitize_thread) root_mod.sanitize_thread = true;
+    var tst = b.addTest(.{ .root_module = root_mod, .use_llvm = if (sanitize_thread) true else null });
     if (insecure_testing.test_roots.has(path)) insecure_tls.use(tst);
 
     // See addExe(): ssl/crypto were unreferenced symbols and broke cross-compile.
@@ -66,6 +71,7 @@ pub fn build(b: *std.Build) void {
     const optimize_base = b.standardOptimizeOption(.{});
     const release_safe = b.option(bool, "release-safe", "Build with ReleaseSafe optimization (convenience flag)") orelse false;
     const optimize: std.builtin.OptimizeMode = if (release_safe) .ReleaseSafe else optimize_base;
+    sanitize_thread = b.option(bool, "sanitize-thread", "Build the tests with ThreadSanitizer") orelse false;
     _ = b.option(bool, "xdp", "Enable XDP path (no-op placeholder)") orelse false;
 
     // Thread pool parallelism option
@@ -3367,6 +3373,15 @@ pub fn build(b: *std.Build) void {
     const run_admission = b.addRunArtifact(admission_tests);
     b.step("test-connection-admission", "Verify that only an authenticated Initial packet creates a connection").dependOn(&run_admission.step);
     if (filter == null) test_step.dependOn(&run_admission.step);
+
+    const concurrent_keys_tests = addTst(b, testlog_mod, compat_mod, "tests/test_concurrent_keys.zig", target, optimize);
+    concurrent_keys_tests.root_module.addImport("quic_api", quic_api_mod);
+    concurrent_keys_tests.root_module.addImport("quic_config", quic_config_mod);
+    concurrent_keys_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    concurrent_keys_tests.root_module.addImport("test_certs", test_certs_mod);
+    const run_concurrent_keys = b.addRunArtifact(concurrent_keys_tests);
+    b.step("test-concurrent-keys", "Verify that threads can send while keys are installed and updated").dependOn(&run_concurrent_keys.step);
+    if (filter == null) test_step.dependOn(&run_concurrent_keys.step);
 
     const flight_send_failure_tests = addTst(b, testlog_mod, compat_mod, "tests/test_flight_send_failure.zig", target, optimize);
     flight_send_failure_tests.root_module.addImport("quic_api", quic_api_mod);

@@ -483,8 +483,14 @@ fn onPeerFinished(ctx: *tls13.Context) !void {
         if (chain.len > 0 and ctx.peer_cert_verify_sig != null) try conn.storePeerLeafCertificate(chain[0]);
     }
 
-    // Mark that peer's Finished has been verified
-    conn.peer_finished_verified = true;
+    // Mark that peer's Finished has been verified. Application threads may
+    // send from now on: they look at this under Connection.mu, and must then
+    // see the keys that installApplicationKeys stored.
+    {
+        conn.lockForEndpoint();
+        defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        conn.peer_finished_verified = true;
+    }
     conn.releaseHalfOpenSlot();
     // The error of a packet that was dropped on the way here did not end the
     // handshake. It must not appear as the reason for a later close.
@@ -730,38 +736,34 @@ pub fn installApplicationKeys(
     // Derive server Application keys
     const server_keys = key_schedule.deriveKeyIvHpHash(hash, &server_secret, conn.version_v2);
 
-    // Install based on connection role
-    // Convert KeyMaterial to packet.AeadKeys by copying fields
-    if (conn.role == .Client) {
-        // Client receives with server keys, sends with client keys
-        conn.app_rx_keys = .{ .key = server_keys.key, .iv = server_keys.iv, .hp = server_keys.hp };
-        conn.app_tx_keys = .{ .key = client_keys.key, .iv = client_keys.iv, .hp = client_keys.hp };
-        // Store secrets for key updates
-        conn.app_rx_secret = server_secret;
-        conn.app_tx_secret = client_secret;
+    // PHASE 57 Part 5: Pre-derive NEXT RX keys (RFC 9001 §6, quic-go updatable_aead.go:146-147)
+    // Derive at installation time (NOT per-packet) to maintain one-generation-ahead invariant
+    const client = conn.role == .Client;
+    const rx_secret = if (client) server_secret else client_secret;
+    const rx_next_secret = try key_update.deriveNextTrafficSecret(hash, &rx_secret);
+    const rx_next = key_schedule.deriveKeyIvHpHash(hash, &rx_next_secret, conn.version_v2);
 
-        // PHASE 57 Part 5: Pre-derive NEXT RX keys (RFC 9001 §6, quic-go updatable_aead.go:146-147)
-        // Derive at installation time (NOT per-packet) to maintain one-generation-ahead invariant
-        conn.app_rx_next_secret = try key_update.deriveNextTrafficSecret(hash, &server_secret);
-        const next_mat = key_schedule.deriveKeyIvHpHash(hash, &conn.app_rx_next_secret.?, conn.version_v2);
-        conn.app_rx_next_keys = .{ .key = next_mat.key, .iv = next_mat.iv, .hp = next_mat.hp };
-        logger.debugPrint("[PHASE57-INSTALL] Client: pre-derived next RX keys\n", .{});
-    } else {
-        // Server receives with client keys, sends with server keys
-        conn.app_rx_keys = .{ .key = client_keys.key, .iv = client_keys.iv, .hp = client_keys.hp };
-        conn.app_tx_keys = .{ .key = server_keys.key, .iv = server_keys.iv, .hp = server_keys.hp };
+    // A client sends with the client keys, a server with the server keys.
+    const rx = if (client) server_keys else client_keys;
+    const tx = if (client) client_keys else server_keys;
+    {
+        // Application threads look at the send keys under Connection.mu. The
+        // caller holds endpoint_rx_serial_mu and tls_context_mu, which come
+        // before it. The key phases and generations are still the initial ones.
+        conn.lockForEndpoint();
+        defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        conn.app_rx_keys = .{ .key = rx.key, .iv = rx.iv, .hp = rx.hp };
+        conn.app_tx_keys = .{ .key = tx.key, .iv = tx.iv, .hp = tx.hp };
         // Store secrets for key updates
-        conn.app_rx_secret = client_secret;
-        conn.app_tx_secret = server_secret;
-
-        // PHASE 57 Part 5: Pre-derive NEXT RX keys (RFC 9001 §6, quic-go updatable_aead.go:146-147)
-        // Derive at installation time (NOT per-packet) to maintain one-generation-ahead invariant
-        conn.app_rx_next_secret = try key_update.deriveNextTrafficSecret(hash, &client_secret);
-        const next_mat = key_schedule.deriveKeyIvHpHash(hash, &conn.app_rx_next_secret.?, conn.version_v2);
-        conn.app_rx_next_keys = .{ .key = next_mat.key, .iv = next_mat.iv, .hp = next_mat.hp };
-        logger.debugPrint("[PHASE57-INSTALL] Server: pre-derived next RX keys\n", .{});
+        conn.app_rx_secret = rx_secret;
+        conn.app_tx_secret = if (client) client_secret else server_secret;
+        conn.app_rx_next_secret = rx_next_secret;
+        conn.app_rx_next_keys = .{ .key = rx_next.key, .iv = rx_next.iv, .hp = rx_next.hp };
     }
 
+    // What follows belongs to endpoint_rx_serial_mu: the Initial and Handshake
+    // keys, their retained CRYPTO data and their timers. Senders of 1-RTT
+    // packets do not look at it.
     conn.maybeEmitApplicationKeyLog(&client_secret, &server_secret);
 
     // Application keys are now installed (indicated by non-null app_rx_keys/app_tx_keys)

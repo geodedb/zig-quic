@@ -572,7 +572,8 @@ pub const Connection = struct {
     // Cached QUIC Handshake keys for RX/TX once derived
     hs_rx_keys: ?packet.InitialKeys = null,
     hs_tx_keys: ?packet.InitialKeys = null,
-    // 1-RTT application keys
+    // 1-RTT application keys. The send keys, their secret and key phase change
+    // under `mu`, and senders look at them only after peer_finished_verified.
     app_rx_keys: ?packet.AeadKeys = null,
     app_tx_keys: ?packet.AeadKeys = null,
     // Track current TLS application traffic secrets for RX/TX to support Key Update
@@ -665,6 +666,7 @@ pub const Connection = struct {
     // Temporary demo flag: whether server auto-echo response on stream 0 was sent
     app_echo_sent: bool = false,
     /// Tracks when the TLS engine has verified the peer's Finished, enabling short-header traffic.
+    /// Set under `mu`, after the 1-RTT keys.
     peer_finished_verified: bool = false,
     server_hello_sent: bool = false,
     /// Track whether we've sent at least one Handshake packet (for key drop timing)
