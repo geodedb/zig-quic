@@ -3184,6 +3184,18 @@ pub fn build(b: *std.Build) void {
     b.step("test-tls-failure", "Verify that a TLS failure ends the connection at once and with a reason").dependOn(&run_tls_failure.step);
     if (filter == null) test_step.dependOn(&run_tls_failure.step);
 
+    const message_limits_tests = addTst(b, testlog_mod, compat_mod, "tests/test_message_limits.zig", target, optimize);
+    message_limits_tests.root_module.addImport("quic_api", quic_api_mod);
+    message_limits_tests.root_module.addImport("quic_config", quic_config_mod);
+    message_limits_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    message_limits_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    message_limits_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    message_limits_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    message_limits_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_message_limits = b.addRunArtifact(message_limits_tests);
+    b.step("test-message-limits", "Verify that handshake messages with extreme lengths are refused in order").dependOn(&run_message_limits.step);
+    if (filter == null) test_step.dependOn(&run_message_limits.step);
+
     const insecure_gate_tests = addTst(b, testlog_mod, compat_mod, "tests/test_insecure_testing_gate.zig", target, optimize);
     insecure_gate_tests.root_module.addImport("quic_api", quic_api_mod);
     insecure_gate_tests.root_module.addImport("quic_config", quic_config_mod);
