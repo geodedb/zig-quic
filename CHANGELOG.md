@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a TLS error, the endpoint sends no more CRYPTO frames.
 - With `defer_accept_until_stream`, a server connection that ended before the application saw it stayed in memory until the endpoint was destroyed. The endpoint now frees it.
 - With several poll workers, a worker could use a connection that another one had just freed. This concerned short header packets behind a long header packet in the same datagram, and Version Negotiation packets. Both now hold a reference to the connection.
+- Three more cases in which a connection could be freed while the endpoint still used it: a failed `connect` while another thread polls the endpoint, a teardown in a cancelled `std.Io` task, and a new server connection that runs out of memory.
 
 ## [0.1.60] - 2026-12-21
 

@@ -3207,6 +3207,17 @@ pub fn build(b: *std.Build) void {
     b.step("test-unaccepted-connections", "Verify that the endpoint frees connections that end before the application sees them").dependOn(&run_unaccepted.step);
     if (filter == null) test_step.dependOn(&run_unaccepted.step);
 
+    const teardown_tests = addTst(b, testlog_mod, compat_mod, "tests/test_connection_teardown.zig", target, optimize);
+    teardown_tests.root_module.addImport("quic_api", quic_api_mod);
+    teardown_tests.root_module.addImport("config", quic_config_mod);
+    teardown_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    teardown_tests.root_module.addImport("incoming", endpoint_incoming_mod);
+    teardown_tests.root_module.addImport("endpoint/types", endpoint_types_mod);
+    teardown_tests.root_module.addImport("test_certs", test_certs_mod);
+    const run_teardown = b.addRunArtifact(teardown_tests);
+    b.step("test-connection-teardown", "Verify that nothing uses a connection any more when the endpoint frees it").dependOn(&run_teardown.step);
+    if (filter == null) test_step.dependOn(&run_teardown.step);
+
     const insecure_gate_tests = addTst(b, testlog_mod, compat_mod, "tests/test_insecure_testing_gate.zig", target, optimize);
     insecure_gate_tests.root_module.addImport("quic_api", quic_api_mod);
     insecure_gate_tests.root_module.addImport("quic_config", quic_config_mod);

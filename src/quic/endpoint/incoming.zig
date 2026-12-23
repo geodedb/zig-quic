@@ -570,9 +570,6 @@ pub fn prepareInitialConnection(
             return .consumed;
         };
 
-        // Set up sender callback so connection can send packets
-        ctx.setup_sender_fn(c_new);
-
         // Register connection in map by peer + client DCID (reusing ph and key from outer scope)
         _ = ctx.conns.put(key, c_new) catch {
             c_new.deinit();
@@ -609,6 +606,11 @@ pub fn prepareInitialConnection(
             };
             c_new.accepted_enqueued = true;
         }
+
+        // Set up sender callback so connection can send packets. This also puts
+        // it into the endpoint's PTO-dirty set, which the failure paths above
+        // do not clear, so it comes last.
+        ctx.setup_sender_fn(c_new);
 
         break :blk c_new;
     };

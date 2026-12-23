@@ -1800,8 +1800,14 @@ pub const Connection = struct {
     /// Block until no poll worker pins this connection. Call only after
     /// `markEndpointDestroying` (otherwise new refs can keep arriving) and
     /// never while holding `Endpoint.mu`.
+    ///
+    /// The caller frees the connection next, so cancelling its task must not
+    /// end the wait. The cancellation takes effect at the task's next
+    /// cancelation point instead.
     pub fn waitEndpointRxRefsDrained(self: *Connection) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        var canceled = false;
+        defer if (canceled) io.recancel();
         while (true) {
             const refs = self.endpoint_rx_refs.load(.seq_cst);
             if (refs == 0) return;
@@ -1810,7 +1816,7 @@ pub const Connection = struct {
                 .clock = .awake,
             } };
             io.futexWaitTimeout(u32, &self.endpoint_rx_refs.raw, refs, timeout) catch |err| switch (err) {
-                error.Canceled => return,
+                error.Canceled => canceled = true,
             };
         }
     }

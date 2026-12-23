@@ -89,8 +89,12 @@ pub fn connect(ep: *QuicEndpoint, server_addr: []const u8, server_name: []const 
         // timers, PTO-dirty and pending-handshake sets). Freeing it directly
         // left those entries pointing at freed memory: the next poll or
         // endpoint deinit used it after free. Tear it down through the
-        // endpoint, under its mutex like api.destroy.
+        // endpoint, under its mutex like api.destroy. A poll on another thread
+        // may be working through the PTO-dirty set: pto_lifetime_mu keeps the
+        // connection until that is done (lock order pto_lifetime_mu -> mu).
         const io = std.Io.Threaded.global_single_threaded.io();
+        ep.pto_lifetime_mu.lockUncancelable(io);
+        defer ep.pto_lifetime_mu.unlock(io);
         ep.mu.lockUncancelable(io);
         defer ep.mu.unlock(io);
         ep.destroyConnections(&[_]*Connection{conn});
@@ -469,11 +473,12 @@ pub fn resetStream(conn: *Connection, stream_id: QuicStreamId, app_error_code: u
 
 /// Remove a connection from all endpoint bookkeeping and free it.
 ///
-/// Locking: when other threads poll `ep`, the caller MUST hold `ep.mu` (and,
-/// like geode, should take `ep.pto_lifetime_mu` first). If a poll worker still
-/// pins the connection, `ep.mu` is released while waiting for that worker and
-/// re-acquired before return (see the lock order on `Endpoint.mu`), so state
-/// read under `ep.mu` before the call must be re-validated after it.
+/// Locking: when other threads poll `ep`, the caller MUST hold
+/// `ep.pto_lifetime_mu` and `ep.mu`, taken in this order. Without the first, a
+/// poll could still be using the connection to recompute its timers. If a poll
+/// worker still pins the connection, `ep.mu` is released while waiting for that
+/// worker and re-acquired before return (see the lock order on `Endpoint.mu`),
+/// so state read under `ep.mu` before the call must be re-validated after it.
 /// Single-threaded callers that poll and destroy on one thread never hold a
 /// pin at this point and need no lock.
 pub fn destroy(ep: *QuicEndpoint, conn: *Connection) void {
@@ -486,8 +491,8 @@ pub fn destroy(ep: *QuicEndpoint, conn: *Connection) void {
 /// Tear down many connections in one sweep of the endpoint connection map
 /// instead of one O(map) scan per connection. The server drain loop uses this to
 /// bound the `mu` hold while freeing a connection-churn backlog (acceptor-wedge
-/// fix). Caller MUST hold the endpoint mutex, exactly as for `destroy`; the
-/// mutex may be released and re-acquired inside (see `destroy`).
+/// fix). Caller MUST hold the same two mutexes as for `destroy`; `ep.mu` may be
+/// released and re-acquired inside (see `destroy`).
 pub fn destroyBatch(ep: *QuicEndpoint, conns: []const *Connection) void {
     ep.destroyConnections(conns);
 }
