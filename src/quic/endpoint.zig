@@ -1234,7 +1234,7 @@ pub const Endpoint = struct {
     }
 
     // CANARY: REQ=REQ-QUIC-HC-065; FEATURE="QUIC High-Concurrency Requests"; ASPECT=InitialAdmissionLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
-    /// Returns whether the packet drew a Retry.
+    /// Returns whether the packet drew a stateless reply, such as a Retry.
     fn processInitialDatagramConcurrent(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32, more_initials: bool, datagram_credit: ?*usize) bool {
         if (bytes.len == 0 or (bytes[0] & 0x80) == 0) return false;
 
@@ -1299,26 +1299,34 @@ pub const Endpoint = struct {
             .anti_replay_cache = self.anti_replay_cache,
         };
 
-        const conn = blk: {
-            self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        var opened: ?incoming.OpenedInitial = null;
+        defer if (opened) |o| o.deinit(self.allocator);
+        // Two rounds at most: a packet for a new connection is decrypted
+        // between them, without `mu`, so that the other poll workers do not
+        // wait for it. Another worker may create the connection meanwhile.
+        const conn = while (true) {
+            {
+                self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+                defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
-            const prepared = incoming.prepareInitialConnection(&rx_ctx, norm_peer, header, token_bytes, version);
-            switch (prepared) {
-                .ready => |c| {
-                    if (!c.acquireEndpointRxRef()) return false;
-                    break :blk c;
-                },
-                .consumed => return rx_ctx.retry_sent,
+                switch (incoming.prepareInitialConnection(&rx_ctx, norm_peer, header, token_bytes, version, opened != null)) {
+                    .ready => |c| {
+                        if (!c.acquireEndpointRxRef()) return false;
+                        break c;
+                    },
+                    .consumed => return rx_ctx.stateless_reply_sent,
+                    .unauthenticated => {},
+                }
             }
+            opened = incoming.openFirstInitial(self.allocator, bytes, header, version) catch return false;
         };
         defer conn.releaseEndpointRxRef();
 
         conn.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
-        incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn);
-        return rx_ctx.retry_sent;
+        incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn, opened);
+        return rx_ctx.stateless_reply_sent;
     }
 
     // CANARY: REQ=REQ-QUIC-HC-066; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -3037,8 +3045,8 @@ pub const Endpoint = struct {
                     // per-connection RX serializer. Calling incoming.* directly
                     // here reopened the pollCrypto ArrayList ownership race for
                     // coalesced Initial/Handshake datagrams.
-                    const retry_sent = self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version, followedByInitial(remaining, packet_len, version), &datagram_credit);
-                    if (retry_sent) break; // RFC 9000 §17.2.5.1: one for a datagram
+                    const replied = self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version, followedByInitial(remaining, packet_len, version), &datagram_credit);
+                    if (replied) break; // one stateless reply for a datagram, as RFC 9000 §17.2.5.1 asks for Retry
                 }
             } else if (packet_kind == .Retry) {
                 self.processRetryPacket(norm_peer, packet_bytes, version);

@@ -260,6 +260,8 @@ pub const InitialKeys = struct {
 /// - conn: Connection with role and ODCID information
 /// - dcid: Current packet DCID (used for post-Retry re-keying on server)
 /// - version: QUIC version (v1 or v2)
+/// - token_valid: The packet carries a valid token, which validates the
+///   client's address once the packet has authenticated
 ///
 /// Returns:
 /// - InitialKeys with rx_keys and tx_keys
@@ -270,6 +272,7 @@ pub fn deriveInitialKeys(
     conn: *conn_mod.Connection,
     dcid: []const u8,
     version: u32,
+    token_valid: bool,
 ) InitialKeys {
     // RFC 9001 §5.2 keys are bound to the client's Initial key epoch DCID.
     // In non-Retry handshakes this stays the first client Initial DCID even if
@@ -277,7 +280,7 @@ pub fn deriveInitialKeys(
     // Retry token validation, the server re-keys to the post-Retry DCID.
     const derive_dcid = blk: {
         if (conn.role == .Server) {
-            if (conn.retry_sent and conn.address_validated) break :blk dcid;
+            if (conn.retry_sent and (conn.address_validated or token_valid)) break :blk dcid;
             if (conn.peer_initial_dcid.len > 0) {
                 break :blk conn.peer_initial_dcid.bytes[0..conn.peer_initial_dcid.len];
             }
@@ -289,16 +292,38 @@ pub fn deriveInitialKeys(
         break :blk dcid;
     };
 
-    // Check for QUIC v2
-    const is_v2 = (version == packet.QUIC_V2);
+    return initialKeysFor(conn.role == .Server, derive_dcid, version);
+}
 
-    // Derive Initial keys based on role
-    const keys = packet.initialAeadKeys(is_v2, conn.role == .Server, derive_dcid);
-
-    return InitialKeys{
-        .rx_keys = packet.AeadKeys{ .key = keys.rx.key, .iv = keys.rx.iv, .hp = keys.rx.hp },
-        .tx_keys = packet.AeadKeys{ .key = keys.tx.key, .iv = keys.tx.iv, .hp = keys.tx.hp },
+fn initialKeysFor(is_server: bool, dcid: []const u8, version: u32) InitialKeys {
+    const keys = packet.initialAeadKeys(version == packet.QUIC_V2, is_server, dcid);
+    return .{
+        .rx_keys = .{ .key = keys.rx.key, .iv = keys.rx.iv, .hp = keys.rx.hp },
+        .tx_keys = .{ .key = keys.tx.key, .iv = keys.tx.iv, .hp = keys.tx.hp },
     };
+}
+
+/// An Initial packet that authenticated before it had a connection, and the
+/// keys for that connection.
+pub const OpenedInitial = struct {
+    keys: InitialKeys,
+    packet: DecryptedInitial,
+
+    pub fn deinit(self: OpenedInitial, allocator: std.mem.Allocator) void {
+        allocator.free(self.packet.payload);
+    }
+};
+
+/// Decrypt an Initial packet that belongs to no connection of this server.
+///
+/// The keys depend only on the destination connection ID in its header, with
+/// or without a Retry before it (RFC 9001 §5.2). It is the first packet of its
+/// packet number space, so its number is expanded as for a new connection.
+pub fn openFirstInitial(allocator: std.mem.Allocator, bytes: []const u8, header: InitialHeader, version: u32) !OpenedInitial {
+    // Before the keys, which cost more than the rest for a short packet.
+    _ = try locateInitialPayload(bytes, header.offset);
+    const keys = initialKeysFor(true, header.dcid, version);
+    return .{ .keys = keys, .packet = try decryptInitialPacket(allocator, bytes, header.offset, keys.rx_keys, 0) };
 }
 
 /// Result of Initial packet decryption.
@@ -321,8 +346,8 @@ pub const DecryptedInitial = struct {
 /// 1. Parses token length and token bytes
 /// 2. Parses payload length varint
 /// 3. Extracts ciphertext (PN + payload + 16-byte AEAD tag)
-/// 4. Enumerates PN lengths 1-4 using header protection removal
-/// 5. Attempts AEAD decryption for each PN length until success
+/// 4. Removes header protection, which reveals the PN length
+/// 5. Decrypts once: a packet that fails costs one attempt
 /// 6. Returns decrypted payload and reconstructed packet number
 ///
 /// Parameters:
@@ -334,7 +359,7 @@ pub const DecryptedInitial = struct {
 ///
 /// Returns:
 /// - DecryptedInitial with payload, packet_number, pn_len
-/// - error.DecryptionFailed if all PN lengths fail
+/// - error.DecryptionFailed if the packet does not authenticate
 ///
 /// RFC 9000 §17.2: "The Length field is protected by using the same header
 /// protection process as the packet number."
@@ -345,82 +370,50 @@ pub fn decryptInitialPacket(
     keys: packet.AeadKeys,
     largest_pn: u64,
 ) !DecryptedInitial {
-    // Parse token length varint
+    const at = try locateInitialPayload(bytes, header_offset);
+    const ciphertext = bytes[at.pn_start..at.end];
+
+    const payload = try allocator.alloc(u8, ciphertext.len - aead_tag_len);
+    defer allocator.free(payload);
+    var header_first = bytes[0];
+    // The function finds the PN length in the unmasked header.
+    var pn_masked = ciphertext[0..4].*;
+    const result = crypto.unprotectInitialAutoSample(
+        .aes_128_gcm,
+        &keys.key,
+        &keys.iv,
+        &keys.hp,
+        &header_first,
+        &pn_masked,
+        bytes[1..at.pn_start], // Everything before PN
+        ciphertext,
+        payload,
+        largest_pn,
+    ) catch return error.DecryptionFailed;
+    if (result.payload_len > payload.len) return error.InvalidPacket;
+
+    return DecryptedInitial{
+        .payload = try allocator.dupe(u8, payload[0..result.payload_len]),
+        .packet_number = result.packet_number,
+        .pn_len = result.pn_len,
+    };
+}
+
+const aead_tag_len = 16;
+/// Header protection takes 16 bytes behind a packet number field that it
+/// assumes to be 4 bytes long (RFC 9001 §5.4.2).
+const min_protected_len = 4 + 16;
+
+/// The protected part of an Initial packet: packet number, payload and tag.
+fn locateInitialPayload(bytes: []const u8, header_offset: usize) !struct { pn_start: usize, end: usize } {
     var i = header_offset;
-    const tok_dec = try varint.decode(bytes[i..]);
-    i += tok_dec.n;
-
-    // Skip token bytes
-    const tok_len: usize = @intCast(@min(tok_dec.value, bytes.len - i));
-    if (i + tok_len > bytes.len) return error.InvalidPacket;
-    i += tok_len;
-
-    // Parse payload length varint
-    const len_dec = try varint.decode(bytes[i..]);
-    i += len_dec.n;
-
-    // Validate payload length
-    if (len_dec.value > bytes.len - i) return error.InvalidPacket;
-    const end_total = i + @as(usize, @intCast(len_dec.value));
-
-    // Header protection and PN decryption state
-    const first_byte = bytes[0];
-    const header_prefix = bytes[1..i]; // Everything before PN
-    const pn_start = i;
-    const ciphertext = bytes[pn_start..end_total];
-
-    // Minimum ciphertext must be: 1 byte PN + 16 byte tag = 17 bytes
-    if (ciphertext.len < 17) return error.PacketTooShort;
-
-    // Enumerate PN lengths 1-4 until decryption succeeds
-    var pn_len_try: u3 = 1;
-    while (pn_len_try <= 4) : (pn_len_try += 1) {
-        if (pn_start + pn_len_try > end_total) break;
-
-        // Allocate payload buffer (ciphertext - 16 byte tag)
-        const payload = try allocator.alloc(u8, ciphertext.len - 16);
-        errdefer allocator.free(payload);
-
-        // Copy masked header and PN bytes
-        var header_first = first_byte;
-        var pn_masked: [4]u8 = [_]u8{0} ** 4;
-        @memcpy(pn_masked[0..@min(4, ciphertext.len)], ciphertext[0..@min(4, ciphertext.len)]);
-
-        // Phase 33 fix: Always pass full 4-byte buffer to allow function to extract actual PN length
-        // The function will use actual_pn_len from unmasked header, not buffer size
-        const result = crypto.unprotectInitialAutoSample(
-            .aes_128_gcm,
-            &keys.key,
-            &keys.iv,
-            &keys.hp,
-            &header_first,
-            &pn_masked, // Pass full buffer, not slice
-            header_prefix,
-            ciphertext,
-            payload,
-            largest_pn,
-        ) catch {
-            // This PN length didn't work, try next
-            allocator.free(payload);
-            continue;
-        };
-
-        if (result.payload_len > payload.len) {
-            allocator.free(payload);
-            return error.InvalidPacket;
-        }
-        const exact_payload = try allocator.alloc(u8, result.payload_len);
-        @memcpy(exact_payload, payload[0..result.payload_len]);
-        allocator.free(payload);
-
-        // Success! Return decrypted packet with an exactly-sized owned payload.
-        return DecryptedInitial{
-            .payload = exact_payload,
-            .packet_number = result.packet_number,
-            .pn_len = result.pn_len,
-        };
-    }
-
-    // All PN lengths failed
-    return error.DecryptionFailed;
+    const token_len = try varint.decode(bytes[i..]);
+    i += token_len.n;
+    if (token_len.value > bytes.len - i) return error.InvalidPacket;
+    i += @intCast(token_len.value);
+    const payload_len = try varint.decode(bytes[i..]);
+    i += payload_len.n;
+    if (payload_len.value > bytes.len - i) return error.InvalidPacket;
+    if (payload_len.value < min_protected_len) return error.PacketTooShort;
+    return .{ .pn_start = i, .end = i + @as(usize, @intCast(payload_len.value)) };
 }

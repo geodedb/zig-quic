@@ -3209,6 +3209,18 @@ pub fn build(b: *std.Build) void {
     b.step("test-amplification-limit", "Verify that no send passes the anti-amplification limit").dependOn(&run_amplification_limit.step);
     if (filter == null) test_step.dependOn(&run_amplification_limit.step);
 
+    const admission_tests = addTst(b, testlog_mod, compat_mod, "tests/test_connection_admission.zig", target, optimize);
+    admission_tests.root_module.addImport("quic_api", quic_api_mod);
+    admission_tests.root_module.addImport("quic_config", quic_config_mod);
+    admission_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    admission_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    admission_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    admission_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    admission_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_admission = b.addRunArtifact(admission_tests);
+    b.step("test-connection-admission", "Verify that only an authenticated Initial packet creates a connection").dependOn(&run_admission.step);
+    if (filter == null) test_step.dependOn(&run_admission.step);
+
     const flight_send_failure_tests = addTst(b, testlog_mod, compat_mod, "tests/test_flight_send_failure.zig", target, optimize);
     flight_send_failure_tests.root_module.addImport("quic_api", quic_api_mod);
     flight_send_failure_tests.root_module.addImport("quic_config", quic_config_mod);
