@@ -185,6 +185,12 @@ pub const QuicTransport = struct {
         auto_generate_certs: bool = false,
         /// Require client certificate authentication (mTLS). Server only.
         require_client_cert: bool = false,
+        /// Validate each client's address with a Retry packet before keeping
+        /// state for it (RFC 9000 §8.1.2). Off by default, because it adds a
+        /// round trip to every handshake. Without it a spoofed ClientHello
+        /// costs a connection, and draws up to three times its size in
+        /// answers (§8.1). Turn it on for servers that face untrusted networks.
+        enable_retry: bool = false,
     };
 
     /// Initializes a new QUIC transport with the given configuration.
@@ -347,7 +353,7 @@ pub const QuicTransport = struct {
             .enable_spin_bit = false,
             .grease = true,
             .compatible_vn = false,
-            .enable_retry = false,
+            .enable_retry = self.config.enable_retry,
             .token_secret = null,
             .token_expiry_ms = 60000,
             .enable_pacing = false,

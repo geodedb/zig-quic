@@ -793,6 +793,10 @@ pub fn processInitialResolved(
         };
     }
 
+    // Runs also when this packet turns out to be invalid: an earlier packet of
+    // the datagram may have left its answer to this one.
+    defer if (!ctx.more_initials) answerInitials(ctx, peer, conn, version);
+
     // Decrypt Initial packet
     // RFC 9000 §12.3: expected_pn is largest received in this packet number
     // space plus one (or zero when no packet was received yet).
@@ -818,7 +822,9 @@ pub fn processInitialResolved(
 
     // Track bytes received from unvalidated address (anti-amplification)
     if (conn.role == .Server and !conn.address_validated) {
-        conn.addRxUnvalidated(bytes.len);
+        const credit = if (ctx.datagram_credit) |left| left.* else bytes.len;
+        if (ctx.datagram_credit) |left| left.* = 0;
+        conn.addRxUnvalidated(credit);
     }
 
     // Parse frames from decrypted payload
@@ -930,66 +936,89 @@ pub fn processInitialResolved(
         conn.recordAckElicitingRx(.Initial, now_ns);
     }
 
-    // Send ServerHello if we're a server and TLS has responses
+    // Also for a packet without CRYPTO, such as a probe (RFC 9000 §13.2.1).
+    if (saw_ack_eliciting) conn.initial_ack_owed = true;
     // Try after each CRYPTO frame in case ClientHello is fragmented
-    logger.debugPrint("[processInitial] Checking ServerHello condition: role={s}, saw_crypto={}\n", .{
-        if (conn.role == .Server) "Server" else "Client",
-        saw_crypto,
-    });
-    if (conn.role == .Server and saw_crypto) {
-        // Acknowledge the client's Initial before sending the ServerHello
-        // flight. The client drops its Initial keys once that flight gives
-        // it Handshake keys, so an ACK sent after the flight arrived too late
-        // to be read, and the client confirmed the handshake without an RTT
-        // sample: its first application PTO then used the 333 ms initial RTT,
-        // about 1 s (RFC 9002 §5.1, §6.2.2; RFC 9000 §13.2.1 asks for the
-        // acknowledgement to be sent promptly). SONNY-6522, NEWGAP-11.
-        sendInitialAck(ctx, peer, conn, version);
-        logger.debugPrint("[processInitial] Attempting to send ServerHello...\n", .{});
-        // ServerHello must be sent in Initial packet (RFC 9001 §4.1.1)
-        var hs_ctx = handshake_integration.HandshakeContext{
-            .conn = conn,
-            .peer = peer,
-            .allocator = ctx.allocator,
-            .send_fn = ctx.send_fn,
-            .cfg = ctx.cfg,
-        };
-        handshake_integration.sendServerHello(&hs_ctx) catch |err| {
-            conn.last_handshake_error = err;
-            logger.err("processInitial: sendServerHello failed: {s}", .{@errorName(err)});
-        };
+    if (conn.role == .Server and saw_crypto) conn.initial_flight_owed = true;
+}
 
-        // Send Handshake packets if Handshake keys are available
-        // RFC 9001 §4.1: "A server sends the first Handshake packet as soon as it has Handshake keys"
-        //
-        // 2026-04-30: NoHandshakeKeys is a transient race, not a fatal error.
-        // Even with the 4b246b2 reorder (pollCrypto before key check) the
-        // `onSecretAvailable` callback that installs `conn.hs_tx_keys` may
-        // not have fired yet on this tick. Under concurrent fan-out
-        // (msft-graph --workers 16) this stranded 12/16 connections behind
-        // a single first-tick miss until the QUIC idle timeout expired.
-        // Set `conn.pending_hs_send` so the endpoint poll loop retries the
-        // flush on subsequent ticks; demote the log to debug because the
-        // retry path makes this self-healing.
-        handshake_integration.sendHandshakePackets(&hs_ctx) catch |err| {
-            if (err == error.NoHandshakeKeys) {
-                conn.pending_hs_send = true;
-                if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
-                logger.debugPrint(
-                    "processInitial: sendHandshakePackets deferred until handshake keys available (conn={*})\n",
-                    .{conn},
-                );
-            } else {
-                conn.last_handshake_error = err;
-                logger.err("processInitial: sendHandshakePackets failed: {s}", .{@errorName(err)});
-            }
-        };
+/// Answer the Initial packets of a datagram: once, however many there are, so
+/// that a datagram of small packets does not draw one datagram for each.
+fn answerInitials(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Connection, version: u32) void {
+    if (conn.closed) return;
+    // Acknowledge the client's Initial before sending the ServerHello
+    // flight. The client drops its Initial keys once that flight gives
+    // it Handshake keys, so an ACK sent after the flight arrived too late
+    // to be read, and the client confirmed the handshake without an RTT
+    // sample: its first application PTO then used the 333 ms initial RTT,
+    // about 1 s (RFC 9002 §5.1, §6.2.2; RFC 9000 §13.2.1 asks for the
+    // acknowledgement to be sent promptly). SONNY-6522, NEWGAP-11.
+    sendOwedInitialAck(ctx, peer, conn, version);
+    if (conn.role != .Server) return;
+
+    var hs_ctx = handshake_integration.HandshakeContext{
+        .conn = conn,
+        .peer = peer,
+        .allocator = ctx.allocator,
+        .send_fn = ctx.send_fn,
+        .cfg = ctx.cfg,
+    };
+    const was_blocked = conn.amplification_blocked.load(.acquire);
+    if (conn.initial_flight_owed) {
+        conn.initial_flight_owed = false;
+        // Once the whole flight was handed over, TLS has nothing new, and
+        // sending what the limit held back is better than a PING.
+        if (!was_blocked or conn.crypto_tx_off_handshake == 0) sendServerFlight(ctx, &hs_ctx);
     }
+    if (was_blocked and !conn.handshakeProbeBlocked()) handshake_integration.resumeBlockedFlight(&hs_ctx);
+    // A waiting ServerHello owns the next packet number, so the ACK could not
+    // go out before it.
+    sendOwedInitialAck(ctx, peer, conn, version);
+}
 
-    // The server acknowledges before sending its own flight, see above.
-    // A probe without CRYPTO is acknowledged too (RFC 9000 §13.2.1).
-    const acknowledged = conn.role == .Server and saw_crypto;
-    if (saw_ack_eliciting and !acknowledged and conn.pending_initial_packet == null and conn.canSendUnderAmplification()) sendInitialAck(ctx, peer, conn, version);
+fn sendServerFlight(ctx: *RxContext, hs_ctx: *handshake_integration.HandshakeContext) void {
+    const conn = hs_ctx.conn;
+    // TLS callbacks find the connection through a thread-local.
+    handshake_integration.setCurrentConnection(conn);
+    defer handshake_integration.clearCurrentConnection();
+    // ServerHello must be sent in Initial packet (RFC 9001 §4.1.1)
+    handshake_integration.sendServerHello(hs_ctx) catch |err| {
+        conn.last_handshake_error = err;
+        logger.err("processInitial: sendServerHello failed: {s}", .{@errorName(err)});
+    };
+
+    // Send Handshake packets if Handshake keys are available
+    // RFC 9001 §4.1: "A server sends the first Handshake packet as soon as it has Handshake keys"
+    //
+    // 2026-04-30: NoHandshakeKeys is a transient race, not a fatal error.
+    // Even with the 4b246b2 reorder (pollCrypto before key check) the
+    // `onSecretAvailable` callback that installs `conn.hs_tx_keys` may
+    // not have fired yet on this tick. Under concurrent fan-out
+    // (msft-graph --workers 16) this stranded 12/16 connections behind
+    // a single first-tick miss until the QUIC idle timeout expired.
+    // Set `conn.pending_hs_send` so the endpoint poll loop retries the
+    // flush on subsequent ticks; demote the log to debug because the
+    // retry path makes this self-healing.
+    handshake_integration.sendHandshakePackets(hs_ctx) catch |err| {
+        if (err == error.NoHandshakeKeys) {
+            conn.pending_hs_send = true;
+            if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
+            logger.debugPrint(
+                "processInitial: sendHandshakePackets deferred until handshake keys available (conn={*})\n",
+                .{conn},
+            );
+        } else {
+            conn.last_handshake_error = err;
+            logger.err("processInitial: sendHandshakePackets failed: {s}", .{@errorName(err)});
+        }
+    };
+}
+
+/// Send the ACK that is owed, if any. It stays owed while the limit blocks it.
+fn sendOwedInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Connection, version: u32) void {
+    if (!conn.initial_ack_owed or conn.pending_initial_packet != null or !conn.canSendUnderAmplification()) return;
+    conn.initial_ack_owed = false;
+    sendInitialAck(ctx, peer, conn, version);
 }
 
 /// Acknowledge the peer's Initial packets in a standalone Initial packet.
@@ -1079,7 +1108,11 @@ fn sendInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: anytype, versi
             }
             defer ctx.allocator.free(bytes_out);
             // Fire-and-forget: UDP send may fail transiently; loss recovery retransmits.
-            _ = ctx.send_fn(peer, bytes_out) catch |err| {
+            _ = conn.sendDirect(ctx.send_fn, peer, bytes_out) catch |err| {
+                if (err == error.AmplificationLimited) {
+                    conn.initial_ack_owed = true;
+                    return;
+                }
                 logger.debugPrint("[INCOMING] ACK send failed: {s}\n", .{@errorName(err)});
             };
             conn.onPacketSent(.Initial, conn.pn_initial_tx, bytes_out.len, false);

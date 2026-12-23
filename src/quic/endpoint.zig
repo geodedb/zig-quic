@@ -1229,7 +1229,7 @@ pub const Endpoint = struct {
     }
 
     // CANARY: REQ=REQ-QUIC-HC-065; FEATURE="QUIC High-Concurrency Requests"; ASPECT=InitialAdmissionLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
-    fn processInitialDatagramConcurrent(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32) void {
+    fn processInitialDatagramConcurrent(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32, more_initials: bool, datagram_credit: ?*usize) void {
         if (bytes.len == 0 or (bytes[0] & 0x80) == 0) return;
 
         const norm_peer = normalizeAddr(&peer.storage, peer.len);
@@ -1286,6 +1286,8 @@ pub const Endpoint = struct {
             .test_capture_enabled = self.test_capture_enabled,
             .endpoint_role = role_converted,
             .endpoint_ctx = self,
+            .more_initials = more_initials,
+            .datagram_credit = datagram_credit,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
             .anti_replay_cache = self.anti_replay_cache,
@@ -1667,7 +1669,7 @@ pub const Endpoint = struct {
             lookup_result = lookup.findConnectionByDcid(&self.conns, norm_peer, bytes, null);
             if (lookup_result.conn) |c| {
                 if (lookup_result.nat_rebinding or !conn_mod.SockAddr.eq(&c.peer, &norm_peer)) {
-                    if (!self.onPathAddressChanged(c, norm_peer, peer_h, lookup_result.dcid_len)) {
+                    if (!self.onPathAddressChanged(c, norm_peer, peer_h, lookup_result.dcid_len, bytes.len)) {
                         self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                         if (shortHeaderDiagnosticsEnabled()) {
                             std.debug.print(
@@ -2186,7 +2188,7 @@ pub const Endpoint = struct {
                             (longHeaderPacketLength(datagram, long_version) orelse 0) == datagram.len)
                         {
                             const initial_start_ns = nowNsMonotonic();
-                            self.processInitialDatagramConcurrent(slot.peer, datagram, long_version);
+                            self.processInitialDatagramConcurrent(slot.peer, datagram, long_version, false, null);
                             stats.recv_initial_ns += elapsedNsSince(initial_start_ns);
                         } else if (long_kind == .Handshake and
                             (long_version == packet.QUIC_V1 or long_version == packet.QUIC_V2) and
@@ -2783,6 +2785,16 @@ pub const Endpoint = struct {
         };
     }
 
+    /// Whether the packet of `packet_len` bytes at the start of `rest` is
+    /// followed by a well-formed Initial packet for the same connection.
+    fn followedByInitial(rest: []const u8, packet_len: usize, version: u32) bool {
+        const next = rest[packet_len..];
+        if (parseLongHeaderVersion(next) != version or packet.longHeaderPacketType(version, next[0]) != .Initial) return false;
+        const cid_end = 6 + @as(usize, rest[5]);
+        return longHeaderPacketLength(next, version) != null and next.len >= cid_end and
+            std.mem.eql(u8, next[5..cid_end], rest[5..cid_end]);
+    }
+
     fn processIncomingDatagram(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, ecn_bits: ?u8) void {
         const norm_peer = normalizeAddr(&peer.storage, peer.len);
 
@@ -2811,6 +2823,7 @@ pub const Endpoint = struct {
         // Process all packets in the datagram (may be coalesced)
         // RFC 9000 §12.2: "Senders can coalesce multiple QUIC packets into one UDP datagram"
         var remaining = bytes;
+        var datagram_credit = bytes.len;
 
         // Temporarily set global endpoint pointer for callbacks
         const previous_io_endpoint = current_io_endpoint;
@@ -2880,7 +2893,7 @@ pub const Endpoint = struct {
                 if (lookup_result.conn) |c| {
                     if (lookup_result.nat_rebinding or !conn_mod.SockAddr.eq(&c.peer, &norm_peer)) {
                         const peer_h = hashSockaddr(&norm_peer.storage, norm_peer.len);
-                        if (!self.onPathAddressChanged(c, norm_peer, peer_h, lookup_result.dcid_len)) break;
+                        if (!self.onPathAddressChanged(c, norm_peer, peer_h, lookup_result.dcid_len, remaining.len)) break;
                     }
                 }
                 incoming.processShortHeaderResolved(&rx_ctx, norm_peer, remaining, ecn_bits, rx_ctx.send_fn, lookup_result);
@@ -3003,7 +3016,7 @@ pub const Endpoint = struct {
                     // per-connection RX serializer. Calling incoming.* directly
                     // here reopened the pollCrypto ArrayList ownership race for
                     // coalesced Initial/Handshake datagrams.
-                    self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version);
+                    self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version, followedByInitial(remaining, packet_len, version), &datagram_credit);
                 }
             } else if (packet_kind == .Retry) {
                 self.processRetryPacket(norm_peer, packet_bytes, version);
@@ -3018,7 +3031,7 @@ pub const Endpoint = struct {
 
     /// resets validation state and counters, installs new map key, and triggers validation
     /// as described in RFC 9000 §9.4/§9.5 for path migration.
-    fn onPathAddressChanged(self: *Endpoint, c: *conn_mod.Connection, new_peer: conn_mod.SockAddr, new_peer_hash: u64, dcid_len: usize) bool {
+    fn onPathAddressChanged(self: *Endpoint, c: *conn_mod.Connection, new_peer: conn_mod.SockAddr, new_peer_hash: u64, dcid_len: usize, packet_len: usize) bool {
         if (c.disable_active_migration_advertised) {
             logger.debugPrint("path: rejected address change after advertising disable_active_migration (dcid_len={d})\n", .{dcid_len});
             return false;
@@ -3027,6 +3040,10 @@ pub const Endpoint = struct {
         c.address_validated = false;
         c.bytes_rx_unvalidated = 0;
         c.bytes_tx_unvalidated = 0;
+        // PATH_CHALLENGE answers this packet and stays within three times its
+        // size. Its bytes are not credited again after decryption.
+        c.addRxUnvalidated(packet_len);
+        c.rx_credited_early = packet_len;
         c.path_validation_pending = false;
         c.path_validation_attempts = 0;
         c.path_validation_deadline_ns = 0;

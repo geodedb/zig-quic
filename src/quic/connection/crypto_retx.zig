@@ -330,7 +330,8 @@ pub fn bind(comptime Connection: type) type {
             };
             defer self.allocator.free(pkt);
             const sent = self.send(pkt) catch |err| {
-                logger.warn("{s} probe not sent: {s}", .{ @tagName(space), @errorName(err) });
+                // Expected at the anti-amplification limit.
+                if (err != error.WouldBlock) logger.warn("{s} probe not sent: {s}", .{ @tagName(space), @errorName(err) });
                 return false;
             };
             if (sent != pkt.len) {
@@ -339,6 +340,7 @@ pub fn bind(comptime Connection: type) type {
             }
             self.onPacketSent(space, pn.*, pkt.len, true);
             pn.* +%= 1;
+            if (space == .Handshake) self.handshake_packet_sent = true;
             return true;
         }
 
@@ -387,12 +389,18 @@ pub fn bind(comptime Connection: type) type {
             return space == probe_space and self.rec.ptoDeadlineNs(other) == null;
         }
 
+        /// Whether the anti-amplification limit leaves no room for a full
+        /// probe. A timer would then only raise the backoff.
+        pub fn handshakeProbeBlocked(self: *const Connection) bool {
+            return !self.withinAmplification(datagram_size);
+        }
+
         /// When the PTO of the Initial or Handshake space expires. Connection.mu
         /// is held as well.
         pub fn handshakePtoDeadlineNs(self: *Connection, space: Space, now_ns: u64) ?u64 {
             // RFC 9002 §6.2.2.1: no timer while the server may not send. The
             // next datagram from the client arms it again.
-            if (self.overAmplification()) return null;
+            if (handshakeProbeBlocked(self)) return null;
             const since = &self.crypto_recovery.idle_since_ns[if (space == .Initial) 0 else 1];
             if (self.rec.ptoDeadlineNs(space)) |deadline| {
                 since.* = 0;

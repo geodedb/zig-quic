@@ -93,7 +93,8 @@ pub const SendFn = *const fn (peer: conn_mod.SockAddr, data: []const u8) anyerro
 // packet numbers, and buffered handshake flights must only advance after the
 // complete datagram is accepted by the sender.
 fn sendDatagramFull(ctx: *HandshakeContext, data: []const u8) !void {
-    const sent = ctx.send_fn(ctx.peer, data) catch |err| {
+    const sent = ctx.conn.sendDirect(ctx.send_fn, ctx.peer, data) catch |err| {
+        if (err == error.AmplificationLimited) return error.AmplificationLimited;
         logger.warn("handshake send failed: {s}", .{@errorName(err)});
         return error.SendFailed;
     };
@@ -101,6 +102,31 @@ fn sendDatagramFull(ctx: *HandshakeContext, data: []const u8) !void {
         logger.warn("handshake short send: sent={} expected={}", .{ sent, data.len });
         return error.ShortWrite;
     }
+}
+
+/// Send `data` unless the anti-amplification limit forbids it now. Returns
+/// whether it was sent; if not, `resumeBlockedFlight` sends the data later.
+fn sendWithinLimit(ctx: *HandshakeContext, data: []const u8) !bool {
+    sendDatagramFull(ctx, data) catch |err| {
+        if (err == error.AmplificationLimited) return false;
+        return err;
+    };
+    return true;
+}
+
+/// Send what the anti-amplification limit held back, as far as the bytes
+/// received since then allow. Caller holds endpoint_rx_serial_mu.
+pub fn resumeBlockedFlight(ctx: *HandshakeContext) void {
+    const conn = ctx.conn;
+    if (!conn.amplification_blocked.swap(false, .acq_rel)) return;
+    if (conn.pending_initial_packet != null or conn.pending_hs_messages != null) {
+        sendHandshakePackets(ctx) catch |err| if (err != error.NoHandshakeKeys) {
+            conn.last_handshake_error = err;
+            logger.err("blocked handshake flight not sent: {s}", .{@errorName(err)});
+        };
+    }
+    conn.resendLostCrypto(.Initial);
+    conn.resendLostCrypto(.Handshake);
 }
 
 /// End a connection that failed during the handshake: tell the peer `code` in
@@ -756,6 +782,11 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
     const base_off = conn.crypto_tx_off_initial;
     const serverhello_len = serverhello_data.len;
 
+    // Keep the flight before sending it: whatever does not go out counts as
+    // missing and is sent later (ServerHello only, not Handshake messages).
+    conn.retainFlight(.Initial, base_off, serverhello_data) catch return error.AllocFailed;
+    conn.crypto_tx_off_initial += serverhello_len;
+
     // Check if we should coalesce with Handshake packet
     // RFC 9000 §12.2: Initial and Handshake packets MUST be coalesced when possible
     // We will send a Handshake packet if we have keys (even if just a PING for coalescing)
@@ -836,18 +867,15 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
             logger.debugPrint("sendServerHello: Buffered Initial packet ({} bytes) for coalescing\n", .{pkt.len});
         } else {
             // Send Initial packet immediately (not the last one or no Handshake to coalesce)
-            try sendDatagramFull(ctx, pkt);
-            conn.noteCryptoSent(.Initial, conn.pn_initial_tx, crypto_frame_offset, chunk.len);
-            conn.onPacketSent(.Initial, conn.pn_initial_tx, pkt.len, true);
-            conn.pn_initial_tx +%= 1;
+            if (try sendWithinLimit(ctx, pkt)) {
+                conn.noteCryptoSent(.Initial, conn.pn_initial_tx, crypto_frame_offset, chunk.len);
+                conn.onPacketSent(.Initial, conn.pn_initial_tx, pkt.len, true);
+                conn.pn_initial_tx +%= 1;
+            }
         }
 
         crypto_offset += chunk_size;
     }
-
-    // Save retransmit buffer (only ServerHello, not Handshake messages)
-    conn.crypto_tx_off_initial += serverhello_len;
-    conn.retainFlight(.Initial, base_off, serverhello_data) catch return error.AllocFailed;
 
     // Mark ServerHello as sent
     conn.server_hello_sent = true;
@@ -935,7 +963,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
         logger.debugPrint("sendHandshakePing: Sending coalesced packet (Initial {} + Handshake {} = {} bytes)\n", .{ initial_pkt.len, hs_pkt.len, coalesced_len });
 
         // Send the coalesced packet
-        try sendDatagramFull(ctx, coalesced_buf[0..coalesced_len]);
+        if (!try sendWithinLimit(ctx, coalesced_buf[0..coalesced_len])) return;
         conn.notePendingInitialSent(conn.pn_initial_tx);
         conn.onPacketSent(.Initial, conn.pn_initial_tx, initial_pkt.len, true);
         conn.pn_initial_tx +%= 1;
@@ -944,7 +972,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
     } else {
         // No Initial packet to coalesce, send Handshake packet alone
         logger.debugPrint("sendHandshakePing: No pending Initial packet, sending Handshake alone\n", .{});
-        try sendDatagramFull(ctx, hs_pkt);
+        if (!try sendWithinLimit(ctx, hs_pkt)) return;
     }
 
     conn.onPacketSent(.Handshake, conn.pn_handshake_tx, hs_pkt.len, true);
@@ -1217,7 +1245,8 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
             logger.debugPrint("sendHandshakePackets: Sending coalesced packet (Initial {} + Handshake {} = {} bytes)\n", .{ initial_pkt.len, pkt.len, coalesced_len });
 
             // Send the coalesced packet
-            try sendDatagramFull(ctx, coalesced_buf[0..coalesced_len]);
+            // Both flights stay pending while the limit holds this back.
+            if (!try sendWithinLimit(ctx, coalesced_buf[0..coalesced_len])) return;
             conn.notePendingInitialSent(conn.pn_initial_tx);
             conn.onPacketSent(.Initial, conn.pn_initial_tx, initial_pkt.len, true);
             conn.pn_initial_tx +%= 1;
@@ -1225,8 +1254,9 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
             conn.pending_initial_packet = null;
             logger.debugPrint("sendHandshakePackets: send_fn returned {} bytes sent\n", .{coalesced_len});
         } else {
-            // Send Handshake packet alone (not first or no Initial to coalesce)
-            try sendDatagramFull(ctx, pkt);
+            // Send Handshake packet alone (not first or no Initial to coalesce).
+            // The rest of the flight is kept below and counts as missing.
+            if (!try sendWithinLimit(ctx, pkt)) break;
         }
 
         conn.noteCryptoSent(.Handshake, conn.pn_handshake_tx, crypto_frame_offset, chunk.len);

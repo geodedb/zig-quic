@@ -1507,7 +1507,7 @@ pub fn bind(comptime Connection: type) type {
         /// here, where Connection.mu is held: try again on the next poll.
         fn handshakeDelayMs(self: *Connection, space: recovery.PacketNumberSpace) ?u32 {
             const io = std.Io.Threaded.global_single_threaded.io();
-            if (self.overAmplification()) return null; // see handshakePtoDeadlineNs
+            if (self.handshakeProbeBlocked()) return null; // see handshakePtoDeadlineNs
             if (self.rec.ptoDeadlineNs(space) == null) {
                 if (!self.canSendCrypto(space)) return null;
                 if (!self.endpoint_rx_serial_mu.tryLock()) {

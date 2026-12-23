@@ -33,6 +33,13 @@ pub const RxContext = struct {
     test_capture_enabled: bool,
     endpoint_role: endpoint_types.EndpointRole,
     endpoint_ctx: ?*anyopaque = null,
+    /// Another Initial packet for the same connection follows in this
+    /// datagram: leave the answer to the last one.
+    more_initials: bool = false,
+    /// Size of the datagram until a packet in it is authenticated, then 0. All
+    /// of a datagram counts as received (RFC 9000 §8.1). null: the packet is
+    /// the whole datagram.
+    datagram_credit: ?*usize = null,
     /// Protects `conns`. Set when the caller does not hold it.
     endpoint_mu: ?*std.Io.Mutex = null,
     generated_token_secret: *const [32]u8 = undefined,

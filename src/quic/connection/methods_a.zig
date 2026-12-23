@@ -269,35 +269,42 @@ pub fn bind(comptime Connection: type) type {
             self.handshake_done_sent = true;
         }
 
-        /// Send bytes to peer using configured sender callback; if none, act as no-op that accounts amplification.
-        /// Send bytes via installed sender callback (accounting amplification); in tests with no sender, acts as no-op success.
+        const DirectSendFn = *const fn (peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize;
+
+        /// Send one datagram through the endpoint's paced sender. Without a
+        /// sender (tests) it only counts the bytes. Congestion control is
+        /// enforced by the callers and the recovery module, not here.
+        /// error.WouldBlock: the anti-amplification limit or the socket.
         pub fn send(self: *Connection, data: []const u8) !usize {
-            // Amplification guard: if address not validated and we already exceeded 3x budget, refuse to send
-            if (self.overAmplification()) return error.WouldBlock;
+            return transmit(self, null, self.peer, data) catch |err| switch (err) {
+                error.AmplificationLimited => error.WouldBlock,
+                else => err,
+            };
+        }
 
-            // PHASE 48 REMOVED: The crude congestion control check was blocking legitimate sends.
-            // The recovery module already handles congestion control properly via onPacketSent/onAckReceived.
-            // Congestion control is enforced through:
-            // 1. onShortHeaderPacketSent() -> rec.onPacketSent() tracking bytes_in_flight
-            // 2. onAckReceivedSpace() -> rec.onAckReceivedWithEcn() updating cwnd
-            // 3. Loss detection and retransmission in recovery module
-            // This allows proper slow-start, congestion avoidance, and pacing.
+        /// Send one datagram at once through `send_fn`, for the paths that
+        /// answer a received packet.
+        pub fn sendDirect(self: *Connection, send_fn: DirectSendFn, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize {
+            return transmit(self, send_fn, peer, data);
+        }
 
-            if (self.sender_fn) |f| {
-                const ctx = self.sender_ctx orelse return data.len;
-                const n = try f(ctx, self, data);
-                if (data.len == 141) {
-                    logger.debugPrint("sender_fn returned {} bytes for 141-byte packet\n", .{n});
-                }
-                self.addTxUnvalidated(n);
-                return n;
+        /// The one place where a connection hands over a datagram. Until the
+        /// peer's address is validated, the bytes sent stay within three times
+        /// the bytes received, this datagram included (RFC 9000 §8.1). The
+        /// ClientHello alone does not pass here: a client has no limit.
+        fn transmit(self: *Connection, direct: ?DirectSendFn, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize {
+            if (!self.withinAmplification(data.len)) {
+                self.amplification_blocked.store(true, .release);
+                return error.AmplificationLimited;
             }
-            // Test mode: no endpoint sender installed; pretend all bytes were sent.
-            if (data.len == 141) {
-                logger.debugPrint("No sender_fn, test mode - pretending 141 bytes sent\n", .{});
-            }
-            self.addTxUnvalidated(data.len);
-            return data.len;
+            const sent = if (direct) |f|
+                try f(peer, data)
+            else if (self.sender_fn) |f|
+                (if (self.sender_ctx) |ctx| try f(ctx, self, data) else data.len)
+            else
+                data.len;
+            self.addTxUnvalidated(sent);
+            return sent;
         }
 
         fn quicVarintLen(value: usize) usize {

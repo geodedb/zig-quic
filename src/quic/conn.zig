@@ -841,6 +841,17 @@ pub const Connection = struct {
     address_validated: bool = false,
     bytes_rx_unvalidated: u64 = 0,
     bytes_tx_unvalidated: u64 = 0,
+    /// Bytes of the packet that changed the peer's address, credited before
+    /// that packet is authenticated so that PATH_CHALLENGE can go out.
+    rx_credited_early: u64 = 0,
+    /// The anti-amplification limit held back a datagram. The next datagram
+    /// from the client sends what is missing. Atomic: a sender may hold
+    /// Connection.mu or endpoint_rx_serial_mu.
+    amplification_blocked: std.atomic.Value(bool) = .init(false),
+    /// Initial packets still to be answered, once per datagram: with an ACK,
+    /// and on a server with its flight. endpoint_rx_serial_mu.
+    initial_ack_owed: bool = false,
+    initial_flight_owed: bool = false,
     // Retry token buffer - use .empty for safe default (Zig 0.15 ArrayListUnmanaged)
     initial_token: std.ArrayList(u8) = .empty,
     // Retry tracking (RFC 9000 §7.4.1 / RFC 9001 §5.8).
@@ -1428,6 +1439,10 @@ pub const Connection = struct {
         self.address_validated = (role == .Client); // Clients don't need address validation
         self.bytes_rx_unvalidated = 0;
         self.bytes_tx_unvalidated = 0;
+        self.rx_credited_early = 0;
+        self.amplification_blocked = .init(false);
+        self.initial_ack_owed = false;
+        self.initial_flight_owed = false;
         self.retry_sent = false;
         self.retry_received = false;
         self.retry_packets_observed = 0;
@@ -2146,34 +2161,26 @@ pub const Connection = struct {
         if (integ_limit) |v| self.aead_integrity_limit = v;
     }
 
-    /// Return true if anti-amplification budget permits sending (server before validation).
-    /// RFC 9000 §8.1 caps a server's response to three times the amount of data
-    /// received before the client address is validated. Uses division (tx/3 <=
-    /// rx) to avoid overflow for very large counters.
-    ///
-    /// Localhost exemption: when `exempt_localhost` is true (default), loopback
-    /// addresses are always permitted. This mirrors `overAmplification()`.
+    /// Bytes that may still be sent to an address that is not validated: three
+    /// times the bytes received from it, less those sent (RFC 9000 §8.1). No
+    /// limit applies after validation, nor on loopback while
+    /// `exempt_localhost` is set (QuicConfig.exempt_localhost, default true).
+    fn amplificationCredit(self: *const Connection) u64 {
+        if (self.address_validated or (self.exempt_localhost and self.isLocalhost())) return std.math.maxInt(u64);
+        const limit = @as(u128, self.bytes_rx_unvalidated) * 3;
+        return @intCast(@min(limit -| self.bytes_tx_unvalidated, std.math.maxInt(u64)));
+    }
+
+    /// Whether a datagram of `len` bytes stays within the anti-amplification
+    /// limit. Every send checks this in `transmit` (methods_a.zig).
+    pub fn withinAmplification(self: *const Connection, len: usize) bool {
+        return len <= self.amplificationCredit();
+    }
+
+    /// Whether the anti-amplification limit leaves room for any byte. A packet
+    /// may still be too large, so `send` can refuse it nevertheless.
     pub fn canSendUnderAmplification(self: *const Connection) bool {
-        if (self.address_validated) return true;
-
-        // Exempt localhost connections from amplification protection when configured.
-        // Controlled by QuicConfig.exempt_localhost (default true) so operators can
-        // enforce strict RFC 9000 §8.1 even on loopback for conformance testing.
-        const is_local = self.isLocalhost();
-        if (self.exempt_localhost and is_local) return true;
-
-        const result = (self.bytes_tx_unvalidated / 3) <= self.bytes_rx_unvalidated;
-
-        logger.debugPrint("[AMPLIFICATION] validated={} isLocalhost={} rx={} tx={} tx/3={} allow={}\n", .{
-            false,
-            is_local,
-            self.bytes_rx_unvalidated,
-            self.bytes_tx_unvalidated,
-            self.bytes_tx_unvalidated / 3,
-            result,
-        });
-
-        return result;
+        return self.withinAmplification(1);
     }
 
     /// Length in bytes of the packet number field of 1-RTT packet `pn`.
@@ -2236,22 +2243,9 @@ pub const Connection = struct {
         return false;
     }
 
-    /// Return true if we are currently over the anti-amplification limit.
-    /// RFC 9000 §8.1 states that an endpoint must limit the data it sends to
-    /// thrice the amount received until validation, unless exempt (e.g.,
-    /// localhost in our implementation-specific carve-out).
-    /// Return true if currently exceeding allowed 3x amplification limit.
+    /// Whether the anti-amplification limit is used up.
     pub fn overAmplification(self: *const Connection) bool {
-        if (self.address_validated) return false;
-
-        // CANARY: REQ=REQ-TRANSPORT-001; FEATURE="AmplificationProtection"; ASPECT=LocalhostExemption; STATUS=IMPLEMENTED; OWNER=transport; UPDATED=2025-10-15
-        // Exempt localhost connections from amplification protection when configured (#124).
-        // Controlled by QuicConfig.exempt_localhost (default true) so operators can
-        // enforce strict RFC 9000 §8.1 even on loopback for conformance testing.
-        if (self.exempt_localhost and self.isLocalhost()) return false;
-
-        // Apply standard amplification protection for non-localhost connections
-        return (self.bytes_tx_unvalidated / 3) > self.bytes_rx_unvalidated;
+        return !self.canSendUnderAmplification();
     }
 
     /// Saturating add to RX unvalidated counter to avoid wrap.
@@ -2262,9 +2256,8 @@ pub const Connection = struct {
         if (self.address_validated or n == 0) return;
         const max = std.math.maxInt(u64);
         const add: u64 = @intCast(n);
-        // Handshake recovery waits while the budget is spent.
-        const was_over = self.overAmplification();
-        defer if (was_over) self.markPtoDirty();
+        // Handshake recovery waits while the credit is too small for a probe.
+        defer self.markPtoDirty();
         if (self.bytes_rx_unvalidated > max - add) {
             self.bytes_rx_unvalidated = max;
         } else {
@@ -2333,6 +2326,7 @@ pub const Connection = struct {
     pub const setPtoExpiredInitial = methods_a.setPtoExpiredInitial;
     pub const setPtoExpiredHandshake = methods_a.setPtoExpiredHandshake;
     pub const setPtoExpiredApp = methods_a.setPtoExpiredApp;
+    pub const sendDirect = methods_a.sendDirect;
     pub const sendPathChallenge = methods_a.sendPathChallenge;
     pub const sendPathChallengeAt = methods_a.sendPathChallengeAt;
     pub const onPathValidationTimeout = methods_a.onPathValidationTimeout;
@@ -2384,6 +2378,7 @@ pub const Connection = struct {
     pub const sendPtoProbeInitial = methods_crypto.sendPtoProbeInitial;
     pub const sendPtoProbeHandshake = methods_crypto.sendPtoProbeHandshake;
     pub const canSendCrypto = methods_crypto.canSendCrypto;
+    pub const handshakeProbeBlocked = methods_crypto.handshakeProbeBlocked;
     pub const handshakePtoDeadlineNs = methods_crypto.handshakePtoDeadlineNs;
     pub const noteCryptoSent = methods_crypto.noteCryptoSent;
     pub const notePendingInitialSent = methods_crypto.notePendingInitialSent;

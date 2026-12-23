@@ -49,8 +49,8 @@ inline fn hashSockaddr(sa: *const posix.sockaddr.storage, len: u32) u64 {
 }
 
 // CANARY: REQ=REQ-QUIC-HC-081; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeSendAccounting; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
-fn sendHandshakeDatagramFull(send_fn: SendFn, peer: conn_mod.SockAddr, data: []const u8, comptime label: []const u8) bool {
-    const sent = send_fn(peer, data) catch |err| {
+fn sendHandshakeDatagramFull(conn: *conn_mod.Connection, send_fn: SendFn, peer: conn_mod.SockAddr, data: []const u8, comptime label: []const u8) bool {
+    const sent = conn.sendDirect(send_fn, peer, data) catch |err| {
         logger.warn("{s} send failed: {s}", .{ label, @errorName(err) });
         return false;
     };
@@ -339,6 +339,19 @@ fn processHandshakeResolvedWithHeader(
         conn.*.recordAckElicitingRx(.Handshake, now_ns);
     }
 
+    // This packet validated the client's address: send the rest of a flight
+    // that the anti-amplification limit held back.
+    if (conn.role == .Server) {
+        var hs_ctx = handshake_integration.HandshakeContext{
+            .conn = conn,
+            .peer = peer,
+            .allocator = ctx.allocator,
+            .send_fn = send_fn,
+            .cfg = ctx.cfg,
+        };
+        handshake_integration.resumeBlockedFlight(&hs_ctx);
+    }
+
     // Send pending Handshake CRYPTO data (e.g., server Finished, client Finished)
     if (conn.*.hs_tx_keys) |tx_keys| {
         // Poll TLS Context for Handshake-level CRYPTO data
@@ -410,7 +423,7 @@ fn processHandshakeResolvedWithHeader(
 
                 if (pkt) |bytes_out| {
                     defer ctx.allocator.free(bytes_out);
-                    if (!sendHandshakeDatagramFull(send_fn, peer, bytes_out, "Handshake CRYPTO")) return;
+                    if (!sendHandshakeDatagramFull(conn, send_fn, peer, bytes_out, "Handshake CRYPTO")) return;
                     conn.*.noteCryptoSent(.Handshake, conn.*.pn_handshake_tx, crypto_frame_offset, chunk.len);
                     conn.*.onPacketSent(.Handshake, conn.*.pn_handshake_tx, bytes_out.len, true);
                     conn.*.pn_handshake_tx +%= 1;
@@ -470,7 +483,7 @@ fn processHandshakeResolvedWithHeader(
 
             if (pkt) |bytes_out| {
                 defer ctx.allocator.free(bytes_out);
-                if (sendHandshakeDatagramFull(send_fn, peer, bytes_out, "Handshake ACK")) {
+                if (sendHandshakeDatagramFull(conn, send_fn, peer, bytes_out, "Handshake ACK")) {
                     // ACK-only packet is not ack-eliciting
                     conn.*.pn_handshake_tx +%= 1;
                 }
