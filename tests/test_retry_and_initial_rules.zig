@@ -366,3 +366,202 @@ test "an application thread can write while a Retry is processed" {
         try f.pair.poll();
     }
 }
+
+/// Frames that must not appear in an Initial packet, or not like this.
+const bad_frames = [_]struct { name: []const u8, bytes: []const u8 }{
+    .{ .name = "unknown type", .bytes = &.{0x3f} },
+    .{ .name = "truncated CRYPTO", .bytes = &.{ 0x06, 0x00, 0x20, 0x01 } },
+    .{ .name = "truncated ACK", .bytes = &.{ 0x02, 0x00 } },
+    .{ .name = "ACK of a packet that was not sent", .bytes = &.{ 0x02, 0x3f, 0x00, 0x00, 0x00 } },
+    .{ .name = "ACK range below zero", .bytes = &.{ 0x02, 0x00, 0x00, 0x00, 0x05 } },
+    .{ .name = "STREAM", .bytes = &.{ 0x0a, 0x00, 0x01, 0x78 } },
+    .{ .name = "MAX_DATA", .bytes = &.{ 0x10, 0x01 } },
+    .{ .name = "HANDSHAKE_DONE", .bytes = &.{0x1e} },
+    .{ .name = "application CONNECTION_CLOSE", .bytes = &.{ 0x1d, 0x00, 0x00 } },
+};
+
+/// What a dropped Initial packet must leave alone.
+const RxState = struct {
+    received: @FieldType(Connection, "pn_initial"),
+    eliciting: u64,
+    sent: [3]u64,
+    crypto: u64,
+    buffered: usize,
+    probes: u32,
+    scid: @FieldType(Connection, "peer_initial_scid"),
+    closed: bool,
+
+    fn of(c: *const Connection) RxState {
+        return .{
+            .received = c.pn_initial,
+            .eliciting = c.last_ack_eliciting_rx_initial_ns,
+            .sent = .{ c.pn_initial_tx, c.pn_handshake_tx, c.pn_app_tx },
+            .crypto = c.crypto_rx_off_initial,
+            .buffered = c.crypto_buffer_initial.fragments.items.len,
+            .probes = c.pto_initial_count,
+            .scid = c.peer_initial_scid,
+            .closed = c.closed,
+        };
+    }
+};
+
+test "an Initial packet with a frame that is not allowed is dropped whole" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    for ([_]support.api.Role{ .Client, .Server }) |role| for (bad_frames) |bad| {
+        errdefer std.debug.print("{s}: {s}\n", .{ @tagName(role), bad.name });
+        var f: Fixture = undefined;
+        try f.start(id, false);
+        defer f.pair.stop();
+        const s = try f.serverFlight();
+        const conn = if (role == .Client) f.pair.conn else s;
+
+        // Before the bad frame: PADDING, a PING, which would be acknowledged,
+        // and CRYPTO data behind a gap, which would be buffered.
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(a);
+        try payload.appendNTimes(a, 0, 1100);
+        try payload.append(a, 0x01);
+        try support.appendCrypto(&payload, 5000, "data");
+        try payload.appendSlice(a, bad.bytes);
+        // More than one packet number ahead, so that it would be the largest.
+        const before = RxState.of(conn);
+        try injectInitial(&f, if (role == .Client) .client else .server, payload.items, 40, null);
+        try testing.expectEqualDeep(before, RxState.of(conn));
+        try f.complete();
+    };
+}
+
+test "a malformed packet in front of the ClientHello does not disturb the handshake" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var f: Fixture = undefined;
+    try f.start(id, false);
+    defer f.pair.stop();
+    try injectInitial(&f, .server, &([_]u8{0} ** 1100 ++ [_]u8{0x3f}), 0, null);
+    try f.complete();
+}
+
+test "a CONNECTION_CLOSE in an Initial packet does not close" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    for ([_]support.api.Role{ .Client, .Server }) |role| {
+        errdefer std.debug.print("{s}\n", .{@tagName(role)});
+        var f: Fixture = undefined;
+        try f.start(id, false);
+        defer f.pair.stop();
+        const s = try f.serverFlight();
+        const conn = if (role == .Client) f.pair.conn else s;
+        try injectInitial(&f, if (role == .Client) .client else .server, &([_]u8{0} ** 1100 ++ [_]u8{ 0x1c, 0x02, 0x00, 0x00 }), 0, null);
+        try testing.expect(conn.pn_initial.have_any); // the packet is valid
+        try testing.expect(!conn.closed);
+        try f.complete();
+    }
+}
+
+test "the server's connection ID comes from the packet with the ServerHello" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const ping = [_]u8{0x01} ++ [_]u8{0} ** 1100;
+    for ([_]enum { unreadable, valid }{ .unreadable, .valid }) |kind| {
+        errdefer std.debug.print("{s}\n", .{@tagName(kind)});
+        var f: Fixture = undefined;
+        try f.start(id, false);
+        defer f.pair.stop();
+        const c = f.pair.conn;
+        const s = try f.serverFlight();
+        if (kind == .valid) {
+            try injectInitial(&f, .client, &ping, 0, &other_cid);
+            try testing.expect(c.pn_initial.have_any);
+        } else {
+            // The right header, protected with keys of the wrong direction.
+            const odcid = c.original_dcid.bytes[0..c.original_dcid.len];
+            const bytes = try packet.encodeInitialProtected(a, c.version, c.our_scid.bytes[0..c.our_scid.len], &other_cid, "", 0, 4, &ping, packet.initialAeadKeys(false, true, odcid).rx);
+            defer a.free(bytes);
+            f.pair.client.testInject(c.peer, bytes);
+            try testing.expect(!c.peer_initial_scid_set);
+        }
+        // Read the ServerHello alone. From then on the connection ID is fixed.
+        const deadline = nowMs() + wait_ms;
+        while (c.hs_rx_keys == null) {
+            try testing.expect(nowMs() < deadline);
+            try f.pair.pollClient();
+        }
+        const server_scid = s.our_scid.bytes[0..s.our_scid.len];
+        try testing.expectEqualSlices(u8, server_scid, c.peer_initial_scid.bytes[0..c.peer_initial_scid.len]);
+        try injectInitial(&f, .client, &ping, 50, &other_cid);
+        try testing.expectEqualSlices(u8, server_scid, c.peer_initial_scid.bytes[0..c.peer_initial_scid.len]);
+        try f.complete();
+    }
+}
+
+/// Check that no two Initial packets of the server share a packet number.
+/// Attempts that failed count as well.
+fn expectDistinctNumbers(f: *Fixture) !void {
+    const odcid = f.pair.conn.original_dcid.bytes[0..f.pair.conn.original_dcid.len];
+    const keys = packet.initialAeadKeys(false, true, odcid).tx;
+    var seen: std.AutoHashMapUnmanaged(u64, []u8) = .empty;
+    defer {
+        var it = seen.valueIterator();
+        while (it.next()) |bytes| a.free(bytes.*);
+        seen.deinit(a);
+    }
+    while (f.pair.server.capturePop()) |sent| {
+        defer a.free(sent.bytes);
+        if (sent.bytes[0] & 0xf0 != 0xc0) continue;
+        const bytes = try support.SendFault.firstPacket(sent.bytes);
+        const decoded = try packet.decodeInitialProtected(a, bytes, keys);
+        defer a.free(decoded.payload);
+        const entry = try seen.getOrPut(a, decoded.packet_number);
+        if (entry.found_existing) {
+            errdefer std.debug.print("Initial packet number {d} used twice\n", .{decoded.packet_number});
+            try testing.expectEqualSlices(u8, entry.value_ptr.*, bytes);
+        } else entry.value_ptr.* = try a.dupe(u8, bytes);
+    }
+    try testing.expect(seen.count() >= 2);
+}
+
+test "no packet takes the number of an Initial packet that waits to be sent" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var f: Fixture = undefined;
+    try f.start(id, false);
+    defer f.pair.stop();
+    const c = f.pair.conn;
+    f.pair.server.test_capture_enabled = true;
+    var fault: support.SendFault = undefined;
+    // The ACK and the datagram with ServerHello and the first Handshake packet.
+    fault.install(&f.pair.server, 2);
+    defer fault.remove();
+    const deadline = nowMs() + wait_ms;
+    while (fault.remaining > 0) {
+        try testing.expect(nowMs() < deadline);
+        try f.pair.pollServer();
+    }
+    const s = f.pair.accepted.?;
+    const waiting = s.pending_initial_packet orelse return error.NothingWaits;
+    const number = s.pn_initial_tx;
+
+    // The client repeats its ClientHello. The server's socket is still full.
+    var hello: std.ArrayList(u8) = .empty;
+    defer hello.deinit(a);
+    try support.appendCrypto(&hello, 0, c.crypto_retx_initial.?);
+    try hello.appendNTimes(a, 0, 1150 -| hello.items.len);
+    fault.remaining = 1;
+    try injectInitial(&f, .server, hello.items, 1, null);
+    try testing.expectEqual(@as(usize, 0), fault.remaining);
+    try testing.expectEqual(waiting.ptr, s.pending_initial_packet.?.ptr);
+    try testing.expectEqual(number, s.pn_initial_tx);
+
+    // Now it has room: the packet goes out, then the ACK that waited for it.
+    try injectInitial(&f, .server, hello.items, 2, null);
+    try testing.expect(s.pending_initial_packet == null);
+    try testing.expectEqual(number + 2, s.pn_initial_tx);
+    try f.complete();
+    try expectDistinctNumbers(&f);
+}

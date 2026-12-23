@@ -642,6 +642,53 @@ pub fn processInitial(
     processInitialResolved(ctx, peer, bytes, version, header, token_bytes, conn);
 }
 
+/// Take the server's connection ID from an Initial packet that passed every
+/// check. Returns whether the packet may be processed.
+///
+/// Keep peer_initial_dcid unchanged: it tracks the client's current Initial
+/// destination CID and is used for Initial key derivation (RFC 9001 §5.2).
+///
+/// Anyone who saw the first Initial can build such a packet, so its connection
+/// ID counts only until another packet brings the ServerHello that TLS
+/// accepts. From then on, RFC 9000 §7.2 applies: a packet with a different
+/// source connection ID is discarded.
+fn adoptServerCid(conn: *conn_mod.Connection, scid: []const u8) bool {
+    if (scid.len > conn.peer_initial_scid.bytes.len) return false;
+    if (conn.peer_initial_scid_set) {
+        if (std.mem.eql(u8, scid, conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len])) return true;
+        if (conn.hs_rx_keys != null) return false;
+    }
+    conn.peer_initial_scid.len = @intCast(scid.len);
+    @memcpy(conn.peer_initial_scid.bytes[0..scid.len], scid);
+    conn.peer_initial_scid_set = true;
+    conn.expected_rx_dcid_len = null;
+    return true;
+}
+
+/// Check every frame of an Initial packet before any of them takes effect.
+///
+/// RFC 9000 §12.4 makes a malformed or forbidden frame a connection error, but
+/// Initial keys derive from public values (RFC 9001 §5.2): the packet may not
+/// come from the peer at all. So the caller drops the whole packet, as RFC
+/// 9000 §17.2.2 permits for frames that do not belong in it.
+fn checkInitialFrames(conn: *const conn_mod.Connection, payload: []const u8) !void {
+    if (payload.len == 0) return error.NoFrames;
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        const frame_type = payload[offset];
+        var fr = try frame.decodeOne(payload[offset..]);
+        fr.anchor();
+        offset += fr.n;
+        switch (fr.f) {
+            .padding, .ping, .crypto => {},
+            .ack => |ack| try conn.checkAck(.Initial, ack.largest, ack.first_range, ack.ranges),
+            // Only the transport's CONNECTION_CLOSE is allowed (§12.5).
+            .connection_close => if (frame_type != @intFromEnum(frame.FrameType.CONNECTION_CLOSE)) return error.FrameNotAllowed,
+            else => return error.FrameNotAllowed,
+        }
+    }
+}
+
 pub fn processInitialResolved(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -651,18 +698,6 @@ pub fn processInitialResolved(
     token_bytes: []const u8,
     conn: *conn_mod.Connection,
 ) void {
-    // For client connections, cache the server Initial SCID for subsequent short-header
-    // routing. Keep peer_initial_dcid unchanged: it tracks the client's current Initial
-    // destination CID and is used for Initial key derivation (RFC 9001 §5.2).
-    if (conn.role == .Client and !conn.peer_initial_scid_set) {
-        conn.peer_initial_scid.len = @intCast(@min(header.scid.len, conn.peer_initial_scid.bytes.len));
-        if (conn.peer_initial_scid.len > 0) {
-            @memcpy(conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len], header.scid[0..conn.peer_initial_scid.len]);
-        }
-        conn.peer_initial_scid_set = true;
-        conn.expected_rx_dcid_len = null;
-    }
-
     // RFC 9001 §4.9.1: Once Initial keys are discarded, endpoints MUST drop
     // all Initial packets. Never re-derive Initial keys after key discard.
     if (conn.initial_keys_dropped) {
@@ -812,6 +847,14 @@ pub fn processInitialResolved(
         conn.addRxUnvalidated(bytes.len);
     }
 
+    // A packet that is dropped here was not processed: it is not acknowledged
+    // and not recorded (RFC 9000 §13.1).
+    checkInitialFrames(conn, decrypted.payload) catch |err| {
+        logger.debugPrint("processInitial: dropping a malformed packet: {}\n", .{err});
+        return;
+    };
+    if (conn.role == .Client and !adoptServerCid(conn, header.scid)) return;
+
     // Parse frames from decrypted payload
     var offset: usize = 0;
     var saw_crypto: bool = false;
@@ -823,23 +866,9 @@ pub fn processInitialResolved(
     while (offset < decrypted.payload.len) {
         logger.debugPrint("[processInitial] Decoding frame at offset {}/{}\n", .{ offset, decrypted.payload.len });
         var fr = frame.decodeOne(decrypted.payload[offset..]) catch |err| {
-            const first_byte = if (offset < decrypted.payload.len) decrypted.payload[offset] else 0;
-            // RFC 9000 §12.4: "An endpoint MUST treat the receipt of a frame of
-            // unknown type as a connection error of type FRAME_ENCODING_ERROR."
-            // The same applies to malformed/truncated frames. Unlike transport
-            // parameters or reserved bits, unknown frame *types* are not ignored.
-            // Mirror the 1-RTT path (module_b2.processFrames) instead of silently
-            // dropping the rest of the packet.
-            logger.debugPrint("[processInitial] Frame decode error at offset {}: {} (first_byte=0x{X:0>2}) -> FRAME_ENCODING_ERROR\n", .{ offset, err, first_byte });
-            // A 1-RTT packet when the 1-RTT keys exist: under Connection.mu,
-            // like every 1-RTT send (SONNY-6654).
-            conn.lockForEndpoint();
-            conn.sendConnectionClose(0x07, "FRAME_ENCODING_ERROR") catch |close_err| {
-                logger.debugPrint("[processInitial] Failed to send CONNECTION_CLOSE for frame error: {}\n", .{close_err});
-            };
-            conn.markClosed();
-            conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            break;
+            // checkInitialFrames has decoded the same bytes.
+            logger.err("processInitial: frame at offset {} not decoded: {}", .{ offset, err });
+            return;
         };
         // ACK ranges into this copy, not decodeOne's dead stack frame (SONNY-6673).
         fr.anchor();
@@ -882,12 +911,9 @@ pub fn processInitialResolved(
             .ack => |a| {
                 // Process ACK frame for PTO cancellation
                 conn.onAckReceivedSpace(.Initial, a.largest, a.first_range, a.ranges, a.ecn) catch |err| {
-                    // Initial keys derive from public values (RFC 9001
-                    // §5.2), so an observer can forge this packet. Closing
-                    // would let it end the connection: drop the rest of
-                    // the packet instead.
-                    logger.debugPrint("[processInitial] ACK refused, dropping the rest of the packet: {}\n", .{err});
-                    break;
+                    // checkInitialFrames has accepted this ACK.
+                    logger.err("processInitial: ACK refused: {}", .{err});
+                    return;
                 };
 
                 // Cancel Initial PTO timer
@@ -900,8 +926,9 @@ pub fn processInitialResolved(
                 saw_ack_eliciting = true;
             },
             else => {
-                // Other frames are unexpected in Initial packets but ignored per RFC 9000 §12.4
-                logger.debugPrint("processInitial: Unexpected frame type in Initial packet\n", .{});
+                // Only CONNECTION_CLOSE gets here, see checkInitialFrames.
+                // It proves nothing about its sender, so it is not obeyed.
+                logger.debugPrint("processInitial: CONNECTION_CLOSE in Initial packet ignored\n", .{});
             },
         }
     }
@@ -927,6 +954,7 @@ pub fn processInitialResolved(
         if (conn.role == .Server) "Server" else "Client",
         saw_crypto,
     });
+    var acknowledged = false;
     if (conn.role == .Server and saw_crypto) {
         // Acknowledge the client's Initial before sending the ServerHello
         // flight. The client drops its Initial keys once that flight gives
@@ -935,7 +963,12 @@ pub fn processInitialResolved(
         // sample: its first application PTO then used the 333 ms initial RTT,
         // about 1 s (RFC 9002 §5.1, §6.2.2; RFC 9000 §13.2.1 asks for the
         // acknowledgement to be sent promptly). SONNY-6522, NEWGAP-11.
-        sendInitialAck(ctx, peer, conn, version);
+        // A packet that waits to be coalesced already contains the next packet
+        // number, so the ACK waits until it is sent.
+        if (conn.pending_initial_packet == null) {
+            sendInitialAck(ctx, peer, conn, version);
+            acknowledged = true;
+        }
         logger.debugPrint("[processInitial] Attempting to send ServerHello...\n", .{});
         // ServerHello must be sent in Initial packet (RFC 9001 §4.1.1)
         var hs_ctx = handshake_integration.HandshakeContext{
@@ -979,7 +1012,6 @@ pub fn processInitialResolved(
 
     // The server acknowledges before sending its own flight, see above.
     // A probe without CRYPTO is acknowledged too (RFC 9000 §13.2.1).
-    const acknowledged = conn.role == .Server and saw_crypto;
     if (saw_ack_eliciting and !acknowledged and conn.pending_initial_packet == null and conn.canSendUnderAmplification()) sendInitialAck(ctx, peer, conn, version);
 }
 

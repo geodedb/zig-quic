@@ -2380,6 +2380,7 @@ pub const Connection = struct {
     pub const teardownStream = methods_b.teardownStream;
     pub const onAckReceived = methods_b.onAckReceived;
     pub const onAckReceivedSpace = methods_b.onAckReceivedSpace;
+    pub const checkAck = methods_b.checkAck;
     pub const trackedPacketLost = methods_b.trackedPacketLost;
     pub const resetPtoBackoffInitial = methods_b.resetPtoBackoffInitial;
     pub const resetPtoBackoffHandshake = methods_b.resetPtoBackoffHandshake;

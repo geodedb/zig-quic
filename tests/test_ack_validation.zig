@@ -8,8 +8,8 @@
 //!
 //! In the Handshake and 1-RTT spaces a refused ACK closes the connection.
 //! Initial keys derive from public values, so anyone who sees the first
-//! datagram can forge an Initial packet: there the rest of the packet is
-//! dropped and the connection survives.
+//! datagram can forge an Initial packet: there the whole packet is dropped
+//! and the connection survives.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -206,8 +206,11 @@ const Pair = struct {
                 @memcpy(padded[0..payload.len], payload);
                 const pkt = try packet.encodeInitialProtected(testing.allocator, c.version, odcid, c.our_scid.bytes[0..c.our_scid.len], "", @intCast(pn), 2, &padded, packet.initialAeadKeys(false, true, odcid).rx);
                 defer testing.allocator.free(pkt);
-                try testing.expectEqual(pkt.len, try c.send(pkt));
                 c.pn_initial_tx += 1;
+                // Processed on return. A dropped packet leaves no trace to
+                // wait for: it is not recorded as received.
+                self.server.testInject(s.peer, pkt);
+                return;
             },
             .Handshake => {
                 const keys = s.hs_rx_keys orelse return error.MissingHandshakeKeys;
@@ -264,12 +267,15 @@ test "an Initial packet with a bad ACK is dropped and the handshake still comple
         const next = nextPn(s, .Initial);
         const before = State.of(s, .Initial);
         const last_eliciting = s.last_ack_eliciting_rx_initial_ns;
+        const received = s.pn_initial;
 
-        // A PING after the ACK shows whether the rest is processed.
+        // PING frames around the ACK show whether the rest is processed.
         var buf: [64]u8 = undefined;
-        const ack = try bad.write(next, &buf);
-        buf[ack.len] = 0x01;
-        try pair.deliver(s, .Initial, buf[0 .. ack.len + 1]);
+        buf[0] = 0x01;
+        const ack = try bad.write(next, buf[1..]);
+        buf[1 + ack.len] = 0x01;
+        try pair.deliver(s, .Initial, buf[0 .. ack.len + 2]);
+        try testing.expectEqual(received, s.pn_initial);
 
         try testing.expectEqual(before, State.of(s, .Initial));
         try testing.expectEqual(last_eliciting, s.last_ack_eliciting_rx_initial_ns);
