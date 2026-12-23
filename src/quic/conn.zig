@@ -603,6 +603,12 @@ pub const Connection = struct {
     /// Installing packet protection keys from a TLS secret failed. TLS has
     /// consumed the message by then, so the handshake cannot continue.
     key_install_error: ?anyerror = null,
+    /// TLS, or what QUIC does with its results, has failed for good: the
+    /// handshake cannot continue. Unlike `last_handshake_error`, not set for
+    /// input that QUIC refuses before TLS sees it.
+    handshake_failed: bool = false,
+    /// Code of the CONNECTION_CLOSE with which the peer ended the handshake.
+    peer_close_code: ?u64 = null,
     /// Deferred handshake output. A client sets it while its Finished waits in
     /// pending_hs_messages, a server while HANDSHAKE_DONE could not be sent.
     /// On the server, also set when `flushServerFlight` could not send the
@@ -1419,6 +1425,8 @@ pub const Connection = struct {
         self.hs_send_timer_armed = false;
         self.last_handshake_error = null;
         self.key_install_error = null;
+        self.handshake_failed = false;
+        self.peer_close_code = null;
         self.session_ticket_sent = false;
         self.zero_rtt_keys = null;
         self.zero_rtt_enabled = false;
@@ -1724,15 +1732,22 @@ pub const Connection = struct {
         self.crypto_order = .init(if (self.role == .Client) .client else .server);
     }
 
+    /// Pin the connection for a poll worker; false once a destroy has started.
+    /// The caller knows from a lock that it is alive: Endpoint.mu, or the lock
+    /// of a route cache slot or side set that holds it.
+    ///
+    /// Destroying is the reverse: set `endpoint_destroying`, then read the
+    /// refs. Both sides are sequentially consistent, so at least one sees the
+    /// other. With acquire and release alone, both could miss it.
     pub fn acquireEndpointRxRef(self: *Connection) bool {
         while (true) {
             if (self.endpoint_destroying.load(.acquire)) return false;
             const refs = self.endpoint_rx_refs.load(.acquire);
             if (refs == std.math.maxInt(u32)) return false;
-            if (self.endpoint_rx_refs.cmpxchgWeak(refs, refs + 1, .acq_rel, .acquire)) |_| {
+            if (self.endpoint_rx_refs.cmpxchgWeak(refs, refs + 1, .seq_cst, .acquire)) |_| {
                 continue;
             }
-            if (self.endpoint_destroying.load(.acquire)) {
+            if (self.endpoint_destroying.load(.seq_cst)) {
                 self.releaseEndpointRxRef();
                 return false;
             }
@@ -1763,7 +1778,7 @@ pub const Connection = struct {
     /// Refuse new endpoint RX refs from now on. Non-blocking; safe under
     /// `Endpoint.mu`.
     pub fn markEndpointDestroying(self: *Connection) void {
-        self.endpoint_destroying.store(true, .release);
+        self.endpoint_destroying.store(true, .seq_cst);
     }
 
     /// How long `lockForSend` defers to a waiting endpoint thread: at most
@@ -1815,23 +1830,29 @@ pub const Connection = struct {
 
     /// True while at least one poll worker still pins this connection.
     pub fn hasEndpointRxRefs(self: *const Connection) bool {
-        return self.endpoint_rx_refs.load(.acquire) != 0;
+        return self.endpoint_rx_refs.load(.seq_cst) != 0;
     }
 
     /// Block until no poll worker pins this connection. Call only after
     /// `markEndpointDestroying` (otherwise new refs can keep arriving) and
     /// never while holding `Endpoint.mu`.
+    ///
+    /// The caller frees the connection next, so cancelling its task must not
+    /// end the wait. The cancellation takes effect at the task's next
+    /// cancelation point instead.
     pub fn waitEndpointRxRefsDrained(self: *Connection) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        var canceled = false;
+        defer if (canceled) io.recancel();
         while (true) {
-            const refs = self.endpoint_rx_refs.load(.acquire);
+            const refs = self.endpoint_rx_refs.load(.seq_cst);
             if (refs == 0) return;
             const timeout: std.Io.Timeout = .{ .duration = .{
                 .raw = std.Io.Duration.fromNanoseconds(10 * std.time.ns_per_ms),
                 .clock = .awake,
             } };
             io.futexWaitTimeout(u32, &self.endpoint_rx_refs.raw, refs, timeout) catch |err| switch (err) {
-                error.Canceled => return,
+                error.Canceled => canceled = true,
             };
         }
     }
@@ -2152,6 +2173,12 @@ pub const Connection = struct {
     /// Install an optional readable-stream callback. The callback is invoked
     /// after `pushStreamFrame()` releases `Connection.mu`, so it can enqueue
     /// application work without participating in QUIC's connection lock order.
+    ///
+    /// It runs inside a poll, on a thread that holds a reference to the
+    /// connection. It must not connect, destroy a connection or poll on the
+    /// same endpoint: that can wait for this thread itself. `ctx` must outlive
+    /// the connection, because clearRxReadyNotifier does not wait for a
+    /// callback that is running.
     pub fn setRxReadyNotifier(
         self: *Connection,
         ctx: *anyopaque,

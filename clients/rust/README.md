@@ -4,9 +4,10 @@ Simple QUIC test client using the quinn library for testing interoperability wit
 
 ## Prerequisites
 
-Install Rust toolchain from https://rustup.rs/ if not already installed.
+Install Rust toolchain from <https://rustup.rs/> if not already installed.
 
 **Recommended (safer)**: Use your system package manager:
+
 ```bash
 # Ubuntu/Debian
 sudo apt install rustc cargo
@@ -19,6 +20,7 @@ sudo pacman -S rust
 ```
 
 **Alternative**: Download from rustup.rs (review the script first):
+
 ```bash
 # SECURITY NOTE: Always review scripts before executing them
 # Download first, inspect, then run:
@@ -66,7 +68,7 @@ RUST_LOG=info cargo run --release -- 127.0.0.1:4433
 Start the QUIC server in one terminal:
 
 ```bash
-./zig-out/bin/quic-server --bind 127.0.0.1:4433 --insecure
+./zig-out/bin/quic-server --bind 127.0.0.1:4433
 ```
 
 In another terminal, build and run the client:

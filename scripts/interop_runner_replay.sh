@@ -189,7 +189,7 @@ fi
   -r "${SCRIPT_DIR}/interop-runner-requirements.lock"
 
 if [[ "$NO_BUILD" -eq 0 ]]; then
-  (cd "$ROOT" && zig build -Doptimize=ReleaseSafe cli)
+  (cd "$ROOT" && zig build -Doptimize=ReleaseSafe qns-endpoint)
   (cd "$ROOT" && docker build --platform "$DOCKER_PLATFORM" -f interop/Dockerfile -t "$IMAGE_TAG" .)
 fi
 

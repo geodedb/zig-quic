@@ -283,6 +283,9 @@ pub const IncomingProcessor = struct {
 ///
 /// RFC 9000 §6.2: Client receiving VN MUST select a compatible version
 /// RFC 9369: QUIC v2 version negotiation
+///
+/// Holds an RX reference to the connection, and its endpoint_rx_serial_mu while
+/// it changes the version. The caller holds neither that nor Endpoint.mu.
 pub fn processVersionNegotiation(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -592,9 +595,6 @@ pub fn prepareInitialConnection(
             return .consumed;
         };
 
-        // Set up sender callback so connection can send packets
-        ctx.setup_sender_fn(c_new);
-
         // Register connection in map by peer + client DCID (reusing ph and key from outer scope)
         _ = ctx.conns.put(key, c_new) catch {
             c_new.deinit();
@@ -631,6 +631,11 @@ pub fn prepareInitialConnection(
             };
             c_new.accepted_enqueued = true;
         }
+
+        // Set up sender callback so connection can send packets. This also puts
+        // it into the endpoint's PTO-dirty set, which the failure paths above
+        // do not clear, so it comes last.
+        ctx.setup_sender_fn(c_new);
 
         break :blk c_new;
     };
@@ -674,6 +679,9 @@ pub fn processInitialResolved(
     token_bytes: []const u8,
     conn: *conn_mod.Connection,
 ) void {
+    // RFC 9000 §10.2: a closed connection takes no more input.
+    if (conn.closed) return;
+
     // For client connections, cache the server Initial SCID for subsequent short-header
     // routing. Keep peer_initial_dcid unchanged: it tracks the client's current Initial
     // destination CID and is used for Initial key derivation (RFC 9001 §5.2).
@@ -890,9 +898,14 @@ pub fn processInitialResolved(
                     cr.offset,
                     cr.data,
                 ) catch |err| {
-                    // Anyone who saw the first Initial can forge this packet
-                    // (RFC 9001 §5.2), so it must not end the connection:
-                    // drop it, without acknowledging it.
+                    if (conn.handshake_failed) {
+                        // TLS is gone, so nothing can complete this handshake.
+                        failInitial(ctx, conn, peer, err);
+                        return;
+                    }
+                    // TLS has not seen it. Anyone who saw the first Initial
+                    // can forge this packet (RFC 9001 §5.2), so it must not
+                    // end the connection: drop it, without acknowledging it.
                     logger.debugPrint("processInitial: handleInitialCrypto error, dropping the packet: {}\n", .{err});
                     conn.last_handshake_error = err;
                     return;
@@ -928,6 +941,17 @@ pub fn processInitialResolved(
             .ping => {
                 // PING frames are ack-eliciting
                 saw_ack_eliciting = true;
+            },
+            .connection_close => |close| if (conn.role == .Client and conn.hs_rx_keys == null) {
+                // The server refused our ClientHello and has no other keys to
+                // say so (RFC 9000 §10.2.3). Once there are Handshake keys, it
+                // uses those, and this packet may be forged. A server ignores
+                // it: a client that refused ServerHello has no other keys
+                // either, but the idle timeout ends such a connection.
+                conn.peer_close_code = close.error_code;
+                conn.last_handshake_error = error.ConnectionClosedByPeer;
+                conn.markClosed();
+                return;
             },
             else => {
                 // Other frames are unexpected in Initial packets but ignored per RFC 9000 §12.4
@@ -1004,6 +1028,18 @@ fn sendOwedInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.
     if (!conn.initial_ack_owed or conn.pending_initial_packet != null or !conn.canSendUnderAmplification()) return;
     conn.initial_ack_owed = false;
     sendInitialAck(ctx, peer, conn, version);
+}
+
+fn failInitial(ctx: *RxContext, conn: *conn_mod.Connection, peer: conn_mod.SockAddr, err: anyerror) void {
+    logger.debugPrint("processInitial: the handshake failed: {}\n", .{err});
+    var hs_ctx = handshake_integration.HandshakeContext{
+        .conn = conn,
+        .peer = peer,
+        .allocator = ctx.allocator,
+        .send_fn = ctx.send_fn,
+        .cfg = ctx.cfg,
+    };
+    handshake_integration.failInitial(&hs_ctx, err, incoming_b.cryptoErrorCode(conn.role, err));
 }
 
 /// Acknowledge the peer's Initial packets in a standalone Initial packet.

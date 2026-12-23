@@ -25,6 +25,7 @@ python3 test_client.py --host 127.0.0.1 --port 4433 -v
 ```
 
 Options:
+
 - `--host`: Server hostname (default: 127.0.0.1)
 - `--port`: Server port (default: 4433)
 - `-v, --verbose`: Enable verbose logging
@@ -34,7 +35,7 @@ Options:
 Start the QUIC server in one terminal:
 
 ```bash
-./zig-out/bin/quic-server --bind 127.0.0.1:4433 --insecure
+./zig-out/bin/quic-server --bind 127.0.0.1:4433
 ```
 
 In another terminal, activate the venv and run the client:

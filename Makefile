@@ -39,6 +39,13 @@ build:
 	$(ZIG) build $(ZIG_FLAGS)
 	$(ZIG) build cli $(ZIG_FLAGS)
 
+# Programs whose --insecure works, for tests against self-signed certificates.
+# Kept apart from zig-out/bin, whose programs always validate certificates.
+INSECURE_BIN := ./zig-out/insecure-testing/bin
+.PHONY: build-insecure-testing
+build-insecure-testing:
+	$(ZIG) build cli -Dtls-insecure-testing=true --prefix zig-out/insecure-testing $(ZIG_FLAGS)
+
 build-release:
 	$(ZIG) build $(RELEASE_FLAGS) $(ZIG_FLAGS)
 
@@ -264,7 +271,7 @@ interop-quic-go: build
 	@echo "Test 1: Zig server with quic-go client (expected to fail currently)"
 	@echo "Starting Zig server..."
 	@killall -9 quic-server 2>/dev/null || true
-	@timeout 15 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure 2>&1 | grep -v "^DEBUG: poll\|^DEBUG: Using backend\|^DEBUG: Socket fd\|^DEBUG: About to call\|^DEBUG: epoll_wait\|^DEBUG: drainReadable" > "$(LOG_DIR)/zig-server.log" &
+	@timeout 15 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop 2>&1 | grep -v "^DEBUG: poll\|^DEBUG: Using backend\|^DEBUG: Socket fd\|^DEBUG: About to call\|^DEBUG: epoll_wait\|^DEBUG: drainReadable" > "$(LOG_DIR)/zig-server.log" &
 	@sleep 2
 	@echo "Testing connection with quic-go client..."
 	@timeout 5 ./test-clients/quic-test-legacy/quicgo-client -connect 127.0.0.1:4433 -insecure 2>&1 | head -3 && echo "✓ quic-go client connected successfully" || echo "✗ quic-go client failed (expected - TLS incompatibility)"
@@ -272,7 +279,7 @@ interop-quic-go: build
 	@echo ""
 	@echo "Test 2: Server packet reception test"
 	@echo "Checking if server receives packets from quic-go client..."
-	@timeout 10 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure 2>&1 | grep -E "recvfrom got|processIncomingDatagram" > "$(LOG_DIR)/server-rx.log" &
+	@timeout 10 ./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop 2>&1 | grep -E "recvfrom got|processIncomingDatagram" > "$(LOG_DIR)/server-rx.log" &
 	@sleep 2
 	@timeout 3 ./test-clients/quic-test-legacy/quicgo-client -connect 127.0.0.1:4433 -insecure > /dev/null 2>&1 || true
 	@killall -9 quic-server 2>/dev/null || true
@@ -287,22 +294,22 @@ interop-quic-go: build
 	@echo "✓ quic-go interop tests completed (failures expected until TLS issues resolved)"
 
 # Test Zig-to-Zig interoperability
-interop-zig: build
+interop-zig: build build-insecure-testing
 	@echo "========== Testing Zig-to-Zig interop =========="
 	@echo ""
 	@echo "Test 1: Basic client-server connection"
 	@killall -9 quic-server quic-client 2>/dev/null || true
-	@./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure > "$(LOG_DIR)/zig-server.log" 2>&1 &
+	@./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop > "$(LOG_DIR)/zig-server.log" 2>&1 &
 	@sleep 1
 	@echo "Connecting Zig client to Zig server..."
-	@timeout 5 ./zig-out/bin/quic-client --connect 127.0.0.1:4433 --alpn hq-interop --insecure && echo "✓ Zig client connected successfully" || echo "✗ Zig client failed"
+	@timeout 5 $(INSECURE_BIN)/quic-client --connect 127.0.0.1:4433 --alpn hq-interop --insecure && echo "✓ Zig client connected successfully" || echo "✗ Zig client failed"
 	@killall -9 quic-server quic-client 2>/dev/null || true
 	@echo ""
 	@echo "Test 2: Multiple Zig clients"
-	@./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop --insecure > "$(LOG_DIR)/zig-server.log" 2>&1 &
+	@./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn hq-interop > "$(LOG_DIR)/zig-server.log" 2>&1 &
 	@sleep 1
 	@for i in 1 2 3; do \
-		timeout 5 ./zig-out/bin/quic-client --connect 127.0.0.1:4433 --alpn hq-interop --insecure > /dev/null 2>&1 && echo "✓ Zig client $$i connected" || echo "✗ Zig client $$i failed"; \
+		timeout 5 $(INSECURE_BIN)/quic-client --connect 127.0.0.1:4433 --alpn hq-interop --insecure > /dev/null 2>&1 && echo "✓ Zig client $$i connected" || echo "✗ Zig client $$i failed"; \
 	done
 	@killall -9 quic-server quic-client 2>/dev/null || true
 	@echo ""
@@ -331,7 +338,7 @@ test-interop-all: test interop
 interop-build: build
 	@echo "========== Building QUIC Interop Docker Image =========="
 	@echo "Building qns-endpoint binary..."
-	@$(ZIG) build $(RELEASE_FLAGS) cli || { echo "CLI build failed"; exit 1; }
+	@$(ZIG) build $(RELEASE_FLAGS) qns-endpoint || { echo "qns-endpoint build failed"; exit 1; }
 	@echo "Building Docker image..."
 	@docker build -f interop/Dockerfile \
 		--build-arg QNS_TAG=latest \
@@ -423,7 +430,7 @@ e2e-test-go: build
 	@echo "========== E2E Test: Go Client (quic-go) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > "$(LOG_DIR)/e2e-go.log" 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem > "$(LOG_DIR)/e2e-go.log" 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
@@ -450,7 +457,7 @@ e2e-test-go-comprehensive: build
 	@echo "========== E2E Comprehensive Test: Go Client (quic-go) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server with TLS..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > "$(LOG_DIR)/e2e-go-comprehensive.log" 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem > "$(LOG_DIR)/e2e-go-comprehensive.log" 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
@@ -471,7 +478,7 @@ e2e-test-python: build
 	@echo "========== E2E Test: Python Client (aioquic) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > "$(LOG_DIR)/e2e-python.log" 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem > "$(LOG_DIR)/e2e-python.log" 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
@@ -499,7 +506,7 @@ e2e-test-rust: build
 	@echo "========== E2E Test: Rust Client (quinn) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > "$(LOG_DIR)/e2e-rust.log" 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem > "$(LOG_DIR)/e2e-rust.log" 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
@@ -521,16 +528,16 @@ e2e-test-rust: build
 		fi'
 
 # E2E test with Zig client
-e2e-test-zig: build
+e2e-test-zig: build build-insecure-testing
 	@echo "========== E2E Test: Zig Client =========="
 	@bash -c 'killall quic-server quic-client 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > "$(LOG_DIR)/e2e-zig.log" 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem > "$(LOG_DIR)/e2e-zig.log" 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
 		echo "Running Zig client..."; \
-		timeout 10 ./zig-out/bin/quic-client --connect 127.0.0.1:4433 --insecure 2>&1 | tee "$(LOG_DIR)/e2e-zig-client.log"; \
+		timeout 10 $(INSECURE_BIN)/quic-client --connect 127.0.0.1:4433 --insecure 2>&1 | tee "$(LOG_DIR)/e2e-zig-client.log"; \
 		CLIENT_EXIT=$$?; \
 		kill $$SERVER_PID 2>/dev/null || true; \
 		sleep 1; \
@@ -547,16 +554,16 @@ e2e-test-zig: build
 		fi'
 
 # Comprehensive E2E test with Zig client (comprehensive test suite)
-e2e-test-zig-comprehensive: build
+e2e-test-zig-comprehensive: build build-insecure-testing
 	@echo "========== E2E Comprehensive Test: Zig Client =========="
 	@bash -c 'killall quic-server quic-client quic-client-comprehensive 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server with TLS..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > "$(LOG_DIR)/e2e-zig-comprehensive.log" 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem > "$(LOG_DIR)/e2e-zig-comprehensive.log" 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
 		echo "Running comprehensive Zig test suite..."; \
-		timeout 180 ./zig-out/bin/quic-client-comprehensive --connect 127.0.0.1:4433 --insecure 2>&1 | tee "$(LOG_DIR)/e2e-zig-comprehensive-client.log"; \
+		timeout 180 $(INSECURE_BIN)/quic-client-comprehensive --connect 127.0.0.1:4433 --insecure 2>&1 | tee "$(LOG_DIR)/e2e-zig-comprehensive-client.log"; \
 		CLIENT_EXIT=$$?; \
 		kill $$SERVER_PID 2>/dev/null || true; \
 		sleep 1; \
@@ -575,7 +582,7 @@ e2e-test-python-comprehensive: build
 	@echo "========== E2E Comprehensive Test: Python Client (aioquic) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server with TLS..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > "$(LOG_DIR)/e2e-python-comprehensive.log" 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem > "$(LOG_DIR)/e2e-python-comprehensive.log" 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \
@@ -601,7 +608,7 @@ e2e-test-rust-comprehensive: build
 	@echo "========== E2E Comprehensive Test: Rust Client (Quinn) =========="
 	@bash -c 'killall quic-server 2>/dev/null || true; sleep 1'
 	@echo "Starting Zig server with TLS..."
-	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem --insecure > "$(LOG_DIR)/e2e-rust-comprehensive.log" 2>&1 & \
+	@bash -c './zig-out/bin/quic-server --bind 127.0.0.1:4433 --cert tests/certs/self-signed/cert.pem --key tests/certs/self-signed/key.pem > "$(LOG_DIR)/e2e-rust-comprehensive.log" 2>&1 & \
 		SERVER_PID=$$!; \
 		echo "Server PID: $$SERVER_PID"; \
 		sleep 2; \

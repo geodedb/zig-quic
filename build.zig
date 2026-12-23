@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const link = @import("src/link.zig");
+const insecure_testing = @import("src/insecure_testing.zig");
 
 fn mkModule(b: *std.Build, path: []const u8) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path(path) });
@@ -26,6 +27,17 @@ fn addExe(b: *std.Build, name: []const u8, path: []const u8, target: std.Build.R
     return exe;
 }
 
+/// Tells the endpoint whether the TLS library accepts `allow_insecure`.
+fn insecureGate(b: *std.Build, enabled: bool) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(bool, "enabled", enabled);
+    return options.createModule();
+}
+
+/// Executables that need `allow_insecure`; see src/insecure_testing.zig.
+/// build() sets it before it adds the first executable.
+var insecure_tls: insecure_testing.Swap = undefined;
+
 fn addTst(
     b: *std.Build,
     testlog_mod: *std.Build.Module,
@@ -38,6 +50,7 @@ fn addTst(
     root_mod.addImport("testlog", testlog_mod);
     root_mod.addImport("compat", compat_mod);
     var tst = b.addTest(.{ .root_module = root_mod });
+    if (insecure_testing.test_roots.has(path)) insecure_tls.use(tst);
 
     // See addExe(): ssl/crypto were unreferenced symbols and broke cross-compile.
     tst.root_module.link_libc = true;
@@ -188,12 +201,10 @@ pub fn build(b: *std.Build) void {
     // ========================================================================
     // Import TLS modules from the external tls library instead of vendored implementation.
     //
-    // SEC-077 (tls v0.1.2): `x509.InsecureValidation.testing_only_i_know_what_i_am_doing`
-    // runtime-panics unless the tls dep is built with `-Dtls-insecure-testing=true`.
-    // QUIC tests, benchmarks, and interop all exercise self-signed / peer-untrusted
-    // paths via `QuicConfig.allow_insecure = true`; forward the build flag so those
-    // targets compile & run. Production callers that set `allow_insecure = false`
-    // are unaffected (they flow to the `.secure` variant, which never panics).
+    // `allow_insecure` skips certificate validation. TLS refuses it unless it
+    // was built with `tls-insecure-testing`, which is off by default here too:
+    // the exported modules and installed programs always validate. Tests and
+    // benchmarks that need it get their own TLS build further down.
     //
     // FIPS review (CRITICAL): propagate -Dfips and -Dopenssl_path DOWN to the
     // tls dependency so its crypto_backend seam activates transitively. Without
@@ -204,13 +215,37 @@ pub fn build(b: *std.Build) void {
     // both options; passing them here flips its `if (fips)` lazyDependency wire
     // so the SAME local fips package (single instance — GAP-0020) backs both
     // quic's and tls's seam, and OpenSSL links onto the tls-derived modules.
+    const insecure_testing_enabled = b.option(
+        bool,
+        "tls-insecure-testing",
+        "Permit allow_insecure, which skips certificate validation (testing only; never use in production)",
+    ) orelse false;
     const tls_dep = b.dependency("tls", .{
         .target = target,
         .optimize = optimize,
-        .@"tls-insecure-testing" = true,
+        .@"tls-insecure-testing" = insecure_testing_enabled,
         .fips = fips,
         .openssl_path = openssl_path orelse "/usr/local/ssl",
     });
+    const insecure_gate_mod = insecureGate(b, insecure_testing_enabled);
+
+    insecure_tls = .{ .arena = b.allocator };
+    // On every return path, after the last import is added.
+    defer insecure_tls.apply();
+    // A package that depends on this one never builds its tests.
+    if (!insecure_testing_enabled and b.dep_prefix.len == 0) {
+        const insecure_dep = b.dependency("tls", .{
+            .target = target,
+            .optimize = optimize,
+            .@"tls-insecure-testing" = true,
+            .fips = fips,
+            .openssl_path = openssl_path orelse "/usr/local/ssl",
+        });
+        for (tls_dep.builder.modules.keys(), tls_dep.builder.modules.values()) |name, module| {
+            insecure_tls.replace(module, insecure_dep.module(name));
+        }
+        insecure_tls.replace(insecure_gate_mod, insecureGate(b, true));
+    }
 
     // Get TLS modules from the external dependency (only the ones actually used)
     const quic_tls_mod = tls_dep.module("quic_tls");
@@ -586,6 +621,7 @@ pub fn build(b: *std.Build) void {
     endpoint_incoming_mod.addImport("compat", compat_mod);
 
     const endpoint_handshake_integration_mod = mkModule(b, "src/quic/endpoint/handshake_integration.zig");
+    endpoint_handshake_integration_mod.addImport("quic_insecure_testing", insecure_gate_mod);
     endpoint_handshake_integration_mod.addImport("quic_conn", quic_conn_mod);
     endpoint_handshake_integration_mod.addImport("packet", quic_packet_legacy_mod);
     endpoint_handshake_integration_mod.addImport("frame", quic_frame_mod);
@@ -844,6 +880,7 @@ pub fn build(b: *std.Build) void {
     transport_public.addImport("config.zig", quic_config_mod);
     transport_public.addImport("loop_backend.zig", loop_backend_mod);
     transport_public.addImport("quic_logger", quic_logger_mod);
+    transport_public.addImport("x509", x509_mod);
 
     // ========================================================================
     // Phase 14: Integration Test Framework Modules
@@ -938,9 +975,11 @@ pub fn build(b: *std.Build) void {
     qns_endpoint.root_module.addImport("h3_server", h3_server_mod);
     qns_endpoint.root_module.addImport("h3_client", h3_client_mod);
     qns_endpoint.root_module.addImport("tls_quic_logger", tls_quic_logger_mod);
+    // An interop test program: its peers use certificates that no CA issued.
+    insecure_tls.use(qns_endpoint);
     const install_qns_endpoint = b.addInstallArtifact(qns_endpoint, .{});
-    // Include qns-endpoint in default install so interop-test CI job gets the artifact.
-    b.getInstallStep().dependOn(&install_qns_endpoint.step);
+    // Not part of the default build or `cli`: it can skip peer authentication.
+    b.step("qns-endpoint", "Build the interop test endpoint (accepts any certificate; testing only)").dependOn(&install_qns_endpoint.step);
 
     const cli_step = b.step("cli", "Build QUIC CLI client/server");
     cli_step.dependOn(&install_quic_client.step);
@@ -948,7 +987,6 @@ pub fn build(b: *std.Build) void {
     cli_step.dependOn(&install_quic_server.step);
     cli_step.dependOn(&install_quic_debug_client.step);
     cli_step.dependOn(&install_quic_debug_dgram_client.step);
-    cli_step.dependOn(&install_qns_endpoint.step);
 
     // Explicit debug clients build step
     const debug_clients = b.step("debug-clients", "Build debug stream/datagram clients");
@@ -1299,6 +1337,8 @@ pub fn build(b: *std.Build) void {
     test_connect_failure.root_module.addImport("quic_api", quic_api_mod);
     test_connect_failure.root_module.addImport("quic_config", quic_config_mod);
     test_connect_failure.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    test_connect_failure.root_module.addImport("transport", transport_public);
+    test_connect_failure.root_module.addImport("test_certs", test_certs_mod);
     const run_test_connect_failure = b.addRunArtifact(test_connect_failure);
     const connect_failure_step = b.step("test-connect-failure", "Test that failed dials leave the endpoint consistent");
     connect_failure_step.dependOn(&run_test_connect_failure.step);
@@ -3131,6 +3171,67 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-auth", "Verify that a handshake completes only with an authenticated peer").dependOn(&run_peer_auth.step);
     if (filter == null) test_step.dependOn(&run_peer_auth.step);
 
+    const tls_failure_tests = addTst(b, testlog_mod, compat_mod, "tests/test_tls_failure.zig", target, optimize);
+    tls_failure_tests.root_module.addImport("quic_api", quic_api_mod);
+    tls_failure_tests.root_module.addImport("quic_config", quic_config_mod);
+    tls_failure_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    tls_failure_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    tls_failure_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    tls_failure_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    tls_failure_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    tls_failure_tests.root_module.addImport("quic_tls13", tls13_mod);
+    tls_failure_tests.root_module.addImport("alert", alert_mod);
+    tls_failure_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_tls_failure = b.addRunArtifact(tls_failure_tests);
+    b.step("test-tls-failure", "Verify that a TLS failure ends the connection at once and with a reason").dependOn(&run_tls_failure.step);
+    if (filter == null) test_step.dependOn(&run_tls_failure.step);
+
+    const message_limits_tests = addTst(b, testlog_mod, compat_mod, "tests/test_message_limits.zig", target, optimize);
+    message_limits_tests.root_module.addImport("quic_api", quic_api_mod);
+    message_limits_tests.root_module.addImport("quic_config", quic_config_mod);
+    message_limits_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    message_limits_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    message_limits_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    message_limits_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    message_limits_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_message_limits = b.addRunArtifact(message_limits_tests);
+    b.step("test-message-limits", "Verify that endpoints survive handshake messages with extreme lengths").dependOn(&run_message_limits.step);
+    if (filter == null) test_step.dependOn(&run_message_limits.step);
+
+    const unaccepted_tests = addTst(b, testlog_mod, compat_mod, "tests/test_unaccepted_connections.zig", target, optimize);
+    unaccepted_tests.root_module.addImport("quic_api", quic_api_mod);
+    unaccepted_tests.root_module.addImport("quic_config", quic_config_mod);
+    unaccepted_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    unaccepted_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    unaccepted_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    unaccepted_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    unaccepted_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_unaccepted = b.addRunArtifact(unaccepted_tests);
+    b.step("test-unaccepted-connections", "Verify that the endpoint frees connections that end before the application sees them").dependOn(&run_unaccepted.step);
+    if (filter == null) test_step.dependOn(&run_unaccepted.step);
+
+    const teardown_tests = addTst(b, testlog_mod, compat_mod, "tests/test_connection_teardown.zig", target, optimize);
+    teardown_tests.root_module.addImport("quic_api", quic_api_mod);
+    teardown_tests.root_module.addImport("config", quic_config_mod);
+    teardown_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    teardown_tests.root_module.addImport("incoming", endpoint_incoming_mod);
+    teardown_tests.root_module.addImport("endpoint/types", endpoint_types_mod);
+    teardown_tests.root_module.addImport("test_certs", test_certs_mod);
+    const run_teardown = b.addRunArtifact(teardown_tests);
+    b.step("test-connection-teardown", "Verify that nothing uses a connection any more when the endpoint frees it").dependOn(&run_teardown.step);
+    if (filter == null) test_step.dependOn(&run_teardown.step);
+
+    const insecure_gate_tests = addTst(b, testlog_mod, compat_mod, "tests/test_insecure_testing_gate.zig", target, optimize);
+    insecure_gate_tests.root_module.addImport("quic_api", quic_api_mod);
+    insecure_gate_tests.root_module.addImport("quic_config", quic_config_mod);
+    insecure_gate_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    insecure_gate_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    insecure_gate_tests.root_module.addImport("transport", transport_public);
+    insecure_gate_tests.root_module.addImport("quic_insecure_testing", insecure_gate_mod);
+    const run_insecure_gate = b.addRunArtifact(insecure_gate_tests);
+    b.step("test-insecure-gate", "Verify that allow_insecure is refused unless the build permits it").dependOn(&run_insecure_gate.step);
+    if (filter == null) test_step.dependOn(&run_insecure_gate.step);
+
     const peer_tp_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_transport_parameters.zig", target, optimize);
     peer_tp_tests.root_module.addImport("quic_api", quic_api_mod);
     peer_tp_tests.root_module.addImport("quic_config", quic_config_mod);
@@ -3280,6 +3381,21 @@ pub fn build(b: *std.Build) void {
     b.step("test-transport-peer-identity", "Verify what the transport API reports about the peer's identity").dependOn(&run_peer_identity.step);
     if (filter == null) test_step.dependOn(&run_peer_identity.step);
 
+    const ca_files_tests = addTst(b, testlog_mod, compat_mod, "tests/test_transport_ca_files.zig", target, optimize);
+    ca_files_tests.root_module.addImport("transport", transport_public);
+    ca_files_tests.root_module.addImport("quic_api", quic_api_mod);
+    ca_files_tests.root_module.addImport("quic_config", quic_config_mod);
+    ca_files_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    ca_files_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    ca_files_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    ca_files_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    ca_files_tests.root_module.addImport("quic_x509", x509_mod);
+    ca_files_tests.root_module.addImport("test_certs", test_certs_mod);
+    ca_files_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_ca_files = b.addRunArtifact(ca_files_tests);
+    b.step("test-transport-ca-files", "Verify that the CA files given to the transport decide whom it trusts").dependOn(&run_ca_files.step);
+    if (filter == null) test_step.dependOn(&run_ca_files.step);
+
     const order_guard_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order_guard.zig", target, optimize);
     order_guard_tests.root_module.addImport("quic_conn", quic_conn_mod);
     const run_order_guard = b.addRunArtifact(order_guard_tests);
@@ -3416,6 +3532,7 @@ pub fn build(b: *std.Build) void {
     // benchmarks/bench_runner.zig's `registry`; each registry entry picks a
     // tier ("micro"|"integration"|"external") and a list of ScenarioSpec.
     const bench_runner = addExe(b, "bench", "benchmarks/bench_runner.zig", target, .ReleaseFast);
+    insecure_tls.use(bench_runner);
     bench_runner.root_module.addImport("bench_common", bench_common_mod);
     bench_runner.root_module.addImport("quic_varint", quic_varint_mod);
     bench_runner.root_module.addImport("quic_recovery", quic_recovery_mod);
@@ -3511,6 +3628,8 @@ pub fn build(b: *std.Build) void {
         suite_mod.addImport("quic_config", quic_config_mod);
         suite_mod.addImport("quic_api", quic_api_mod);
         const suite_exe = addExe(b, b.fmt("bench-micro-{s}", .{suite_name}), "benchmarks/micro_main.zig", target, .ReleaseFast);
+        // Only this suite creates connections.
+        if (std.mem.eql(u8, suite_name, "connection_lookup")) insecure_tls.use(suite_exe);
         suite_exe.root_module.addImport("bench_common", bench_common_mod);
         suite_exe.root_module.addImport("micro_suite", suite_mod);
         run_isolated_runner.addPrefixedArtifactArg(b.fmt("--micro-exe=micro/{s}=", .{suite_name}), suite_exe);

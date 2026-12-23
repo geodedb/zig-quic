@@ -638,6 +638,9 @@ pub const EndpointRole = enum {
 /// (raft opts in at tens of seconds), so recovery latency is unaffected.
 const dead_conn_reap_sweep_interval_ms: i64 = 1000;
 
+/// Connections that freeUnaccepted frees at once; bounds its stack array.
+const max_unaccepted_frees_per_batch: usize = 64;
+
 pub const Endpoint = struct {
 
     // GAP-0200: Fine-grained locking for concurrent poll + handler throughput.
@@ -761,6 +764,8 @@ pub const Endpoint = struct {
     // code (e.g., server CLI loop) holding an opaque pointer to observe closed state
     // without risking use-after-free. (protected by mu)
     retired: std.ArrayList(*conn_mod.Connection),
+    // Set when a server connection is retired; see freeUnaccepted.
+    unaccepted_closed: std.atomic.Value(bool) = .init(false),
     // Epoll file descriptor for Linux
     epoll_fd: ?posix.fd_t = null,
     // Endpoint role (Client or Server)
@@ -790,6 +795,13 @@ pub const Endpoint = struct {
         // OpenSSL FIPS provider is absent / failed self-test. No-op under
         // -Dfips=false (comptime-folded to nothing).
         crypto_backend.assertActive();
+        try handshake_integration.checkInsecureAllowed(cfgp.allow_insecure);
+
+        // Determine role from config: servers have TLS certificates configured.
+        // This replaces the previous port-number heuristic (checking :4433/:443)
+        // which was fragile and incorrect for non-standard ports.
+        const is_server = cfgp.cert_path != null or cfgp.inline_server_cert_der != null;
+        try cfgp.checkTrustAnchors(is_server);
 
         // Create UDP transport (handles socket creation, binding, configuration)
         // IMPORTANT: Must heap-allocate because Transport stores a pointer to it
@@ -802,10 +814,6 @@ pub const Endpoint = struct {
         // Convert to generic transport interface
         const transport = udp.asTransport();
 
-        // Determine role from config: servers have TLS certificates configured.
-        // This replaces the previous port-number heuristic (checking :4433/:443)
-        // which was fragile and incorrect for non-standard ports.
-        const is_server = cfgp.cert_path != null or cfgp.inline_server_cert_der != null;
         const endpoint_role = if (is_server) EndpointRole.Server else EndpointRole.Client;
 
         logger.debugPrint("Endpoint role determined as: {any}\n", .{endpoint_role});
@@ -873,6 +881,8 @@ pub const Endpoint = struct {
         // FIPS-140-3: hard-fail if -Dfips=true and the provider is absent.
         // No-op under -Dfips=false.
         crypto_backend.assertActive();
+        try handshake_integration.checkInsecureAllowed(cfgp.allow_insecure);
+        try cfgp.checkTrustAnchors(endpoint_role == .Server);
 
         // Generate cryptographically random token secret if not provided in config.
         var generated_secret: [32]u8 = undefined;
@@ -1322,6 +1332,47 @@ pub const Endpoint = struct {
 
         incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn);
         return rx_ctx.retry_sent;
+    }
+
+    /// Free closed server connections that the application has not seen.
+    /// Nobody else would: closed connections wait for the application to
+    /// destroy them, and any peer can start a handshake that fails. A batch
+    /// costs one scan of the connection map, not one per connection.
+    ///
+    /// The caller holds no lock and no RX ref (see destroyConnections).
+    fn freeUnaccepted(self: *Endpoint) void {
+        if (!self.unaccepted_closed.swap(false, .acq_rel)) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pto_lifetime_mu.lockUncancelable(io);
+        defer self.pto_lifetime_mu.unlock(io);
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+
+        var batch: [max_unaccepted_frees_per_batch]*conn_mod.Connection = undefined;
+        while (true) {
+            var n: usize = 0;
+            for (self.retired.items) |c| {
+                if (n == batch.len) break;
+                // Once queued, the queue or the application has it.
+                if (c.accepted_enqueued or !isClosedServerConnection(c)) continue;
+                batch[n] = c;
+                n += 1;
+            }
+            for (self.accepted.items) |c| {
+                if (n == batch.len) break;
+                // After the peer's Finished, it may hold data to read.
+                if (c.peer_finished_verified or !isClosedServerConnection(c)) continue;
+                batch[n] = c;
+                n += 1;
+            }
+            self.destroyConnections(batch[0..n]);
+            if (n < batch.len) return;
+        }
+    }
+
+    /// Caller holds `mu`. `endpoint_destroying`: another thread frees it.
+    fn isClosedServerConnection(c: *const conn_mod.Connection) bool {
+        return c.role == .Server and c.closed and !c.endpoint_destroying.load(.acquire);
     }
 
     // CANARY: REQ=REQ-QUIC-HC-066; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -1885,7 +1936,9 @@ pub const Endpoint = struct {
     /// Returns the matching Connection, or null if no entry routes. This is
     /// read-only and holds no mutex -- the caller is responsible for ensuring
     /// the connection table is stable (e.g., no concurrent connectClient /
-    /// accept during the lookup window). Benchmarks satisfy this implicitly
+    /// accept during the lookup window). The result is valid only until the
+    /// next poll on any thread, because a poll frees closed connections that
+    /// the application has not accepted. Benchmarks satisfy this implicitly
     /// by running single-threaded against a pre-populated endpoint.
     pub fn findConnectionByDcid(
         self: *Endpoint,
@@ -2276,6 +2329,7 @@ pub const Endpoint = struct {
             self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
             self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         }
+        self.freeUnaccepted();
 
         // Output that waited for its timer goes out now, not after the next wait.
         if (self.pending_hs_send_due.swap(false, .acq_rel)) try self.drainPendingHandshakeSends();
@@ -2540,7 +2594,11 @@ pub const Endpoint = struct {
     }
 
     /// appears in a plausible short-header QUIC at some reasonable offset.
+    /// Takes `mu`, so that no connection is freed during the search.
     fn handleIcmpPtb(self: *Endpoint, peer: conn_mod.SockAddr, quoted_udp_payload: []const u8, reported_mtu: u16) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
         const ph = hashSockaddr(&peer.storage, peer.len);
         var it = self.conns.iterator();
         while (it.next()) |e| {
@@ -2688,6 +2746,7 @@ pub const Endpoint = struct {
     /// Restart the handshake with the server's token. Caller holds
     /// endpoint_rx_serial_mu, which owns the state that is replaced here.
     fn applyRetry(self: *Endpoint, c: *conn_mod.Connection, bytes: []const u8, version: u32, scid: []const u8, token_bytes: []const u8) void {
+        if (c.closed) return;
         c.retry_packets_observed +%= 1;
 
         // Verify Retry integrity using ODCID from current or original client Initial epoch.
@@ -2900,16 +2959,12 @@ pub const Endpoint = struct {
 
             // Short header: Process and consume entire remaining buffer
             if (!is_long) {
+                // RFC 9000 §12.2: ignore a packet whose destination connection
+                // ID differs from that of the first packet in the datagram.
                 if (first_dcid) |dcid| if (!std.mem.startsWith(u8, remaining[1..], dcid)) break;
-                // Handle NAT rebinding detection
-                const lookup_result = lookup.findConnectionByDcid(&self.conns, norm_peer, remaining, null);
-                if (lookup_result.conn) |c| {
-                    if (lookup_result.nat_rebinding or !conn_mod.SockAddr.eq(&c.peer, &norm_peer)) {
-                        const peer_h = hashSockaddr(&norm_peer.storage, norm_peer.len);
-                        if (!self.onPathAddressChanged(c, norm_peer, peer_h, lookup_result.dcid_len, remaining.len)) break;
-                    }
-                }
-                incoming.processShortHeaderResolved(&rx_ctx, norm_peer, remaining, ecn_bits, rx_ctx.send_fn, lookup_result);
+                // Looks the connection up under `mu` and holds an RX reference:
+                // another poll worker may close and free it meanwhile.
+                _ = self.processShortHeaderDatagramConcurrent(norm_peer, remaining, ecn_bits);
                 break; // Short header packet consumes rest of datagram
             }
 
@@ -3594,6 +3649,7 @@ pub const Endpoint = struct {
         var closed_it = closed_set.iterator();
         while (closed_it.next()) |entry| {
             const conn = entry.key_ptr.*;
+            if (conn.role == .Server) self.unaccepted_closed.store(true, .release);
             if (use_retired_seen) {
                 if (retired_seen.contains(conn)) continue;
                 self.retired.append(self.allocator, conn) catch |err| {

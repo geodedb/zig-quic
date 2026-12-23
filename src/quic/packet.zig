@@ -781,9 +781,9 @@ pub fn decodeInitialProtected(
     if (ct_end < ct_begin + 16) return error.Truncated;
     const ct_and_tag = packet_bytes[ct_begin..ct_end];
 
-    // AAD = unmasked first byte || header_prefix || unmasked PN bytes
-    // Stack-allocated: 1 byte header + up to ~40 bytes prefix + 4 PN bytes = well under 256.
-    var aad_buf: [256]u8 = undefined;
+    // AAD = unmasked first byte || header_prefix || unmasked PN bytes. The
+    // prefix holds the token, so allow what encodeInitialProtected can build.
+    var aad_buf: [2048]u8 = undefined;
     var aad_stream = @import("compat").fixedBufWriter(&aad_buf);
     aad_stream.writer().writeByte(header_first) catch return error.Truncated;
     aad_stream.writer().writeAll(header_prefix) catch return error.Truncated;

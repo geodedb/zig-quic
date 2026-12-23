@@ -78,6 +78,7 @@ inline fn elapsedTimingNsSince(start_ns: i128) u64 {
     return @intCast(end_ns - start_ns);
 }
 
+/// For tests only: it holds no reference to the connection.
 pub fn processShortHeader(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -85,6 +86,7 @@ pub fn processShortHeader(
     ecn_bits: ?u8,
     send_fn: SendFn,
 ) void {
+    if (!@import("builtin").is_test) @compileError("tests only: use processShortHeaderResolved with a reference");
     const lookup_result = lookup.findConnectionByDcid(
         ctx.conns,
         peer,

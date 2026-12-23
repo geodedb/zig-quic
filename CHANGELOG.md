@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Known issues
+
+- With tls v0.1.32, of several trusted CAs with the same name only the first is tried, in a CA file and in `inline_ca_chain_der` and `inline_client_ca_der`. If it is the wrong one, the connection is refused. During a CA key change, the CA that issued the current certificates must come first. With peers from both CAs at the same time, no order works for all of them until tls v0.1.33.
+
+### Added
+
+- `Connection.peer_close_code` holds the error code of the CONNECTION_CLOSE with which the peer ended the handshake.
+
+### Changed
+
+- Require tls v0.1.32.
+- A server with `require_client_cert` also asks TLS to require the certificate. If the client sends none, `last_handshake_error` is now `ClientCertificateRequired` instead of `PeerNotAuthenticated`.
+- **Breaking:** `allow_insecure = true` now fails with `error.InsecureTestingNotEnabled` unless the build sets `-Dtls-insecure-testing=true` (as a dependency: `.@"tls-insecure-testing" = true`). The option is off by default. Set it in test builds only.
+- **Breaking:** `QuicClient.connectEx` loads its files. It trusts only the CAs in the `ca` file for that connection, and sends the client certificate at `cert` and `key`. A file that is missing, empty or malformed, or only one of `cert` and `key`, fails with `error.CertificateError`. Before, no file was read: the process-wide trust store decided, and a `cert` made the client's endpoint a server.
+- **Breaking:** `QuicTransport` loads `ca_path`, and accepts client certificates of these CAs only. Before, the file was not read and the process-wide trust store decided. `listen` fails with `error.CertificateError` if the file cannot be used, and with `error.CaPathWithoutRequireClientCert` if `require_client_cert` is not set.
+- **Breaking:** the endpoint API does not load `ca_path` in `QuicConfig`, and no longer ignores it. Creating an endpoint fails with `error.CaPathNotLoaded` if `ca_path` is set without `inline_ca_chain_der` (client) or `inline_client_ca_der` (server), and with `error.CaPathWithoutRequireClientCert` on a server without `require_client_cert`. Before, the process-wide trust store decided.
+- **Breaking:** an empty `inline_ca_chain_der` or `inline_client_ca_der` fails with `error.EmptyTrustAnchors` when the endpoint is created. TLS would treat it like none and use the process-wide trust store.
+- The default build and `zig build cli` no longer install `qns-endpoint`, an interop test program that can skip peer authentication. Build it with `zig build qns-endpoint`.
+
+### Fixed
+
+- A handshake that TLS refuses now ends at once, and the peer receives the reason in CONNECTION_CLOSE. Before, both sides could wait for a timeout.
+- The endpoint now frees a server connection whose handshake fails before the application has accepted it. A connection that the application holds stays valid until the application destroys it.
+- `connect` returns the error when TLS cannot start, for example with a client certificate but no key. Before, it returned a connection that could never complete its handshake.
+- `QuicClient.connect`, `connectInsecure` and `connectEx` free everything when they fail. Before, `connectEx` freed its configuration while the endpoint still used it, and `deinit` freed it again; after a failure of the others, a second call leaked the first endpoint.
+- `QuicTransport` frees its configuration, certificate and private key in `deinit`, and when `listen` fails. Before, they leaked. Private keys loaded from files are wiped before they are freed.
+- A second connect on a connected `QuicClient` fails with `error.AlreadyConnected`, and a second `QuicTransport.listen` with `error.AlreadyListening`. Before, they leaked the first endpoint.
+- After a TLS error, the endpoint sends no more CRYPTO frames.
+- With `defer_accept_until_stream`, a server connection that ended before the application saw it stayed in memory until the endpoint was destroyed. The endpoint now frees it.
+- With several poll workers, a worker could use a connection that another one had just freed. This concerned short header packets behind a long header packet in the same datagram, and Version Negotiation packets. Both now hold a reference to the connection.
+- Three more cases in which a connection could be freed while the endpoint still used it: a failed `connect` while another thread polls the endpoint, a teardown in a cancelled `std.Io` task, and a new server connection that runs out of memory.
+
 ## [0.1.60] - 2026-12-21
 
 ### Changed

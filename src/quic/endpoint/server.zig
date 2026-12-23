@@ -279,6 +279,8 @@ pub const ServerConnectionConfig = struct {
     /// expired certificates are accepted. Does NOT affect Retry integrity
     /// verification, connection ID matching, or amplification protection.
     /// For development and testing only — never enable in production.
+    /// Refused with error.InsecureTestingNotEnabled unless the build sets
+    /// `-Dtls-insecure-testing=true`.
     allow_insecure: bool = false,
     /// Allowed ALPN protocols
     allowed_alpns: []const []const u8 = &[_][]const u8{},

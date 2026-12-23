@@ -504,12 +504,13 @@ test "a TLS alert is never sent as CRYPTO data" {
     const id = try support.Identity.create();
     defer id.deinit();
     // The first datagram is lost, so the server gets the ClientHello in two
-    // parts and refuses it when it has both. The ACK of the first part is lost
-    // too: the client sends that part again, to a server whose TLS has queued
-    // an alert (RFC 9001 §4.8).
+    // parts and refuses it when it has both. The ACK of the first part and the
+    // server's first CONNECTION_CLOSE are lost too: the client sends both parts
+    // again after the refusal, and gets the alert only as a close (RFC 9001
+    // §4.8).
     const protos: [40][]const u8 = @splat("an-application-protocol-name-of-some-length");
     var r: Run = undefined;
-    try r.start(.{ .server_id = &id, .retry = false, .client_alpn = &protos, .client_drop = 0, .server_drop = 0 });
+    try r.start(.{ .server_id = &id, .retry = false, .client_alpn = &protos, .client_drop = 0, .server_drop = 0, .server_drop_count = 2 });
     defer r.stop();
     // An impossible length of legacy_session_id, which follows the message
     // header, legacy_version and random (RFC 8446 §4.1.2).
@@ -517,13 +518,13 @@ test "a TLS alert is never sent as CRYPTO data" {
     const dcid = try a.dupe(u8, r.pair.conn.peer_initial_dcid.bytes[0..r.pair.conn.peer_initial_dcid.len]);
     defer a.free(dcid);
     const began = support.nowMs();
-    while (r.client_link.sent < 5) { // two timeouts with two parts each
-        try testing.expect(support.nowMs() - began < 2 * few_ptos * r.pto_ms);
+    while (!r.pair.conn.closed) {
+        try testing.expect(support.nowMs() - began < repeated_loss_ptos * r.pto_ms);
         try r.pair.poll();
     }
-    const answered = support.nowMs();
-    while (support.nowMs() - answered < @divTrunc(r.pto_ms, 4)) try r.pair.poll();
-    try testing.expect(r.server_link.initials.items.len >= 2);
+    // 0x0100 + decode_error, the alert that refuses this message.
+    try testing.expectEqual(@as(?u64, 0x0132), r.pair.conn.peer_close_code);
+    try testing.expect(r.server_link.initials.items.len > 2);
     for (r.server_link.initials.items) |bytes| {
         try testing.expectEqual(@as(usize, 0), (try readInitial(bytes, dcid, .server)).crypto);
     }

@@ -179,6 +179,62 @@ pub fn failHandshake(ctx: *HandshakeContext, err: anyerror, code: u64) void {
     };
 }
 
+/// The Initial counterpart of failHandshake, for a connection whose peer may
+/// not have Handshake keys yet (RFC 9000 §10.2.3). The peer gets one packet.
+/// If a server's is lost, the client sends its ClientHello again and gets
+/// another, once the server has forgotten this connection. If a client's is
+/// lost, the server waits until its idle timeout. The caller holds
+/// endpoint_rx_serial_mu, but not Connection.mu.
+pub fn failInitial(ctx: *HandshakeContext, err: anyerror, code: u64) void {
+    const conn = ctx.conn;
+    sendInitialClose(ctx, code) catch |send_err| {
+        logger.warn("Initial CONNECTION_CLOSE not sent: {s}", .{@errorName(send_err)});
+    };
+    conn.lockForEndpoint();
+    defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    conn.last_handshake_error = err;
+    conn.markClosed();
+}
+
+fn sendInitialClose(ctx: *HandshakeContext, code: u64) !void {
+    const conn = ctx.conn;
+    const tx_keys = conn.initial_tx_keys orelse return error.NoInitialKeys;
+    var payload: [conn_mod.handshake_datagram_size]u8 = @splat(@intFromEnum(frame.FrameType.PADDING));
+    var fbs = @import("compat").fixedBufWriter(&payload);
+    _ = try (frame.Frame{ .connection_close = .{ .error_code = code } }).write(fbs.writer());
+    const client = conn.role == .Client;
+    const token: []const u8 = if (client) conn.initial_token.items else "";
+    const written = fbs.getWritten().len;
+    // Only a client pads, and to the minimum: more may exceed the path MTU.
+    const len = if (client) @max(written, payload.len -| initialOverhead(conn, token.len)) else written;
+    const pkt = try packet.encodeInitialProtected(
+        ctx.allocator.*,
+        conn.version,
+        conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len],
+        conn.our_scid.bytes[0..conn.our_scid.len],
+        token,
+        @as(u32, @truncate(conn.pn_initial_tx)),
+        close_pn_len,
+        payload[0..len],
+        tx_keys,
+    );
+    defer ctx.allocator.free(pkt);
+    try sendDatagramFull(ctx, pkt);
+    conn.pn_initial_tx +%= 1;
+}
+
+/// Packet number bytes in the Initial packet of sendInitialClose.
+const close_pn_len: u8 = 2;
+
+/// Bytes that sendInitialClose adds to its payload (RFC 9000 §17.2.2).
+fn initialOverhead(conn: *const conn_mod.Connection, token_len: usize) usize {
+    const aead_tag_len = 16;
+    const length_len = 2; // for 64 to 16383 bytes
+    const token_length_len: usize = if (token_len < 64) 1 else 2;
+    const connection_ids = @as(usize, conn.peer_initial_scid.len) + conn.our_scid.len;
+    return 1 + 4 + 1 + 1 + connection_ids + token_length_len + token_len + length_len + close_pn_len + aead_tag_len;
+}
+
 fn sendHandshakeClose(ctx: *HandshakeContext, code: u64) !void {
     const conn = ctx.conn;
     const tx_keys = conn.hs_tx_keys orelse return error.NoHandshakeKeys;
@@ -383,13 +439,21 @@ fn onHandshakeMetadata(
 /// Finished proves only that the peer took part in this key exchange. A server
 /// (always, because this stack never offers a PSK) and a client asked for a
 /// certificate must also have sent Certificate and a CertificateVerify that
-/// TLS verified (RFC 8446 §4.4.2, §4.4.3). TLS keeps the signature only when
-/// that verification succeeded.
-fn requireAuthenticatedPeer(ctx: *const tls13.Context) error{PeerNotAuthenticated}!void {
+/// TLS verified (RFC 8446 §4.4.2, §4.4.3). A session that TLS accepted on
+/// other grounds, such as a pre-shared key, has no such proof. Two independent
+/// signs of it are required: the one TLS reports, and the chain with the
+/// signature, which TLS keeps only when the verification succeeded.
+pub fn requireAuthenticatedPeer(ctx: *const tls13.Context) error{PeerNotAuthenticated}!void {
     const required = ctx.config.role == .Client or ctx.config.request_client_cert;
     if (!required) return;
     const chain = ctx.peer_cert_chain orelse return error.PeerNotAuthenticated;
     if (chain.len == 0 or ctx.peer_cert_verify_sig == null) return error.PeerNotAuthenticated;
+    switch (ctx.peer_authentication) {
+        .certificate => {},
+        // Test mode, which TLS permits only in a build made for it.
+        .unverified_testing => if (ctx.config.allow_insecure == .secure) return error.PeerNotAuthenticated,
+        .none, .psk, .declined => return error.PeerNotAuthenticated,
+    }
 }
 
 /// Callback invoked when peer's Finished message is verified.
@@ -415,7 +479,7 @@ fn onPeerFinished(ctx: *tls13.Context) !void {
     // that could not be applied yet, must not go unnoticed (RFC 9000 §7.4).
     if (ctx.peer_quic_transport_parameters) |encoded| try conn.acceptPeerTransportParameters(encoded);
     // Test mode accepts any certificate, so there is nothing proven to report.
-    if (ctx.config.allow_insecure == .secure) {
+    if (ctx.config.allow_insecure == .secure and ctx.peer_authentication == .certificate) {
         const chain = ctx.peer_cert_chain orelse &.{};
         if (chain.len > 0 and ctx.peer_cert_verify_sig != null) try conn.storePeerLeafCertificate(chain[0]);
     }
@@ -465,6 +529,14 @@ fn onHandshakeComplete(ctx: *tls13.Context) !void {
     // The handshake_done_sent flag will be checked by endpoint layer to send frame
 }
 
+/// Refuse `allow_insecure` in a build that does not permit it. TLS would end
+/// the process, and continuing with validation would hide the mistake.
+pub fn checkInsecureAllowed(allow_insecure: bool) error{InsecureTestingNotEnabled}!void {
+    if (!allow_insecure or @import("quic_insecure_testing").enabled) return;
+    logger.warn("allow_insecure needs a test build: -Dtls-insecure-testing=true, or .@\"tls-insecure-testing\" = true for the quic dependency", .{});
+    return error.InsecureTestingNotEnabled;
+}
+
 /// Create and initialize a TLS Context for QUIC handshake integration.
 /// RFC 9001 §4: TLS 1.3 for QUIC uses CRYPTO frames instead of TLS records.
 ///
@@ -494,13 +566,15 @@ pub fn createTlsContext(
     server_cert_der: ?[]const u8,
     server_key_der: ?[]const u8,
     allow_insecure: bool,
-    request_client_cert: bool,
+    require_client_cert: bool,
     client_cert_der: ?[]const u8,
     client_key_der: ?[]const u8,
     // Client trust anchors (DER CA chain). Added to the trust store and used to
     // complete a leaf-only server chain before path validation (RFC 5280 §6.1).
     trusted_ca_der: ?[]const []const u8,
 ) !tls13.Context {
+    try checkInsecureAllowed(allow_insecure);
+
     // Create TLS configuration
     const tls_role: tls13.Role = if (role == .Client) .Client else .Server;
     // RFC 8446 §4.2.3: Supported signature schemes for certificate verification
@@ -527,12 +601,12 @@ pub fn createTlsContext(
         .server_cert_der = server_cert_der,
         .server_key_der = server_key_der,
         .supported_signature_schemes = supported_schemes,
-        // SEC-077 (tls v0.1.2): upstream replaced the bool with an
-        // x509.InsecureValidation sentinel; `.testing_only_...` additionally
-        // requires `-Dtls-insecure-testing=true` at the tls-dep build level
-        // (wired in our build.zig), otherwise it panics at runtime.
+        // TLS panics on this value unless it was built to permit it, which
+        // checkInsecureAllowed has made sure of.
         .allow_insecure = if (allow_insecure) .testing_only_i_know_what_i_am_doing else .secure,
-        .request_client_cert = request_client_cert,
+        // Asking alone would let a client answer with an empty Certificate.
+        .request_client_cert = require_client_cert,
+        .require_client_cert = require_client_cert,
         .client_cert_der = client_cert_der,
         .client_key_der = client_key_der,
         // GAP-0838: per-connection trust anchors. tls13 completes a leaf-only
