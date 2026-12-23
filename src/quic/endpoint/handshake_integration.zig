@@ -96,7 +96,7 @@ fn sendDatagramFull(ctx: *HandshakeContext, data: []const u8) !void {
     const sent = ctx.conn.sendDirect(ctx.send_fn, ctx.peer, data) catch |err| {
         if (err == error.AmplificationLimited) return error.AmplificationLimited;
         logger.warn("handshake send failed: {s}", .{@errorName(err)});
-        return error.SendFailed;
+        return conn_mod.Connection.classifiedSendError(err);
     };
     if (sent != data.len) {
         logger.warn("handshake short send: sent={} expected={}", .{ sent, data.len });
@@ -108,9 +108,9 @@ fn sendDatagramFull(ctx: *HandshakeContext, data: []const u8) !void {
 /// is. A flush stops at the first datagram that does not go out, and the next
 /// flush begins with it. After error.AmplificationLimited that is when the
 /// client's next datagram arrives (`resumeBlockedFlight`). After a failure that
-/// may pass it is the next poll: `pending_hs_send` is set, and the caller puts
-/// the connection in the endpoint's retry set. Caller holds
-/// endpoint_rx_serial_mu.
+/// soon passes it is the next poll: `pending_hs_send` is set, and the caller
+/// puts the connection in the endpoint's retry set. After any other socket error
+/// it is a timer (`deferHandshakeSend`). Caller holds endpoint_rx_serial_mu.
 pub fn flushServerFlight(ctx: *HandshakeContext) void {
     const conn = ctx.conn;
     // The client has the whole flight. pending_hs_send now stands for
@@ -118,12 +118,17 @@ pub fn flushServerFlight(ctx: *HandshakeContext) void {
     if (conn.peer_finished_verified) return;
     conn.pending_hs_send = false;
     sendServerFlight(ctx) catch |err| {
-        if (err == error.AmplificationLimited) return;
+        if (err == error.AmplificationLimited) {
+            conn.hs_send_failures.store(0, .release);
+            return;
+        }
+        const retry: conn_mod.Connection.SendRetry = if (err == error.NoHandshakeKeys) .next_poll else conn_mod.Connection.sendRetry(err);
+        if (retry == .timer) return conn.deferHandshakeSend();
         // 2026-04-30: NoHandshakeKeys is a transient race, not a fatal error.
         // The `onSecretAvailable` callback that installs `conn.hs_tx_keys` may
         // not have fired yet on this tick. Under concurrent fan-out this left
         // connections behind until the QUIC idle timeout expired.
-        if (err == error.NoHandshakeKeys or conn_mod.Connection.isRetryableSendError(err)) {
+        if (retry == .next_poll) {
             conn.pending_hs_send = true;
             logger.debugPrint("server flight deferred: {s} (conn={*})\n", .{ @errorName(err), conn });
             return;
@@ -131,7 +136,9 @@ pub fn flushServerFlight(ctx: *HandshakeContext) void {
         // It would fail the same way every time.
         conn.last_handshake_error = err;
         logger.err("server flight not sent: {s}", .{@errorName(err)});
+        return;
     };
+    conn.hs_send_failures.store(0, .release);
 }
 
 fn sendServerFlight(ctx: *HandshakeContext) !void {

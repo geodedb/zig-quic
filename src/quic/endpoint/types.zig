@@ -38,10 +38,11 @@ pub const Timer = struct {
 };
 
 /// Endpoint timer kinds: generic app timers, delayed ACK fallback,
-/// per-PN-space PTO, and PMTUD timers.
+/// per-PN-space PTO, PMTUD timers, and `HandshakeSend` for handshake output that
+/// a lasting socket error held back.
 ///
 /// PTO timers correspond to RFC 9002 §6.2, while PMTUD follows RFC 9000 §14.2.
-pub const TimerKind = enum { Generic, AppAckDelay, PtoInitial, PtoHandshake, PtoApp, Pmtud, LossTime };
+pub const TimerKind = enum { Generic, AppAckDelay, PtoInitial, PtoHandshake, PtoApp, Pmtud, LossTime, HandshakeSend };
 
 /// Hash key combining peer address + destination CID for connection lookup.
 ///

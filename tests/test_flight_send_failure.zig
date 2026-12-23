@@ -33,6 +33,9 @@ const Link = struct {
     attempts: usize = 0,
     failed: usize = 0,
     delivered: std.ArrayList([]u8) = .empty,
+    /// Source connection IDs of refused datagrams, which tell a server's
+    /// connections apart.
+    refused: std.AutoArrayHashMapUnmanaged([8]u8, void) = .empty,
 
     fn install(self: *Link, ep: *Endpoint) void {
         self.ep = ep;
@@ -50,6 +53,7 @@ const Link = struct {
         self.ep.transport = self.inner;
         for (self.delivered.items) |d| a.free(d);
         self.delivered.deinit(a);
+        self.refused.deinit(a);
     }
 
     fn from(raw: *anyopaque) *Link {
@@ -64,6 +68,8 @@ const Link = struct {
             index >= self.fail_from orelse std.math.maxInt(usize);
         if (refused) {
             self.failed += 1;
+            const scid_at = if (data[0] & 0x80 != 0) 7 + @as(usize, data[5]) else data.len;
+            if (scid_at + 8 <= data.len) try self.refused.put(a, data[scid_at..][0..8].*, {});
             return self.failure;
         }
         const copy = try a.dupe(u8, data);
@@ -400,25 +406,102 @@ fn replaceKeyShareGroups(hello: []u8) !void {
     return error.NoKeyShare;
 }
 
-test "a socket that keeps failing is tried once for each poll" {
+/// How often a timer let `conn` try again.
+fn timersExpired(conn: *const Connection) usize {
+    return conn.pto_initial_count + conn.pto_handshake_count + conn.pto_app_count + conn.hs_send_failures.load(.acquire);
+}
+
+test "after a lasting socket error only a timer tries again" {
     try support.skipUnsupported();
     const id = try wide(100);
     defer id.deinit();
-    var r: Run = undefined;
-    try r.start(.{ .server_id = &id, .server = .{ .fail_from = 2 } });
-    defer r.stop();
-    const deadline = support.nowMs() + support.exchange_timeout_ms;
-    while (r.server.failed == 0) {
-        try testing.expect(support.nowMs() < deadline);
-        try r.pair.pollServer();
+    // The ACK goes out or fails, and then every datagram fails.
+    for ([_]usize{ 0, 1, 2, 3 }) |from| {
+        errdefer std.debug.print("every send fails from datagram {d}\n", .{from});
+        var r: Run = undefined;
+        try r.start(.{ .server_id = &id, .server = .{ .fail_from = from } });
+        defer r.stop();
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (r.pair.accepted == null or r.pair.accepted.?.crypto_tx_off_handshake == 0) {
+            try testing.expect(support.nowMs() < deadline);
+            try r.pair.pollServer();
+        }
+        const s = r.pair.accepted.?;
+        const before = r.server.failed;
+        const timers = timersExpired(s);
+        for (0..50) |_| try r.pair.pollServer();
+        // A probe is two datagrams at most.
+        try testing.expect(r.server.failed - before <= 2 * (timersExpired(s) - timers));
+        // The timer does try, although the client is silent.
+        while (r.server.failed == before) {
+            try testing.expect(support.nowMs() < deadline);
+            try r.pair.pollServer();
+        }
+        r.server.fail_from = null;
+        const got = try r.deliverFlight();
+        try testing.expect(got.handshake > 0);
+        try testing.expectEqual(@as(?anyerror, null), s.last_handshake_error);
+        try r.complete();
     }
-    const s = r.pair.accepted.?;
-    const before = r.server.failed;
-    const polls = 50;
-    for (0..polls) |_| try r.pair.pollServer();
-    const probes = 4 * (s.pto_initial_count + s.pto_handshake_count);
-    try testing.expect(r.server.failed - before >= polls / 2);
-    try testing.expect(r.server.failed - before <= polls + probes);
-    r.server.fail_from = null;
-    try r.complete();
+}
+
+test "a lasting socket error at the end of the handshake is made up for by a timer" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    for ([_]bool{ true, false }) |client_fails| {
+        errdefer std.debug.print("client fails: {}\n", .{client_fails});
+        var r: Run = undefined;
+        try r.start(.{ .server_id = &id });
+        defer r.stop();
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (r.pair.accepted == null or r.pair.accepted.?.crypto_tx_off_handshake == 0) {
+            try testing.expect(support.nowMs() < deadline);
+            try r.pair.pollServer();
+        }
+        const s = r.pair.accepted.?;
+        const c = r.pair.conn;
+        const link = if (client_fails) &r.client else &r.server;
+        const conn = if (client_fails) c else s;
+        // Now the client sends its Finished and the server HANDSHAKE_DONE.
+        link.fail_from = 0;
+        while (!(if (client_fails) c.pending_hs_messages != null else s.peer_finished_verified)) {
+            try testing.expect(support.nowMs() < deadline);
+            try r.pair.poll();
+        }
+        const before = link.failed;
+        const timers = timersExpired(conn);
+        for (0..50) |_| try r.pair.poll();
+        // One poll follows the first failure, and each packet of the peer may
+        // draw an ACK that fails as well.
+        try testing.expect(link.failed - before <= 10 + 4 * (timersExpired(conn) - timers));
+        try testing.expect(!conn.closed);
+        link.fail_from = null;
+        try r.complete();
+    }
+}
+
+test "every connection that waits for the socket gets its turn" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id, .server = .{ .fail_from = 0, .failure = error.WouldBlock } });
+    defer r.stop();
+    const c = r.pair.conn;
+    // More than one poll serves (UdpBatchCap).
+    const count = 100;
+    discardPending(&r);
+    const original = c.peer_initial_dcid;
+    defer c.peer_initial_dcid = original;
+    for (0..count) |i| {
+        std.mem.writeInt(u64, c.peer_initial_dcid.bytes[0..8], i, .big);
+        const datagram = try clientInitial(c, c.crypto_retx_initial.?);
+        defer a.free(datagram);
+        r.pair.server.testInject(c.peer, datagram);
+    }
+    try testing.expectEqual(@as(usize, count), r.pair.server.pending_hs_send_set.count());
+    r.server.refused.clearRetainingCapacity();
+    for (0..2) |_| try r.pair.pollServer();
+    try testing.expectEqual(@as(usize, count), r.server.refused.count());
 }

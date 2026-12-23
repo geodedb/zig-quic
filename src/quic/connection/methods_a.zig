@@ -252,7 +252,7 @@ pub fn bind(comptime Connection: type) type {
             const pkt = packet_storage[0..pkt_len];
             const sent = self.send(pkt) catch |err| {
                 logger.warn("HANDSHAKE_DONE send failed: {s}", .{@errorName(err)});
-                return if (err == error.WouldBlock) error.WouldBlock else error.SendFailed;
+                return classifiedSendError(err);
             };
             if (sent != pkt.len) return error.ShortWrite;
             // MAX_DATA, MAX_STREAMS and NEW_CONNECTION_ID are resent if this
@@ -441,8 +441,7 @@ pub fn bind(comptime Connection: type) type {
             defer self.allocator.free(out);
             const sent = self.send(out) catch |err| {
                 logger.warn("sendHandshakeCrypto send failed: {s}", .{@errorName(err)});
-                if (err == error.WouldBlock) return error.WouldBlock;
-                return error.SendFailed;
+                return classifiedSendError(err);
             };
             if (sent != out.len) {
                 logger.warn("sendHandshakeCrypto short send: sent={} expected={}", .{ sent, out.len });
@@ -469,9 +468,10 @@ pub fn bind(comptime Connection: type) type {
             try flushClientHandshakeCryptoLocked(self);
         }
 
-        /// On any failure the Finished stays in pending_hs_messages and
-        /// pending_hs_send stays set, so the endpoint poll loop tries again
-        /// or closes the connection.
+        /// On any failure the Finished stays in pending_hs_messages. After a
+        /// lasting socket error the timer tries again. Otherwise
+        /// pending_hs_send stays set, and the endpoint poll loop tries again or
+        /// closes the connection.
         fn flushClientHandshakeCryptoLocked(self: *Connection) !void {
             if (self.role != .Client) return error.NotClient;
             const outgoing = self.pending_hs_messages orelse {
@@ -481,34 +481,72 @@ pub fn bind(comptime Connection: type) type {
             self.pending_hs_send = true;
             const tls_ctx = self.tls_context orelse return error.NoTlsContext;
             self.sendHandshakeCrypto(outgoing) catch |err| {
-                if (err == error.WouldBlock) return;
-                return err;
+                switch (sendRetry(err)) {
+                    .next_poll => return,
+                    .timer => {
+                        self.pending_hs_send = false;
+                        return deferHandshakeSend(self);
+                    },
+                    .never => return err,
+                }
             };
             self.allocator.free(outgoing);
             self.pending_hs_messages = null;
             self.pending_hs_send = false;
+            self.hs_send_failures.store(0, .release);
             try tls_ctx.markLocalFinished();
             self.maybeDeriveAppKeysAfterFlush();
         }
 
-        /// Whether sending the same handshake message again can succeed. The
-        /// other errors come from the message or the connection state, so
-        /// that the connection cannot complete its handshake.
-        pub fn isRetryableSendError(err: anyerror) bool {
+        pub const SendRetry = enum { next_poll, timer, never };
+
+        /// When to send the same handshake message again.
+        pub fn sendRetry(err: anyerror) SendRetry {
             return switch (err) {
-                // PoolExhausted: other sends hold every packet buffer now.
-                error.WouldBlock, error.SendFailed, error.ShortWrite, error.OutOfMemory, error.PoolExhausted => true,
-                else => false,
+                // The socket or an allocator is short of buffers, which soon
+                // passes. PoolExhausted: other sends hold every packet buffer.
+                error.WouldBlock, error.SystemResources, error.OutOfMemory, error.PoolExhausted => .next_poll,
+                // The socket refuses the datagram and may do so for long.
+                error.SendFailed, error.ShortWrite => .timer,
+                // The message or the connection state is at fault, so that the
+                // connection cannot complete its handshake.
+                else => .never,
             };
+        }
+
+        /// The error of a transport as `sendRetry` knows it.
+        pub fn classifiedSendError(err: anyerror) anyerror {
+            return if (sendRetry(err) == .next_poll) err else error.SendFailed;
+        }
+
+        /// A lasting socket error held back handshake output: try again when a
+        /// timer expires, after twice as long each time like a probe (RFC 9002
+        /// §6.2.1). A failed send uses no credit of the anti-amplification
+        /// limit, so that nothing else would bound the attempts. Caller holds
+        /// endpoint_rx_serial_mu.
+        pub fn deferHandshakeSend(self: *Connection) void {
+            self.hs_send_failures.store(self.hs_send_failures.load(.acquire) +| 1, .release);
+            self.markPtoDirty();
+        }
+
+        /// Caller holds Connection.mu.
+        pub fn armHandshakeSendTimer(self: *Connection, ep: anytype) void {
+            const failures = self.hs_send_failures.load(.acquire);
+            if (failures == 0 or self.hs_send_timer_armed) return;
+            const delay_ns = self.rec.rtt.computePtoNsWithBackoff(failures - 1, self.rec.timer_granularity_ns);
+            const delay_ms = std.math.clamp(delay_ns / std.time.ns_per_ms, 1, std.math.maxInt(u32));
+            _ = ep.scheduleConnPto(self, .HandshakeSend, @intCast(delay_ms)) catch return self.markPtoDirty();
+            self.hs_send_timer_armed = true;
         }
 
         /// Server: send HANDSHAKE_DONE when the handshake is complete. The
         /// peer is authenticated by then, so a failure here is ours alone: the
-        /// endpoint poll loop tries again.
+        /// endpoint poll loop or the timer tries again.
         fn sendHandshakeDoneOrDefer(self: *Connection) void {
             if (self.role != .Server or self.handshake_done_sent or !self.hasConfirmedAppTxKeys()) return;
             self.sendHandshakeDoneControl() catch |err| {
                 logger.warn("HANDSHAKE_DONE deferred: {s}", .{@errorName(err)});
+                if (sendRetry(err) == .timer) return deferHandshakeSend(self);
                 self.pending_hs_send = true;
             };
         }
@@ -590,8 +628,8 @@ pub fn bind(comptime Connection: type) type {
         /// that carried the bytes is their encryption level (RFC 9001 §4.1.3).
         ///
         /// An error means that the peer's handshake cannot continue. Failures
-        /// to send our own messages are not returned: they set
-        /// pending_hs_send, and the endpoint poll loop deals with them.
+        /// to send our own messages are not returned: the endpoint poll loop
+        /// deals with them, see pending_hs_send and deferHandshakeSend.
         pub fn pushCrypto(self: *Connection, space: CryptoSpace, hs: []const u8) !void {
             const tls_ctx = self.tls_context orelse {
                 // No TLS Context (test scenarios): consume the bytes.

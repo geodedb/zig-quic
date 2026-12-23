@@ -710,6 +710,11 @@ pub const Endpoint = struct {
     pending_hs_send_set: std.AutoHashMap(*conn_mod.Connection, void),
     pending_hs_send_mu: std.Io.Mutex = std.Io.Mutex.init,
     pending_hs_send_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Slot of `pending_hs_send_set` where the next drain begins, so that every
+    /// connection gets its turn. Guarded by `pending_hs_send_mu`.
+    pending_hs_send_cursor: u32 = 0,
+    /// A `HandshakeSend` timer has put a connection in `pending_hs_send_set`.
+    pending_hs_send_due: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     // Closed-connection tracking. Connection.markClosed() notifies this set so
     // pruneClosed() is O(closed) instead of scanning the full connection map on
@@ -1824,9 +1829,13 @@ pub const Endpoint = struct {
         else if (!c.handshake_done_sent)
             c.sendHandshakeDoneControl();
         result catch |err| {
-            if (conn_mod.Connection.isRetryableSendError(err)) {
-                self.markPendingHandshakeSend(c);
-                return;
+            switch (conn_mod.Connection.sendRetry(err)) {
+                .next_poll => return self.markPendingHandshakeSend(c),
+                .timer => {
+                    c.pending_hs_send = false;
+                    return c.deferHandshakeSend();
+                },
+                .never => {},
             }
             // It will fail the same way every time. Without it the peer waits
             // for a handshake that never completes.
@@ -1841,6 +1850,7 @@ pub const Endpoint = struct {
             return;
         }
         c.pending_hs_send = false;
+        c.hs_send_failures.store(0, .release);
         c.dropHandshakeKeysAfterDone();
     }
 
@@ -2247,102 +2257,7 @@ pub const Endpoint = struct {
         {
             const pending_hs_start_ns = nowNsMonotonic();
             defer stats.pending_hs_send_ns = elapsedNsSince(pending_hs_start_ns);
-            var pending_hs_send_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
-            defer pending_hs_send_snapshot.deinit(self.allocator);
-            var stale_hs_send_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
-            defer stale_hs_send_snapshot.deinit(self.allocator);
-
-            if (self.pending_hs_send_count.load(.acquire) > 0) {
-                self.pending_hs_send_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-                const pending_budget = @min(self.pending_hs_send_set.count(), max_pending_hs_send_retries_per_poll_cycle);
-                pending_hs_send_snapshot.ensureTotalCapacity(self.allocator, pending_budget) catch |err| {
-                    self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    return err;
-                };
-                stale_hs_send_snapshot.ensureTotalCapacity(self.allocator, pending_budget) catch |err| {
-                    self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    return err;
-                };
-                var it = self.pending_hs_send_set.iterator();
-                while (it.next()) |entry| {
-                    const c = entry.key_ptr.*;
-                    if (!c.closed and c.pending_hs_send) {
-                        if (pending_hs_send_snapshot.items.len >= max_pending_hs_send_retries_per_poll_cycle) break;
-                        // Pin while membership still proves the connection is
-                        // alive; released after its retry below. Refused once
-                        // a destroy has started: drop it from the set instead.
-                        if (c.acquireEndpointRxRef()) {
-                            pending_hs_send_snapshot.appendAssumeCapacity(c);
-                        } else if (stale_hs_send_snapshot.items.len < pending_budget) {
-                            stale_hs_send_snapshot.appendAssumeCapacity(c);
-                        }
-                    } else if (stale_hs_send_snapshot.items.len < pending_budget) {
-                        stale_hs_send_snapshot.appendAssumeCapacity(c);
-                    }
-                }
-                for (pending_hs_send_snapshot.items) |c| {
-                    _ = self.pending_hs_send_set.remove(c);
-                }
-                for (stale_hs_send_snapshot.items) |c| {
-                    _ = self.pending_hs_send_set.remove(c);
-                }
-                self.pending_hs_send_count.store(self.pending_hs_send_set.count(), .release);
-                self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            }
-
-            if (pending_hs_send_snapshot.items.len > 0) {
-                current_io_endpoint = self;
-                defer current_io_endpoint = null;
-
-                const RetrySend = struct {
-                    fn send(peer_addr: conn_mod.SockAddr, data: []const u8) anyerror!usize {
-                        const ep = current_io_endpoint.?;
-                        return ep.sendTo(peer_addr, data);
-                    }
-                };
-
-                for (pending_hs_send_snapshot.items) |c| {
-                    // Pinned in the snapshot above; a pending destroy waits
-                    // for this release before it frees `c`.
-                    defer c.releaseEndpointRxRef();
-
-                    // CANARY: REQ=REQ-QUIC-HC-137; FEATURE="High-Concurrency Handshake"; ASPECT=PendingHandshakeSendSerialization; STATUS=TESTED; TEST=pending_hs_send_retry_waits_for_rx_serial_mutex; OWNER=transport; UPDATED=2026-05-28
-                    //
-                    // The normal Initial/Handshake receive paths hold this
-                    // per-connection serial mutex while driving TLS
-                    // processCrypto/pollCrypto. The deferred retry path must
-                    // join that same serialization; otherwise one poll worker
-                    // can drain pollCrypto while another worker is appending
-                    // to the same TLS outbound CRYPTO ArrayList.
-                    c.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-                    defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-
-                    if (c.closed) continue;
-
-                    // The TLS callback path (onSecretAvailable) reads the
-                    // current connection from a thread-local; install it
-                    // before calling sendHandshakePackets so a Handshake-
-                    // level secret derivation triggered by pollCrypto lands
-                    // on this connection's hs_tx_keys / hs_rx_keys.
-                    handshake_integration.setCurrentConnection(c);
-                    defer handshake_integration.clearCurrentConnection();
-
-                    var hs_ctx = handshake_integration.HandshakeContext{
-                        .conn = c,
-                        .peer = c.peer,
-                        .allocator = &self.allocator,
-                        .send_fn = RetrySend.send,
-                        .cfg = &self.cfg,
-                    };
-                    if (c.role == .Client or c.peer_finished_verified) {
-                        self.retryHandshakeCompletion(&hs_ctx);
-                        continue;
-                    }
-                    // Still no keys, or the send failed again: next tick.
-                    handshake_integration.flushServerFlight(&hs_ctx);
-                    if (c.pending_hs_send) self.markPendingHandshakeSend(c);
-                }
-            }
+            try self.drainPendingHandshakeSends();
         }
 
         // Phase 5: Process expired timers under mu+timer_mu, then arm PTO
@@ -2363,6 +2278,9 @@ pub const Endpoint = struct {
             self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
             self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         }
+
+        // Output that waited for its timer goes out now, not after the next wait.
+        if (self.pending_hs_send_due.swap(false, .acq_rel)) try self.drainPendingHandshakeSends();
 
         // Phase 5.5: dead-connection reaper (opt-in via cfg.dead_conn_reap_ms).
         // Throttled to one sweep per dead_conn_reap_sweep_interval_ms so the
@@ -2435,6 +2353,7 @@ pub const Endpoint = struct {
                     // handling, and PTO expiry on the connection mutex.
                     c.lockForEndpoint();
                     if (!c.closed) {
+                        c.armHandshakeSendTimer(self);
                         if (!c.computeAndMaybeArmLossTimer(self)) {
                             c.computeAndMaybeArmPtoInitial(self);
                             c.computeAndMaybeArmPtoHandshake(self);
@@ -2447,6 +2366,115 @@ pub const Endpoint = struct {
         }
 
         return stats;
+    }
+
+    /// Send handshake output again for a bounded number of the connections in
+    /// `pending_hs_send_set`.
+    fn drainPendingHandshakeSends(self: *Endpoint) !void {
+        var pending_hs_send_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
+        defer pending_hs_send_snapshot.deinit(self.allocator);
+        var stale_hs_send_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
+        defer stale_hs_send_snapshot.deinit(self.allocator);
+
+        if (self.pending_hs_send_count.load(.acquire) > 0) {
+            self.pending_hs_send_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            const pending_budget = @min(self.pending_hs_send_set.count(), max_pending_hs_send_retries_per_poll_cycle);
+            pending_hs_send_snapshot.ensureTotalCapacity(self.allocator, pending_budget) catch |err| {
+                self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                return err;
+            };
+            stale_hs_send_snapshot.ensureTotalCapacity(self.allocator, pending_budget) catch |err| {
+                self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                return err;
+            };
+            // Go on after the slot where the last drain stopped.
+            const waiting = self.pending_hs_send_set.count();
+            var it = self.pending_hs_send_set.iterator();
+            it.index = if (self.pending_hs_send_cursor < self.pending_hs_send_set.capacity()) self.pending_hs_send_cursor else 0;
+            var visited: u32 = 0;
+            while (visited < waiting and pending_hs_send_snapshot.items.len < max_pending_hs_send_retries_per_poll_cycle) : (visited += 1) {
+                const entry = it.next() orelse wrap: {
+                    it.index = 0;
+                    break :wrap it.next() orelse break;
+                };
+                const c = entry.key_ptr.*;
+                if (!c.closed and c.pending_hs_send) {
+                    // Pin while membership still proves the connection is
+                    // alive; released after its retry below. Refused once
+                    // a destroy has started: drop it from the set instead.
+                    if (c.acquireEndpointRxRef()) {
+                        pending_hs_send_snapshot.appendAssumeCapacity(c);
+                    } else if (stale_hs_send_snapshot.items.len < pending_budget) {
+                        stale_hs_send_snapshot.appendAssumeCapacity(c);
+                    }
+                } else if (stale_hs_send_snapshot.items.len < pending_budget) {
+                    stale_hs_send_snapshot.appendAssumeCapacity(c);
+                }
+            }
+            self.pending_hs_send_cursor = it.index;
+            for (pending_hs_send_snapshot.items) |c| {
+                _ = self.pending_hs_send_set.remove(c);
+            }
+            for (stale_hs_send_snapshot.items) |c| {
+                _ = self.pending_hs_send_set.remove(c);
+            }
+            self.pending_hs_send_count.store(self.pending_hs_send_set.count(), .release);
+            self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        }
+
+        if (pending_hs_send_snapshot.items.len > 0) {
+            current_io_endpoint = self;
+            defer current_io_endpoint = null;
+
+            const RetrySend = struct {
+                fn send(peer_addr: conn_mod.SockAddr, data: []const u8) anyerror!usize {
+                    const ep = current_io_endpoint.?;
+                    return ep.sendTo(peer_addr, data);
+                }
+            };
+
+            for (pending_hs_send_snapshot.items) |c| {
+                // Pinned in the snapshot above; a pending destroy waits
+                // for this release before it frees `c`.
+                defer c.releaseEndpointRxRef();
+
+                // CANARY: REQ=REQ-QUIC-HC-137; FEATURE="High-Concurrency Handshake"; ASPECT=PendingHandshakeSendSerialization; STATUS=TESTED; TEST=pending_hs_send_retry_waits_for_rx_serial_mutex; OWNER=transport; UPDATED=2026-05-28
+                //
+                // The normal Initial/Handshake receive paths hold this
+                // per-connection serial mutex while driving TLS
+                // processCrypto/pollCrypto. The deferred retry path must
+                // join that same serialization; otherwise one poll worker
+                // can drain pollCrypto while another worker is appending
+                // to the same TLS outbound CRYPTO ArrayList.
+                c.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+                defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+
+                if (c.closed) continue;
+
+                // The TLS callback path (onSecretAvailable) reads the
+                // current connection from a thread-local; install it
+                // before calling sendHandshakePackets so a Handshake-
+                // level secret derivation triggered by pollCrypto lands
+                // on this connection's hs_tx_keys / hs_rx_keys.
+                handshake_integration.setCurrentConnection(c);
+                defer handshake_integration.clearCurrentConnection();
+
+                var hs_ctx = handshake_integration.HandshakeContext{
+                    .conn = c,
+                    .peer = c.peer,
+                    .allocator = &self.allocator,
+                    .send_fn = RetrySend.send,
+                    .cfg = &self.cfg,
+                };
+                if (c.role == .Client or c.peer_finished_verified) {
+                    self.retryHandshakeCompletion(&hs_ctx);
+                    continue;
+                }
+                // Still no keys, or the send failed again: next tick.
+                handshake_integration.flushServerFlight(&hs_ctx);
+                if (c.pending_hs_send) self.markPendingHandshakeSend(c);
+            }
+        }
     }
 
     fn drainReadable(self: *Endpoint) void {
@@ -3338,6 +3366,16 @@ pub const Endpoint = struct {
                     }
                     defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
                     c.onLossTimerExpired(@intCast(@max(nowNsMonotonic(), 0)));
+                },
+                .HandshakeSend => if (t.conn) |c| {
+                    if (!self.isConnectionLive(c)) continue;
+                    c.lockForEndpoint();
+                    defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    c.hs_send_timer_armed = false;
+                    // Sent in the meantime, for example with an answer.
+                    if (c.closed or c.hs_send_failures.load(.acquire) == 0) continue;
+                    self.markPendingHandshakeSend(c);
+                    self.pending_hs_send_due.store(true, .release);
                 },
                 .Pmtud => if (t.conn) |c| {
                     if (!self.isConnectionLive(c)) continue;

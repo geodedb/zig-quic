@@ -611,6 +611,12 @@ pub const Connection = struct {
     /// idle timeout expires (the production msft-graph --workers 16
     /// reproducer that surfaced this bug).
     pending_hs_send: bool = false,
+    /// How many times in a row a lasting socket error held back handshake
+    /// output, see `deferHandshakeSend`. 0: none waits for its timer. Written
+    /// under endpoint_rx_serial_mu, read under Connection.mu.
+    hs_send_failures: std.atomic.Value(u32) = .init(0),
+    /// The timer for it runs. Guarded by Connection.mu.
+    hs_send_timer_armed: bool = false,
     // Temporary demo flag: whether server auto-echo response on stream 0 was sent
     app_echo_sent: bool = false,
     /// Tracks when the TLS engine has verified the peer's Finished, enabling short-header traffic.
@@ -1388,6 +1394,8 @@ pub const Connection = struct {
         self.handshake_done_pn = null;
         self.handshake_done_seen = false;
         self.pending_hs_send = false;
+        self.hs_send_failures = .init(0);
+        self.hs_send_timer_armed = false;
         self.last_handshake_error = null;
         self.key_install_error = null;
         self.session_ticket_sent = false;
@@ -2307,7 +2315,11 @@ pub const Connection = struct {
     pub const sendHandshakeCrypto = methods_a.sendHandshakeCrypto;
     pub const flushClientHandshakeCrypto = methods_a.flushClientHandshakeCrypto;
     pub const pushCrypto = methods_a.pushCrypto;
-    pub const isRetryableSendError = methods_a.isRetryableSendError;
+    pub const SendRetry = methods_a.SendRetry;
+    pub const sendRetry = methods_a.sendRetry;
+    pub const classifiedSendError = methods_a.classifiedSendError;
+    pub const deferHandshakeSend = methods_a.deferHandshakeSend;
+    pub const armHandshakeSendTimer = methods_a.armHandshakeSendTimer;
     pub const dropHandshakeKeysAfterDone = methods_a.dropHandshakeKeysAfterDone;
     pub const acceptPeerTransportParameters = methods_a.acceptPeerTransportParameters;
     pub const handleInitialCrypto = methods_a.handleInitialCrypto;

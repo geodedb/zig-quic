@@ -399,12 +399,14 @@ pub const UdpTransport = struct {
         return switch (linux.errno(rc)) {
             .SUCCESS => rc,
             .AGAIN => error.WouldBlock,
+            .NOBUFS, .NOMEM => error.SystemResources,
             else => error.Unexpected,
         };
     }
 
     // Posix-based send for non-Linux platforms. Maps platform errno to error.WouldBlock
-    // for EAGAIN and propagates other errors as error.Unexpected. ECN/cmsg paths are not
+    // for EAGAIN, a lack of buffers to error.SystemResources, and propagates other
+    // errors as error.Unexpected. ECN/cmsg paths are not
     // exercised here — ECN extraction is Linux-only via recvmsg ancillary data; non-Linux
     // returns null ECN.
     //
@@ -423,6 +425,7 @@ pub const UdpTransport = struct {
         if (rc < 0) {
             return switch (std.c.errno(rc)) {
                 .AGAIN => error.WouldBlock,
+                .NOBUFS, .NOMEM => error.SystemResources,
                 else => error.Unexpected,
             };
         }
