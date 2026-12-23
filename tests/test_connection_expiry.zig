@@ -142,9 +142,12 @@ const both = [_]bool{ false, true };
 
 test "a client that stops after its first Initial is closed and freed at the deadline" {
     try support.skipUnsupported();
-    for (both) |deferred| {
+    for (both) |deferred| for (both) |retry| for ([_]u32{ 0, 60_000 }) |reap_ms| {
+        errdefer std.debug.print("deferred accept {}, Retry {}, dead_conn_reap_ms {d}\n", .{ deferred, retry, reap_ms });
         var cfg = serverConfig();
         cfg.defer_accept_until_stream = deferred;
+        cfg.enable_retry = retry;
+        cfg.dead_conn_reap_ms = reap_ms;
         cfg.max_idle_timeout_ms = 300_000; // so that only the handshake limit applies
         var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
         defer server.deinit();
@@ -153,17 +156,29 @@ test "a client that stops after its first Initial is closed and freed at the dea
             var client = try Endpoint.init(testing.allocator, "127.0.0.1:0", &client_cfg);
             defer client.deinit();
             _ = try connectTo(&client, &server);
-            try awaitConns(&server, 1);
+            if (retry) try answerRetry(&client, &server) else try awaitConns(&server, 1);
         }
         try testing.expectEqual(@as(u32, 1), server.half_open_count.load(.acquire));
         const conn = onlyConn(&server);
         try sweepAtAge(&server, conn, 29_000);
-        try testing.expectEqual(@as(usize, 2), server.conns.count());
+        try testing.expect(!conn.closed);
         try sweepAtAge(&server, conn, 31_000);
         // At once: it holds no data that the application could still read.
         _ = try server.pollWithStats(0);
         try expectEmpty(&server);
+    };
+}
+
+/// Let `client` send its Initial again with the token of the server's Retry.
+fn answerRetry(client: *Endpoint, server: *Endpoint) !void {
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (true) {
+        _ = try server.pollWithStats(1);
+        if (server.conns.count() != 0) break;
+        if (nowMs() > deadline) return error.NoServerConnection;
+        _ = try client.pollWithStats(1);
     }
+    try testing.expect(onlyConn(client).initial_token.items.len > 0);
 }
 
 /// The time after which `ep` closes `conn`, which hears nothing, to 1 s.
@@ -250,17 +265,28 @@ test "only the first ack-eliciting packet after a receive restarts the idle time
 test "traffic keeps a connection beyond the idle timeout" {
     try support.skipUnsupported();
     var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
-    pair.server_cfg.max_idle_timeout_ms = 1500;
+    pair.server_cfg.max_idle_timeout_ms = 300_000;
+    pair.client_cfg.max_idle_timeout_ms = 300_000;
     try pair.start();
     defer pair.stop();
     try finishHandshake(&pair);
-    const start = nowMs();
-    while (nowMs() - start < 5000) {
-        support.sendAppFrames(pair.conn, &.{0x01});
-        const next = nowMs() + 100;
-        while (nowMs() < next) try pair.poll();
+    const conns = [_]*Connection{ pair.conn, pair.accepted.? };
+    for (0..3) |_| {
+        // 200 s pass, then one packet in each direction, then 200 s again.
+        for (conns) |c| {
+            _ = c.idle.start_ns.fetchSub(200 * std.time.ns_per_s, .monotonic);
+            c.idle.last_rx_ns.store(0, .monotonic);
+        }
+        support.sendAppFrames(pair.conn, &.{0x01}); // PING, which is acknowledged
+        const deadline = nowMs() + support.exchange_timeout_ms;
+        for (conns) |c| while (c.idle.last_rx_ns.load(.monotonic) == 0) {
+            if (nowMs() > deadline) return error.NothingReceived;
+            try pair.poll();
+        };
+        try sweepAfter(&pair.client, 200_000);
+        try sweepAfter(&pair.server, 200_000);
+        for (conns) |c| try testing.expect(!c.closed);
     }
-    try testing.expect(!pair.conn.closed and !pair.accepted.?.closed);
 }
 
 test "the half-open limit leaves established connections alone" {
