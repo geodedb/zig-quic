@@ -305,24 +305,28 @@ test "RFC 9001 6.6: the integrity limit counts failures across all keys" {
 }
 
 test "RFC 9001 6.2: a second peer update before the first is acknowledged is a KEY_UPDATE_ERROR" {
-    var p = Peer{};
-    try p.start();
-    defer p.stop();
-    const c = p.c;
+    // The unconfirmed update is the first one, or follows a confirmed one.
+    for ([_]usize{ 1, 2 }) |unconfirmed| {
+        var p = Peer{};
+        try p.start();
+        defer p.stop();
+        const c = p.c;
+        for (1..unconfirmed) |gen| try p.send(gen, gen, &ping);
 
-    // Not ack-eliciting: the client updates but sends no acknowledgment.
-    try p.send(1, 1, &padding);
-    try testing.expectEqual(@as(u64, 1), c.rx_key_gen);
-    const keys = c.app_tx_keys.?;
-    try testing.expectEqual(@as(usize, 0), (try p.sentWith(keys)).packets);
-    // A forged packet with the next key phase proves nothing about the peer.
-    try p.sendForged(2, 2);
-    try testing.expect(!c.closed);
+        // Not ack-eliciting: the client updates but sends no acknowledgment.
+        try p.send(unconfirmed, unconfirmed, &padding);
+        try testing.expectEqual(@as(u64, unconfirmed), c.rx_key_gen);
+        const keys = c.app_tx_keys.?;
+        try testing.expectEqual(@as(usize, 0), (try p.sentWith(keys)).packets);
+        // A forged packet with the next key phase proves nothing about the peer.
+        try p.sendForged(10, unconfirmed + 1);
+        try testing.expect(!c.closed);
 
-    try p.send(3, 2, &ping);
-    try testing.expect(c.closed);
-    try testing.expectEqual(@as(u64, 1), c.rx_key_gen);
-    try testing.expectEqual(@as(?u64, key_update_error), (try p.sentWith(keys)).close_code);
+        try p.send(11, unconfirmed + 1, &ping);
+        try testing.expect(c.closed);
+        try testing.expectEqual(@as(u64, unconfirmed), c.rx_key_gen);
+        try testing.expectEqual(@as(?u64, key_update_error), (try p.sentWith(keys)).close_code);
+    }
 }
 
 test "RFC 9001 6.2, 6.5: acknowledged peer updates succeed and reordered packets still open" {
