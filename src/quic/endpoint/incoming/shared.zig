@@ -40,12 +40,17 @@ pub const RxContext = struct {
     /// of a datagram counts as received (RFC 9000 §8.1). null: the packet is
     /// the whole datagram.
     datagram_credit: ?*usize = null,
-    /// Set when this packet drew a Retry.
-    retry_sent: bool = false,
+    /// Set when this packet drew an answer that belongs to no connection, such
+    /// as a Retry. A datagram draws at most one.
+    stateless_reply_sent: bool = false,
     /// Protects `conns`. Set when the caller does not hold it.
     endpoint_mu: ?*std.Io.Mutex = null,
     generated_token_secret: *const [32]u8 = undefined,
     max_connections: usize = 10000,
+    /// Endpoint.unvalidated_count, for admission.
+    unvalidated_count: ?*std.atomic.Value(u32) = null,
+    /// Endpoint.open_count, for admission. Without it no connection is created.
+    open_count: ?*std.atomic.Value(u32) = null,
     short_header_timing: ?*ShortHeaderTimingStats = null,
     // Server-side 0-RTT anti-replay cache (RFC 8446 S8, RFC 9001 S9.2).
     // Shared across all server connections on this endpoint.

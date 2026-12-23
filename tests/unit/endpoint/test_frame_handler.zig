@@ -98,6 +98,7 @@ fn createTestConnection() !*conn_mod.Connection {
     conn.hs_rx_keys = null;
     conn.hs_tx_keys = null;
     conn.closed = false;
+    conn.open_slot = .init(null); // markClosed gives the slot back
     conn.rec = recovery.Recovery.init(test_allocator);
     conn.path_mtu = 1200;
     conn.path_validation_pending = false;

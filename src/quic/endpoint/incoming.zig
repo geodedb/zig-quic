@@ -391,33 +391,106 @@ pub const InitialKeys = incoming_a.InitialKeys;
 pub const deriveInitialKeys = incoming_a.deriveInitialKeys;
 pub const DecryptedInitial = incoming_a.DecryptedInitial;
 pub const decryptInitialPacket = incoming_a.decryptInitialPacket;
+pub const OpenedInitial = incoming_a.OpenedInitial;
+pub const openFirstInitial = incoming_a.openFirstInitial;
+const checkInitialFrames = incoming_a.checkInitialFrames;
 
 pub const InitialPrepareResult = union(enum) {
     ready: *conn_mod.Connection,
     consumed,
+    /// The packet could create a connection. The caller opens it with
+    /// openFirstInitial, without the endpoint lock, and calls again if it
+    /// authenticates.
+    unauthenticated,
 };
 
-// CANARY: REQ=REQ-QUIC-HC-082; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ConnectionLimitMapEntryBudget; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
-//
-// Server connections are registered in the endpoint map under both the
-// client Initial DCID and the server SCID. Treat max_connections as a logical
-// connection limit, not a raw hash-map-entry limit, or 512 active connections
-// fill a 1024-entry map and all retry Initial packets get dropped.
-fn maxConnectionMapEntries(max_connections: usize) usize {
-    return std.math.mul(usize, max_connections, 2) catch std.math.maxInt(usize);
+/// RFC 9000 §7.2: a client chooses at least 8 bytes at random for the
+/// destination connection ID of its first Initial packet. After a Retry it
+/// uses the server's ID, which has 8 bytes as well.
+const min_initial_dcid_len: usize = 8;
+
+/// Most connections of clients that have not shown yet that they receive at
+/// their address (RFC 9000 §8.1). A sender that builds valid Initial packets
+/// can fill this from forged addresses.
+///
+/// When it is full, a new client gets a Retry. An honest one answers it from
+/// its address and is then admitted without counting here, one round trip
+/// later. So this limit locks nobody out, and only clients that receive at
+/// their address can use up the rest of `max_connections`. One client can still
+/// do so: there is no limit for each address.
+///
+/// Each can hold 16 KiB of CRYPTO data in 256 fragments
+/// (`client_initial_limits`), and their bookkeeping: two lists of at most 389
+/// entries of 24 bytes. That is 34 KiB, or 18 MB for all 512, plus what the
+/// allocator adds to 256 small allocations and the connections themselves.
+const max_unvalidated_connections: usize = 512;
+
+/// At most half of all connections, so that some are left for the clients that
+/// answer a Retry. With `max_connections = 1` nothing is left: one client that
+/// is not validated then keeps out all others.
+fn unvalidatedLimit(max_connections: usize) usize {
+    if (max_connections == 0) return max_unvalidated_connections;
+    return @max(1, @min(max_unvalidated_connections, max_connections / 2));
 }
+
+fn needsRetry(ctx: *const RxContext) bool {
+    if (ctx.cfg.enable_retry) return true;
+    const count = ctx.unvalidated_count orelse return false;
+    return count.load(.acquire) >= unvalidatedLimit(ctx.max_connections);
+}
+
+/// What a Retry token is bound to. The token module authenticates it as the
+/// client's address. A NEW_TOKEN token, which this server does not issue, is
+/// for later connections and must not be bound to a port or connection ID.
+const RetryBinding = struct {
+    bytes: [1 + 16 + 2 + 20]u8,
+    len: usize,
+
+    /// `server_cid` is the source connection ID of the Retry, which the client
+    /// uses as destination from then on (RFC 9000 §7.2). null if no token can
+    /// be bound to these values.
+    fn init(peer: *const conn_mod.SockAddr, server_cid: []const u8) ?RetryBinding {
+        const ip = peer.getIpBytes();
+        if (ip.len == 0 or server_cid.len > 20) return null;
+        var self: RetryBinding = .{ .bytes = undefined, .len = 0 };
+        // The length keeps an IPv4 binding apart from an IPv6 one.
+        self.append(&.{@intCast(ip.len)});
+        self.append(ip);
+        // The port follows the family in both socket address types.
+        self.append(std.mem.asBytes(&peer.storage)[2..4]);
+        self.append(server_cid);
+        return self;
+    }
+
+    fn append(self: *RetryBinding, data: []const u8) void {
+        @memcpy(self.bytes[self.len..][0..data.len], data);
+        self.len += data.len;
+    }
+
+    fn slice(self: *const RetryBinding) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
 
 // CANARY: REQ=REQ-QUIC-HC-065; FEATURE="QUIC High-Concurrency Requests"; ASPECT=InitialAdmissionLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
 // Prepare only the endpoint-wide connection-table side of Initial processing.
 // Callers that own Endpoint.mu can create/register the connection here, then
 // release the endpoint lock and drive the expensive TLS ClientHello/server-flight
 // work through processInitialResolved() under the connection-local RX mutex.
+//
+// A connection is created only when `authenticated` says that the packet was
+// decrypted. That stops garbage and damaged packets, which would otherwise
+// hold a connection each. It does not identify the sender: anyone can compute
+// Initial keys from the packet (RFC 9001 §5.2). A sender that builds valid
+// packets is bounded by unvalidatedLimit, and by max_connections if it receives
+// at its address.
 pub fn prepareInitialConnection(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
     header: InitialHeader,
     token_bytes: []const u8,
     version: u32,
+    authenticated: bool,
 ) InitialPrepareResult {
     // Look up connection by peer hash + client DCID
     const ph = hashSockaddr(&peer.storage, peer.len);
@@ -468,30 +541,31 @@ pub fn prepareInitialConnection(
         if (ctx.endpoint_role == .Client) {
             return .consumed; // Client endpoints don't create server connections
         }
+        if (header.dcid.len < min_initial_dcid_len) return .consumed;
 
         const token_mod = @import("token");
-        const client_ip_bytes = peer.getIpBytes();
         const secret = ctx.cfg.token_secret orelse ctx.generated_token_secret;
         const now_ns: i128 = compat.nanoTimestamp();
         const now_ms: u64 = @intCast(if (now_ns > 0) @as(u128, @intCast(now_ns)) / std.time.ns_per_ms else 0);
         var retry_odcid_buf: [20]u8 = undefined;
-        const retry_odcid = if (ctx.cfg.enable_retry and token_bytes.len > 0)
-            token_mod.verifyAndExtractDcid(token_bytes, client_ip_bytes, secret, now_ms, &retry_odcid_buf)
-        else
-            null;
+        // Also without enable_retry: a Retry may have gone out at the limit.
+        const retry_odcid = odcid: {
+            if (token_bytes.len == 0) break :odcid null;
+            const binding = RetryBinding.init(&peer, header.dcid) orelse break :odcid null;
+            break :odcid token_mod.verifyAndExtractDcid(token_bytes, binding.slice(), secret, now_ms, &retry_odcid_buf);
+        };
 
-        if (ctx.cfg.enable_retry and retry_odcid == null) {
-            if (client_ip_bytes.len == 0) return .consumed;
-
+        if (retry_odcid == null and needsRetry(ctx)) {
             var retry_scid: [8]u8 = undefined;
             // Fail closed (QC-04): on entropy failure, drop rather than send a
             // Retry with a predictable SCID. The client will retransmit its
             // Initial and the Retry can be issued once entropy is available.
             @import("compat").secureRandomBytes(&retry_scid) catch return .consumed;
 
+            const binding = RetryBinding.init(&peer, &retry_scid) orelse return .consumed;
             const retry_tok = token_mod.encode(
                 ctx.allocator.*,
-                client_ip_bytes,
+                binding.slice(),
                 header.dcid,
                 secret,
                 ctx.cfg.token_expiry_ms,
@@ -508,7 +582,7 @@ pub fn prepareInitialConnection(
             ) catch return .consumed;
             defer ctx.allocator.free(retry_bytes);
 
-            ctx.retry_sent = true;
+            ctx.stateless_reply_sent = true;
             _ = ctx.send_fn(peer, retry_bytes) catch |err| {
                 logger.debugPrint("[INCOMING] stateless Retry send failed: {s}\n", .{@errorName(err)});
             };
@@ -518,11 +592,13 @@ pub fn prepareInitialConnection(
         // CWE-400 mitigation: Enforce connection limit before creating new connections.
         // RFC 9000 §8.1 recommends servers implement rate-limiting to prevent DoS.
         // When at capacity, silently drop the Initial packet (do not send error to avoid amplification).
-        const max_map_entries = maxConnectionMapEntries(ctx.max_connections);
-        if (ctx.max_connections > 0 and ctx.conns.count() >= max_map_entries) {
-            logger.debugPrint("processInitial: Connection limit reached ({}/{}), dropping Initial packet\n", .{ ctx.conns.count(), ctx.max_connections });
+        const open_count = ctx.open_count orelse return .consumed;
+        if (ctx.max_connections > 0 and open_count.load(.acquire) >= ctx.max_connections) {
+            logger.debugPrint("processInitial: Connection limit reached ({}), dropping Initial packet\n", .{ctx.max_connections});
             return .consumed; // Drop packet - do not create connection
         }
+        // After the checks that cost less, and before anything that lasts.
+        if (!authenticated) return .unauthenticated;
 
         // Create server connection using Session 5 API
         const server_mod = @import("server.zig");
@@ -557,16 +633,6 @@ pub fn prepareInitialConnection(
             .client_ca_der = ctx.cfg.inline_client_ca_der,
             .exempt_localhost = ctx.cfg.exempt_localhost,
         };
-
-        // #129 closure: enforce bounded connection allocation. `cfg.max_connections`
-        // sets the upper limit; once reached, drop the new Initial silently
-        // (RFC 9000 §10.1 allows servers to refuse new connections under
-        // overload). The drop is the controlled exhaustion path; the
-        // existing connection table size acts as the bound.
-        if (ctx.cfg.max_connections > 0 and ctx.conns.count() >= maxConnectionMapEntries(ctx.cfg.max_connections)) {
-            logger.debugPrint("[INCOMING] connection limit reached ({d}); dropping new Initial\n", .{ctx.cfg.max_connections});
-            return .consumed;
-        }
 
         // Create and initialize server connection
         const c_new = server_mod.createServerConnection(
@@ -632,6 +698,12 @@ pub fn prepareInitialConnection(
             c_new.accepted_enqueued = true;
         }
 
+        _ = open_count.fetchAdd(1, .acq_rel);
+        c_new.open_slot.store(open_count, .release);
+        if (!c_new.address_validated) if (ctx.unvalidated_count) |count| {
+            _ = count.fetchAdd(1, .acq_rel);
+            c_new.unvalidated_slot.store(count, .release);
+        };
         // Set up sender callback so connection can send packets. This also puts
         // it into the endpoint's PTO-dirty set, which the failure paths above
         // do not clear, so it comes last.
@@ -641,33 +713,6 @@ pub fn prepareInitialConnection(
     };
 
     return .{ .ready = conn };
-}
-
-pub fn processInitial(
-    ctx: *RxContext,
-    peer: conn_mod.SockAddr,
-    bytes: []const u8,
-    version: u32,
-) void {
-    // Parse Initial header to extract DCID and SCID
-    const header = parseInitialHeader(bytes) catch {
-        return;
-    };
-
-    // Parse token from packet before any new server connection allocation. This
-    // enables stateless Retry handling for unvalidated Initial packets.
-    var token_offset = header.offset;
-    const tok_len_dec = varint.decode(bytes[token_offset..]) catch return;
-    token_offset += tok_len_dec.n;
-    const tok_len_usize = @as(usize, @intCast(@min(tok_len_dec.value, bytes.len - token_offset)));
-    if (token_offset + tok_len_usize > bytes.len) return;
-    const token_bytes = bytes[token_offset .. token_offset + tok_len_usize];
-
-    const conn = switch (prepareInitialConnection(ctx, peer, header, token_bytes, version)) {
-        .ready => |c| c,
-        .consumed => return,
-    };
-    processInitialResolved(ctx, peer, bytes, version, header, token_bytes, conn);
 }
 
 /// Take the peer's connection ID, and on a server the version, from an Initial
@@ -721,30 +766,7 @@ fn closeOnInitial(conn: *conn_mod.Connection, peer_code: u64) void {
     conn.markClosed();
 }
 
-/// Check every frame of an Initial packet before any of them takes effect.
-///
-/// RFC 9000 §12.4 makes a malformed or forbidden frame a connection error, but
-/// Initial keys derive from public values (RFC 9001 §5.2): the packet may not
-/// come from the peer at all. So the caller drops the whole packet, as RFC
-/// 9000 §17.2.2 permits for frames that do not belong in it.
-fn checkInitialFrames(conn: *const conn_mod.Connection, payload: []const u8) !void {
-    if (payload.len == 0) return error.NoFrames;
-    var offset: usize = 0;
-    while (offset < payload.len) {
-        const frame_type = payload[offset];
-        var fr = try frame.decodeOne(payload[offset..]);
-        fr.anchor();
-        offset += fr.n;
-        switch (fr.f) {
-            .padding, .ping, .crypto => {},
-            .ack => |ack| try conn.checkAck(.Initial, ack.largest, ack.first_range, ack.ranges),
-            // Only the transport's CONNECTION_CLOSE is allowed (§12.5).
-            .connection_close => if (frame_type != @intFromEnum(frame.FrameType.CONNECTION_CLOSE)) return error.FrameNotAllowed,
-            else => return error.FrameNotAllowed,
-        }
-    }
-}
-
+/// `opened` is this packet, if it was decrypted already. It stays the caller's.
 pub fn processInitialResolved(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -753,6 +775,7 @@ pub fn processInitialResolved(
     header: InitialHeader,
     token_bytes: []const u8,
     conn: *conn_mod.Connection,
+    opened: ?OpenedInitial,
 ) void {
     // RFC 9000 §10.2: a closed connection takes no more input.
     if (conn.closed) return;
@@ -765,19 +788,19 @@ pub fn processInitialResolved(
     }
     if (!versionAllowed(conn, version)) return;
 
-    // Address validation via token (RFC 9000 §8.1.4)
+    // Address validation via token (RFC 9000 §8.1.4). The token takes effect
+    // only below, when its packet has authenticated.
+    var token_valid = false;
     if (conn.role == .Server and !conn.address_validated and token_bytes.len > 0) {
         const token_mod = @import("token");
-        const client_ip_bytes = peer.getIpBytes();
         // Use user-provided secret if available, otherwise use the cryptographically
         // random secret generated at endpoint init (never use a hardcoded fallback)
         const secret = ctx.cfg.token_secret orelse ctx.generated_token_secret;
         const now_ns: i128 = compat.nanoTimestamp();
         const now_ms: u64 = @intCast(if (now_ns > 0) @as(u128, @intCast(now_ns)) / std.time.ns_per_ms else 0);
 
-        if (token_mod.verify(token_bytes, client_ip_bytes, secret, now_ms)) {
-            conn.address_validated = true;
-            conn.new_token_pending = true;
+        if (RetryBinding.init(&peer, header.dcid)) |binding| {
+            token_valid = token_mod.verify(token_bytes, binding.slice(), secret, now_ms);
         }
     }
 
@@ -796,22 +819,22 @@ pub fn processInitialResolved(
     if (conn.role == .Server and !conn.address_validated and is_localhost and !ctx.cfg.enable_retry and ctx.cfg.exempt_localhost) {
         logger.debugPrint("[LOCALHOST] Auto-validating localhost address - bypassing amplification limits\n", .{});
         conn.address_validated = true;
+        conn.releaseUnvalidatedSlot();
         conn.bytes_rx_unvalidated = 0;
         conn.bytes_tx_unvalidated = 0;
     }
 
     // If address still not validated, consider issuing Retry (RFC 9000 §8.1.1)
-    if (conn.role == .Server and !conn.address_validated and ctx.cfg.enable_retry) {
+    if (conn.role == .Server and !conn.address_validated and !token_valid and ctx.cfg.enable_retry) {
         const token_mod = @import("token");
-        const client_ip_bytes = peer.getIpBytes();
         // Use user-provided secret if available, otherwise use the cryptographically
         // random secret generated at endpoint init (never use a hardcoded fallback)
         const secret = ctx.cfg.token_secret orelse ctx.generated_token_secret;
 
-        // Generate Retry token bound to client IP and ODCID
+        const binding = RetryBinding.init(&peer, conn.our_scid.bytes[0..conn.our_scid.len]) orelse return;
         const retry_tok = token_mod.encode(
             ctx.allocator.*,
-            client_ip_bytes,
+            binding.slice(),
             header.dcid,
             secret,
             ctx.cfg.token_expiry_ms,
@@ -846,7 +869,7 @@ pub fn processInitialResolved(
 
         // Send Retry packet -- fire-and-forget: UDP send failures are
         // non-fatal; the client will retransmit its Initial.
-        ctx.retry_sent = true;
+        ctx.stateless_reply_sent = true;
         _ = ctx.send_fn(peer, retry_bytes) catch |err| {
             logger.debugPrint("[INCOMING] Retry send failed: {s}\n", .{@errorName(err)});
         };
@@ -860,7 +883,7 @@ pub fn processInitialResolved(
     // ==========================================================================
 
     // Derive Initial keys for this connection
-    const keys_result = deriveInitialKeys(conn, header.dcid, version);
+    const keys_result = if (opened) |o| o.keys else deriveInitialKeys(conn, header.dcid, version, token_valid);
 
     // Runs also when this packet turns out to be invalid: an earlier packet of
     // the datagram may have left its answer to this one. So it takes the
@@ -872,7 +895,7 @@ pub fn processInitialResolved(
     // space plus one (or zero when no packet was received yet).
     const largest_pn = if (conn.pn_initial.have_any) conn.pn_initial.max + 1 else 0;
     logger.debugPrint("[processInitial] Before decrypt: largest_pn_for_expansion={}\n", .{largest_pn});
-    const decrypted = decryptInitialPacket(
+    const decrypted = if (opened) |o| o.packet else decryptInitialPacket(
         ctx.allocator.*,
         bytes,
         header.offset,
@@ -883,12 +906,18 @@ pub fn processInitialResolved(
         logger.debugPrint("[Server] Initial decrypt failed: {} (dcid len={})\n", .{ err, header.dcid.len });
         return;
     };
-    defer ctx.allocator.free(decrypted.payload);
+    defer if (opened == null) ctx.allocator.free(decrypted.payload);
     logger.debugPrint("[processInitial] After decrypt: expanded packet_number={}\n", .{decrypted.packet_number});
 
     // Set connection context for TLS Context callbacks (Phase 21.2)
     handshake_integration.setCurrentConnection(if (@TypeOf(conn) == **conn_mod.Connection) conn.* else conn);
     defer handshake_integration.clearCurrentConnection();
+
+    if (token_valid) {
+        conn.address_validated = true;
+        conn.releaseUnvalidatedSlot();
+        conn.new_token_pending = true;
+    }
 
     // Track bytes received from unvalidated address (anti-amplification)
     if (conn.role == .Server and !conn.address_validated) {

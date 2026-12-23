@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** the endpoint API does not load `ca_path` in `QuicConfig`, and no longer ignores it. Creating an endpoint fails with `error.CaPathNotLoaded` if `ca_path` is set without `inline_ca_chain_der` (client) or `inline_client_ca_der` (server), and with `error.CaPathWithoutRequireClientCert` on a server without `require_client_cert`. Before, the process-wide trust store decided.
 - **Breaking:** an empty `inline_ca_chain_der` or `inline_client_ca_der` fails with `error.EmptyTrustAnchors` when the endpoint is created. TLS would treat it like none and use the process-wide trust store.
 - The default build and `zig build cli` no longer install `qns-endpoint`, an interop test program that can skip peer authentication. Build it with `zig build qns-endpoint`.
+- A server with `enable_retry = false` answers new clients with a Retry while 512 of its connections, or half of `max_connections` if that is less, have a client whose address is not validated. Such a client needs one more round trip.
+- `max_connections` counts the open connections of clients. Before, a server with `enable_retry = true`, the default, admitted up to twice the configured value, because a client that answers a Retry took half a place. Raise the value if you relied on that. Closed connections do not count; the application frees them with `destroy`.
+- `token_secret` and `token_expiry_ms` now matter also with `enable_retry = false`.
+- `popAccepted` and `waitForAccepted` return connections in the order of their arrival.
+- A Retry token no longer works between this version and v0.1.60 or older. Upgrade servers that share `token_secret` together.
+- Several servers behind one address need the same `token_secret`, or a load balancer that chooses by the client's address and port. Otherwise the connection fails if the Initial packet that answers a Retry reaches another server. This can now happen with `enable_retry = false` too.
 
 ### Fixed
 
@@ -38,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `defer_accept_until_stream`, a server connection that ended before the application saw it stayed in memory until the endpoint was destroyed. The endpoint now frees it.
 - With several poll workers, a worker could use a connection that another one had just freed. This concerned short header packets behind a long header packet in the same datagram, and Version Negotiation packets. Both now hold a reference to the connection.
 - Three more cases in which a connection could be freed while the endpoint still used it: a failed `connect` while another thread polls the endpoint, a teardown in a cancelled `std.Io` task, and a new server connection that runs out of memory.
+- A Retry token is valid only for the address, port and connection ID it was issued for.
+- A server creates a connection only for an Initial packet that it can decrypt and whose destination connection ID has at least 8 bytes.
+- A client takes the server's connection ID only from a packet that it can decrypt.
+- A server takes at most 16 KiB of CRYPTO data from a client in Initial packets, and holds at most 256 pieces of it that arrive out of order.
 
 ## [0.1.60] - 2026-12-21
 

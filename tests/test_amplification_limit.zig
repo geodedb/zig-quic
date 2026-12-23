@@ -666,15 +666,3 @@ test "an Initial packet in a small datagram draws no Retry behind another packet
     s.inject(datagram.items);
     try testing.expectEqual(@as(usize, 0), s.meter.datagrams);
 }
-
-test "packets for another connection ID than the first in the datagram are ignored" {
-    var s: Lone = undefined;
-    try s.start(false);
-    defer s.stop();
-    var datagram: std.ArrayList(u8) = .empty;
-    defer datagram.deinit(a);
-    for (0..71) |i| try appendEmptyPacket(&datagram, 0xc0, packet.QUIC_V1, i);
-    s.inject(datagram.items);
-    // One connection has two entries.
-    try testing.expectEqual(@as(usize, 2), s.ep.conns.count());
-}

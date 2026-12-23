@@ -168,6 +168,7 @@ fn createWith(allocator: std.mem.Allocator) !bool {
         .inline_server_cert_der = test_certs.server_cert_der,
         .inline_server_priv_p256 = test_certs.server_key_der,
     };
+    var open_count: std.atomic.Value(u32) = .init(0);
     var ctx: incoming.RxContext = .{
         .allocator = &alloc,
         .conns = &conns,
@@ -180,22 +181,28 @@ fn createWith(allocator: std.mem.Allocator) !bool {
         .test_capture_enabled = false,
         .endpoint_role = .Server,
         .generated_token_secret = &secret,
+        .open_count = &open_count,
     };
     installed = 0;
     const peer = SockAddr.ipv4(127, 0, 0, 1, 4433);
     const header: incoming.InitialHeader = .{ .dcid = "original", .scid = "client", .offset = 0 };
-    switch (incoming.prepareInitialConnection(&ctx, peer, header, "", packet.QUIC_V1)) {
+    switch (incoming.prepareInitialConnection(&ctx, peer, header, "", packet.QUIC_V1, true)) {
         .ready => |conn| {
             try testing.expectEqual(@as(usize, 1), installed);
+            try testing.expectEqual(@as(u32, 1), open_count.load(.acquire));
             conn.deinit();
+            try testing.expectEqual(@as(u32, 0), open_count.load(.acquire));
             allocator.destroy(conn);
             return true;
         },
+        .unauthenticated => return error.TestUnexpectedResult,
         .consumed => {
             // The connection is freed, so no set may hold it.
             try testing.expectEqual(@as(usize, 0), conns.count());
             try testing.expectEqual(@as(usize, 0), accepted.items.len);
             try testing.expectEqual(@as(usize, 0), installed);
+            // Nor may it keep its place.
+            try testing.expectEqual(@as(u32, 0), open_count.load(.acquire));
             return false;
         },
     }

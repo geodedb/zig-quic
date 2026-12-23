@@ -729,6 +729,12 @@ pub const Endpoint = struct {
     closed_conn_mu: std.Io.Mutex = std.Io.Mutex.init,
     closed_conn_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
+    // Server connections whose client's address is not validated yet; see
+    // unvalidatedLimit in incoming.zig.
+    unvalidated_count: std.atomic.Value(u32) = .init(0),
+    // Server connections that are not closed, for cfg.max_connections.
+    open_count: std.atomic.Value(u32) = .init(0),
+
     // Dead-connection reaper throttle (opt-in via cfg.dead_conn_reap_ms > 0).
     // The poll loop runs `reapDeadConnections` at most once per
     // dead_conn_reap_sweep_interval_ms so the per-connection idle scan costs
@@ -1144,11 +1150,11 @@ pub const Endpoint = struct {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         if (self.accepted.items.len == 0) return null;
-        // CANARY: REQ=REQ-QUIC-HC-107; FEATURE="High-Concurrency Connection Admission"; ASPECT=AcceptedQueueO1Pop; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-27
-        // Accept order is not a protocol contract. Avoid O(n) front removal
-        // under the endpoint mutex when hundreds of completed handshakes enter
-        // the accepted queue at once.
-        return self.accepted.swapRemove(0);
+        // CANARY: REQ=REQ-QUIC-HC-107; FEATURE="High-Concurrency Connection Admission"; ASPECT=AcceptedQueueArrivalOrder; STATUS=TESTED; TEST=test_connection_admission; OWNER=transport; UPDATED=2026-12-23
+        // In arrival order: taking the last one next would keep an early
+        // client waiting for as long as new ones arrive. Moving the rest of
+        // the queue copies 8 bytes for each connection in it.
+        return self.accepted.orderedRemove(0);
     }
 
     /// Block until a connection is available or timeout expires.
@@ -1165,7 +1171,7 @@ pub const Endpoint = struct {
         while (true) {
             self.mu.lockUncancelable(io);
             if (self.accepted.items.len > 0) {
-                const conn = self.accepted.swapRemove(0);
+                const conn = self.accepted.orderedRemove(0);
                 self.mu.unlock(io);
                 return conn;
             }
@@ -1247,7 +1253,7 @@ pub const Endpoint = struct {
     }
 
     // CANARY: REQ=REQ-QUIC-HC-065; FEATURE="QUIC High-Concurrency Requests"; ASPECT=InitialAdmissionLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
-    /// Returns whether the packet drew a Retry.
+    /// Returns whether the packet drew a stateless reply, such as a Retry.
     fn processInitialDatagramConcurrent(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32, more_initials: bool, datagram_credit: ?*usize) bool {
         if (bytes.len == 0 or (bytes[0] & 0x80) == 0) return false;
 
@@ -1307,31 +1313,41 @@ pub const Endpoint = struct {
             .endpoint_ctx = self,
             .more_initials = more_initials,
             .datagram_credit = datagram_credit,
+            .unvalidated_count = &self.unvalidated_count,
+            .open_count = &self.open_count,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
             .anti_replay_cache = self.anti_replay_cache,
         };
 
-        const conn = blk: {
-            self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        var opened: ?incoming.OpenedInitial = null;
+        defer if (opened) |o| o.deinit(self.allocator);
+        // Two rounds at most: a packet for a new connection is decrypted
+        // between them, without `mu`, so that the other poll workers do not
+        // wait for it. Another worker may create the connection meanwhile.
+        const conn = while (true) {
+            {
+                self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+                defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
-            const prepared = incoming.prepareInitialConnection(&rx_ctx, norm_peer, header, token_bytes, version);
-            switch (prepared) {
-                .ready => |c| {
-                    if (!c.acquireEndpointRxRef()) return false;
-                    break :blk c;
-                },
-                .consumed => return rx_ctx.retry_sent,
+                switch (incoming.prepareInitialConnection(&rx_ctx, norm_peer, header, token_bytes, version, opened != null)) {
+                    .ready => |c| {
+                        if (!c.acquireEndpointRxRef()) return false;
+                        break c;
+                    },
+                    .consumed => return rx_ctx.stateless_reply_sent,
+                    .unauthenticated => {},
+                }
             }
+            opened = incoming.openFirstInitial(self.allocator, bytes, header, version) catch return false;
         };
         defer conn.releaseEndpointRxRef();
 
         conn.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
-        incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn);
-        return rx_ctx.retry_sent;
+        incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn, opened);
+        return rx_ctx.stateless_reply_sent;
     }
 
     /// Free closed server connections that the application has not seen.
@@ -1682,17 +1698,15 @@ pub const Endpoint = struct {
     }
 
     /// Drop every `endpoint_destroying` member from a connection list in one
-    /// pass. Order is not significant for `accepted`/`retired`, so `swapRemove`
-    /// keeps it O(list-len).
+    /// pass. Keeps the order: `accepted` is a queue.
     fn dropDestroyingFromConnList(list: *std.ArrayList(*conn_mod.Connection)) void {
-        var i: usize = 0;
-        while (i < list.items.len) {
-            if (list.items[i].endpoint_destroying.load(.acquire)) {
-                _ = list.swapRemove(i);
-            } else {
-                i += 1;
-            }
+        var kept: usize = 0;
+        for (list.items) |c| {
+            if (c.endpoint_destroying.load(.acquire)) continue;
+            list.items[kept] = c;
+            kept += 1;
         }
+        list.shrinkRetainingCapacity(kept);
     }
 
     // CANARY: REQ=REQ-QUIC-HC-052; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ShortHeaderRxLifetimeGuard; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -3096,8 +3110,8 @@ pub const Endpoint = struct {
                     // per-connection RX serializer. Calling incoming.* directly
                     // here reopened the pollCrypto ArrayList ownership race for
                     // coalesced Initial/Handshake datagrams.
-                    const retry_sent = self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version, followedByInitial(remaining, packet_len, version), &datagram_credit);
-                    if (retry_sent) break; // RFC 9000 §17.2.5.1: one for a datagram
+                    const replied = self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version, followedByInitial(remaining, packet_len, version), &datagram_credit);
+                    if (replied) break; // one stateless reply for a datagram, as RFC 9000 §17.2.5.1 asks for Retry
                 }
             } else if (packet_kind == .Retry) {
                 self.processRetryPacket(norm_peer, packet_bytes, version);
@@ -3154,6 +3168,7 @@ pub const Endpoint = struct {
         c.path_validation_deadline_ns = 0;
         c.path_validation_failed = false;
         c.address_validated = true;
+        c.releaseUnvalidatedSlot();
         c.bytes_rx_unvalidated = 0;
         c.bytes_tx_unvalidated = 0;
         logger.debugPrint("path: validated (peer={d} bytes_rx_unval reset)\n", .{c.peer.len});
