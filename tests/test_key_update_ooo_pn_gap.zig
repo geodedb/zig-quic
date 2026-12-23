@@ -34,12 +34,17 @@ test "key update: previous-phase packets across a packet number gap are opened f
     // are still on their way.
     for (0..5) |pn| try inject(A, &ep, c, pn, keys.gen0, false);
     for (0..5) |pn| try std.testing.expect(received(c, pn));
+    const update_from = nowNs();
     try inject(A, &ep, c, 100, keys.gen1, true);
+    const update_until = nowNs();
     try std.testing.expect(received(c, 100));
     try std.testing.expect(c.rx_key_phase);
     try std.testing.expectEqual(@as(u64, 1), c.rx_key_gen);
     try std.testing.expect(c.rx_prev_keys != null);
-    try std.testing.expect(c.rx_prev_discard_ns > nowNs());
+    // No ACK arrives here, so the PTO is still the one of the update.
+    const retention = 3 * c.rec.rtt.computePtoNsWithBackoff(0, c.rec.timer_granularity_ns);
+    try std.testing.expect(c.rx_prev_discard_ns >= update_from + retention);
+    try std.testing.expect(c.rx_prev_discard_ns <= update_until + retention);
 
     // Reordered packets of generation 0 from across the gap, more than the
     // 16 the receiver used to allow, are opened with the previous keys.

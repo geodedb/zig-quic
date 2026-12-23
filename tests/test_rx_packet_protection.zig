@@ -193,7 +193,11 @@ fn connectAmongStrays(relay: *Relay, server: *Server) !void {
     var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
     var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
     defer client_ep.deinit();
+    const front_before = relay.strays_front.load(.acquire);
+    const back_before = relay.strays_back.load(.acquire);
     const conn = try connectThroughRelay(&client_ep, relay, server);
+    try testing.expect(relay.strays_front.load(.acquire) > front_before);
+    try testing.expect(relay.strays_back.load(.acquire) > back_before);
     const sc = server.conn.load(.acquire).?;
 
     for (0..64) |_| relay.sendToServer(&StraySender.packet);
@@ -533,20 +537,26 @@ test "SONNY-6649 no key update before the handshake is confirmed (RFC 9001 §6.1
 /// forwarded `after_update` packets of a key generation after the first,
 /// then FIN; returns the bytes written. Paced, so that the server's RTT
 /// samples (and the PTO its key retention follows) are not those of its own
-/// receive queue.
+/// receive queue. Stops further key updates once the client made its first;
+/// the backlog stays below the 512 packets a second one takes.
 fn uploadPastKeyUpdate(conn: *api.Connection, sid: api.QuicStreamId, link: *relay_mod.Link, after_update: u32) !u64 {
     var payload: [1200]u8 = undefined;
     @memset(&payload, 'k');
     var sent: u64 = 0;
-    const deadline = nowMs() + 30_000;
-    while (nowMs() < deadline) {
+    const max_backlog_packets: u64 = 256;
+    const deadline = nowMs() + reorder_wait_ms;
+    while (nowMs() < deadline) : (sleepUs(100)) {
         if (link.later_gen_forwarded.load(.acquire) >= after_update) break;
+        conn.mu.lockUncancelable(io);
+        if (conn.tx_key_gen >= 1) conn.disable_auto_key_update = true;
+        const packets_sent = conn.pn_app_tx;
+        conn.mu.unlock(io);
+        if (sent / payload.len > packets_sent + max_backlog_packets) continue;
         const n = api.writeStream(conn, sid, &payload, false) catch |err| switch (err) {
             error.FlowControlBlocked => 0,
             else => return err,
         };
         sent += n;
-        sleepUs(100);
     }
     while (true) {
         _ = api.writeStream(conn, sid, "", true) catch |err| switch (err) {
@@ -562,74 +572,107 @@ fn uploadPastKeyUpdate(conn: *api.Connection, sid: api.QuicStreamId, link: *rela
 
 const Release = enum { at_once, after_retention };
 
-/// Records when the server opened the relay's held packets, and with what
-/// result. The server endpoint opens packets only inside its poll call, on
-/// the server's thread, so the times before and after a poll bracket every
-/// opening in it, on the clock the key retention uses. That decides what a
-/// stalled host cannot change: a packet rejected in a poll that ended before
-/// the discard deadline was rejected too early, and one accepted in a poll
-/// that began after it was accepted too late. A packet rejected in a poll
-/// that spans the deadline proves nothing.
+/// Tells which packets the server rejected, and when it opened the relay's
+/// held packets.
+///
+/// Which: the relay sends the held packets alone. Before it does, and again
+/// before it forwards anything else, it waits until the server has processed
+/// all it received. So the server's counters attribute each packet exactly.
+///
+/// When: the server endpoint opens packets only inside its poll call, on the
+/// server's thread, so the times before and after a poll bracket every
+/// opening in it, on the clock the key retention uses. A held packet
+/// rejected in a poll that ended before the discard deadline was rejected
+/// too early, and one accepted in a poll that began after it was accepted
+/// too late, however the host schedules the threads.
 const HeldWatch = struct {
-    link: *relay_mod.Link,
-    accepted_set: std.StaticBitSet(relay_mod.max_held) = .initEmpty(),
-    /// Rejected packets, whatever they carried.
+    const Phase = enum(u8) { before, held, after };
+
+    server_port: u16,
+    phase: std.atomic.Value(Phase) = .init(.before),
+    /// Polls judged so far.
+    polls: std.atomic.Value(u64) = .init(0),
+    drain_failed: std.atomic.Value(bool) = .init(false),
+    /// The server's counters after the last poll.
+    attempts: u64 = 0,
+    invalid: u64 = 0,
+    /// Rejections of packets that were not held.
+    other_rejects: u64 = 0,
+    accepted: u64 = 0,
     rejected: u64 = 0,
     early_rejects: u64 = 0,
     late_accepts: u64 = 0,
     rx_key_gen: u64 = 0,
-    /// End of the poll in which the server updated its receive keys, and the
+    /// The poll in which the server updated its receive keys, and the
     /// deadline it then set for the previous ones.
+    update_start_ns: u64 = 0,
     updated_ns: u64 = 0,
     discard_ns: u64 = std.math.maxInt(u64),
     /// Ends of the polls that opened the first and the last held packet.
     first_ns: u64 = 0,
     last_ns: u64 = 0,
-    /// Held packets accepted or rejected so far, for the test's thread.
-    opened: std.atomic.Value(u64) = .init(0),
 
     /// Called by the server's thread after each poll.
     fn afterPoll(self: *HeldWatch, sc: *api.Connection, start_ns: u64, end_ns: u64) void {
         sc.mu.lockUncancelable(io);
         defer sc.mu.unlock(io);
+        defer _ = self.polls.fetchAdd(1, .release);
         self.rx_key_gen = sc.rx_key_gen;
-        // A second update replaces the previous keys: nothing to judge.
-        if (sc.rx_key_gen > 1) return;
         if (self.updated_ns == 0 and sc.rx_key_gen >= 1) {
+            self.update_start_ns = start_ns;
             self.updated_ns = end_ns;
             self.discard_ns = sc.rx_prev_discard_ns;
         }
+        const attempts = sc.rx_short_decrypt_attempts.load(.monotonic);
         const invalid = @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic);
-        const rejected = invalid - self.rejected;
-        const accepted = self.takeAccepted(&sc.pn_app);
+        const rejected = invalid - self.invalid;
+        const accepted = (attempts - self.attempts) -| rejected;
+        self.attempts = attempts;
+        self.invalid = invalid;
+        if (self.phase.load(.acquire) != .held) {
+            self.other_rejects += rejected;
+            return;
+        }
         if (rejected + accepted == 0) return;
-        self.rejected = invalid;
+        self.rejected += rejected;
+        self.accepted += accepted;
         if (end_ns < self.discard_ns) self.early_rejects += rejected;
         if (start_ns >= self.discard_ns) self.late_accepts += accepted;
         if (self.first_ns == 0) self.first_ns = end_ns;
         self.last_ns = end_ns;
-        self.opened.store(self.accepted_set.count() + self.rejected, .release);
     }
 
-    /// The number of held packets the server accepted since the last call:
-    /// their numbers are new in its window of received packet numbers. One
-    /// that already left the window is not counted, which leaves the run
-    /// inconclusive.
-    fn takeAccepted(self: *HeldWatch, window: anytype) u64 {
-        // The relay stops holding packets before it stores `released`.
-        if (self.link.released.load(.acquire) == 0) return 0;
-        const span = @TypeOf(window.win).bit_length;
-        const base = (window.max + 1) -| span;
-        var n: u64 = 0;
-        for (self.link.held_pn[0..self.link.held_count], 0..) |pn, i| {
-            if (self.accepted_set.isSet(i) or pn < base or pn > window.max) continue;
-            if (!window.win.isSet(@intCast(pn - base))) continue;
-            self.accepted_set.set(i);
-            n += 1;
+    /// Called by the relay's thread, which sends nothing meanwhile: waits
+    /// until the server's socket is empty and a poll that began after that
+    /// has ended, then enters `next`.
+    fn enterDrained(self: *HeldWatch, next: Phase) void {
+        const deadline = nowMs() + reorder_wait_ms;
+        while (nowMs() < deadline) : (sleepUs(200)) {
+            if ((relay_mod.socketQueuedBytes(self.server_port) orelse break) != 0) continue;
+            // The poll under way may have begun before; the next did not.
+            const target = self.polls.load(.acquire) + 2;
+            while (nowMs() < deadline and self.polls.load(.acquire) < target) sleepUs(200);
+            if (self.polls.load(.acquire) < target) break;
+            return self.phase.store(next, .release);
         }
-        return n;
+        self.drain_failed.store(true, .release);
+        self.phase.store(next, .release);
+    }
+
+    fn beforeRelease(ctx: *anyopaque) void {
+        const self: *HeldWatch = @ptrCast(@alignCast(ctx));
+        self.enterDrained(.held);
+    }
+
+    fn afterRelease(ctx: *anyopaque) void {
+        const self: *HeldWatch = @ptrCast(@alignCast(ctx));
+        self.enterDrained(.after);
     }
 };
+
+/// Bounds each wait of a reorder run, so that a fault cannot hang the test.
+/// Generous, because a starved host is not a fault.
+const reorder_wait_ms: i64 = 60_000;
 
 const PrevKeysOutcome = struct {
     held: u64,
@@ -637,49 +680,45 @@ const PrevKeysOutcome = struct {
     rejected: u64,
     early_rejects: u64,
     late_accepts: u64,
+    other_rejects: u64,
+    drain_failed: bool,
     rx_key_gen: u64,
-    /// The first held packet number and the largest one the server received:
-    /// more than 255 apart, an accepted held packet can go unseen.
-    first_held_pn: u64,
-    largest_pn: u64,
     prev_keys_kept: bool,
     delivered_all: bool,
     updated_before_release: bool,
     /// The server's deadline lay further ahead than the releaser waits.
     deadline_too_far: bool,
-    /// From the release to the end of the polls that opened the first and
-    /// the last held packet (us); 0 if none was opened.
+    /// From the release request to the end of the polls that opened the
+    /// first and the last held packet (us); 0 if none was opened.
     first_open_us: u64,
     last_open_us: u64,
-    /// From the release to the server's discard deadline (us), negative if
-    /// the release came after it.
+    /// From the release request to the server's discard deadline (us),
+    /// negative if the request came after it.
     deadline_us: i64,
     /// The server's retention period, three PTOs (us), counted from the end
-    /// of the poll that updated the keys.
+    /// and from the start of the poll that updated the keys.
     retention_us: u64,
+    max_retention_us: u64,
 
     fn print(self: PrevKeysOutcome, comptime printFn: anytype, when: Release, attempt: usize) void {
-        printFn("\n  SONNY-6649 {s} run {d}: held={d} accepted={d} undecryptable={d} (before the deadline={d}) accepted after the deadline={d} rx key gen={d} first held pn={d} largest pn={d} prev keys kept={} delivered all={} updated before release={}; from release: first opened {d} us, last opened {d} us, deadline {d} us; retention {d} us\n", .{ @tagName(when), attempt, self.held, self.accepted, self.rejected, self.early_rejects, self.late_accepts, self.rx_key_gen, self.first_held_pn, self.largest_pn, self.prev_keys_kept, self.delivered_all, self.updated_before_release, self.first_open_us, self.last_open_us, self.deadline_us, self.retention_us });
+        printFn("\n  SONNY-6649 {s} run {d}: held={d} accepted={d} undecryptable={d} (before the deadline={d}) accepted after the deadline={d} other packets undecryptable={d} drain failed={} rx key gen={d} prev keys kept={} delivered all={} updated before release={}; from release: first opened {d} us, last opened {d} us, deadline {d} us; retention {d} to {d} us\n", .{ @tagName(when), attempt, self.held, self.accepted, self.rejected, self.early_rejects, self.late_accepts, self.other_rejects, self.drain_failed, self.rx_key_gen, self.prev_keys_kept, self.delivered_all, self.updated_before_release, self.first_open_us, self.last_open_us, self.deadline_us, self.retention_us, self.max_retention_us });
     }
 
-    /// What must hold in every run, however the host schedules it.
-    fn expectDeadlineKept(self: PrevKeysOutcome) !void {
+    /// What must hold in every run, however the host schedules it. What is
+    /// left open is only how many held packets were rejected after the
+    /// deadline.
+    fn expectSound(self: PrevKeysOutcome) !void {
+        try testing.expectEqual(@as(u64, 0), self.other_rejects);
         try testing.expectEqual(@as(u64, 0), self.early_rejects);
         try testing.expectEqual(@as(u64, 0), self.late_accepts);
+        try testing.expect(!self.drain_failed);
+        try testing.expect(self.updated_before_release);
+        try testing.expectEqual(@as(u64, 1), self.rx_key_gen);
+        try testing.expectEqual(self.held, self.accepted + self.rejected);
         try testing.expect(!self.deadline_too_far);
+        // A PTO is at least the timer granularity, 1 ms (RFC 9002 §6.2.1).
+        try testing.expect(self.max_retention_us >= 3_000);
         try testing.expect(self.delivered_all);
-    }
-
-    /// Whether the run tested what it is for: the server opened every held
-    /// packet, all on the wanted side of the deadline, after the first key
-    /// update and with no second one to replace the previous keys. More than 16 packets, because the
-    /// receiver once kept the previous keys for 16.
-    fn conclusive(self: PrevKeysOutcome, when: Release) bool {
-        if (!self.updated_before_release or self.rx_key_gen != 1) return false;
-        return switch (when) {
-            .at_once => self.held > 16 and self.accepted == self.held and self.rejected == 0,
-            .after_retention => self.held > 0 and self.rejected == self.held and self.accepted == 0,
-        };
     }
 };
 
@@ -705,7 +744,7 @@ const Releaser = struct {
 
     fn run(self: *Releaser) void {
         var discard_ns: u64 = 0;
-        const promoted_deadline = nowMs() + 30_000;
+        const promoted_deadline = nowMs() + reorder_wait_ms;
         while (nowMs() < promoted_deadline) {
             self.sc.mu.lockUncancelable(io);
             const promoted = self.sc.rx_key_gen >= 1 and self.sc.pn_app.max >= self.sc.rx_key_gen_start_pn + 16;
@@ -729,12 +768,9 @@ const Releaser = struct {
 };
 
 /// Waits until the upload arrived and the server opened every held packet.
-/// The second wait is bounded: a datagram the kernel dropped is never opened.
-fn waitForHeldPackets(server: *Server, link: *relay_mod.Link, watch: *HeldWatch) void {
-    const deadline = nowMs() + 30_000;
-    while (nowMs() < deadline and !(server.finished.load(.acquire) and link.released.load(.acquire) > 0)) sleepUs(1_000);
-    const open_deadline = nowMs() + 5_000;
-    while (nowMs() < open_deadline and watch.opened.load(.acquire) < link.held_count) sleepUs(1_000);
+fn waitForHeldPackets(server: *Server, watch: *HeldWatch) void {
+    const deadline = nowMs() + reorder_wait_ms;
+    while (nowMs() < deadline and !(server.finished.load(.acquire) and watch.phase.load(.acquire) == .after)) sleepUs(1_000);
 }
 
 /// Holds back the client's packets of key generation 0 numbered from
@@ -751,7 +787,8 @@ fn reorderAcrossKeyUpdate(hold_from_pn: u64, when: Release) !PrevKeysOutcome {
     var relay = try Relay.init(port);
     defer relay.deinit();
     relay.up.hold_from_pn = hold_from_pn;
-    var watch: HeldWatch = .{ .link = &relay.up };
+    var watch: HeldWatch = .{ .server_port = port };
+    relay.up.release_gate = .{ .ctx = &watch, .before = HeldWatch.beforeRelease, .after = HeldWatch.afterRelease };
     server.watch.store(&watch, .release);
     const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
     defer {
@@ -771,28 +808,31 @@ fn reorderAcrossKeyUpdate(hold_from_pn: u64, when: Release) !PrevKeysOutcome {
         cli_thread.join();
     }
 
+    // Only the client's first key update: the server starts none, and the
+    // upload stops the client from starting another.
+    sc.mu.lockUncancelable(io);
+    sc.disable_auto_key_update = true;
+    sc.mu.unlock(io);
     var releaser: Releaser = .{ .sc = sc, .link = &relay.up, .when = when };
     const releaser_thread = try std.Thread.spawn(.{}, Releaser.run, .{&releaser});
     const sid = try api.openStream(conn, true);
-    // One key update (after 512 ack-eliciting packets once the handshake is
-    // confirmed), not two: the next comes 512 packets after it.
     const sent = uploadPastKeyUpdate(conn, sid, &relay.up, 100);
     releaser_thread.join();
     const sent_bytes = try sent;
-    waitForHeldPackets(&server, &relay.up, &watch);
+    waitForHeldPackets(&server, &watch);
 
     const released_ns = releaser.released_ns;
     // The server's thread writes the watch while it holds this mutex.
     sc.mu.lockUncancelable(io);
     const out = PrevKeysOutcome{
         .held = relay.up.held_count,
-        .accepted = watch.accepted_set.count(),
+        .accepted = watch.accepted,
         .rejected = watch.rejected,
         .early_rejects = watch.early_rejects,
         .late_accepts = watch.late_accepts,
+        .other_rejects = watch.other_rejects,
+        .drain_failed = watch.drain_failed.load(.acquire),
         .rx_key_gen = watch.rx_key_gen,
-        .first_held_pn = if (relay.up.held_count == 0) 0 else relay.up.held_pn[0],
-        .largest_pn = sc.pn_app.max,
         .prev_keys_kept = sc.rx_prev_keys != null,
         .delivered_all = server.finished.load(.acquire) and server.received.load(.acquire) == sent_bytes,
         .updated_before_release = releaser.updated_before_release,
@@ -801,31 +841,25 @@ fn reorderAcrossKeyUpdate(hold_from_pn: u64, when: Release) !PrevKeysOutcome {
         .last_open_us = (watch.last_ns -| released_ns) / std.time.ns_per_us,
         .deadline_us = if (watch.updated_ns == 0) 0 else @divTrunc(@as(i64, @intCast(watch.discard_ns)) - @as(i64, @intCast(released_ns)), std.time.ns_per_us),
         .retention_us = if (watch.updated_ns == 0) 0 else (watch.discard_ns -| watch.updated_ns) / std.time.ns_per_us,
+        .max_retention_us = if (watch.updated_ns == 0) 0 else (watch.discard_ns -| watch.update_start_ns) / std.time.ns_per_us,
     };
     sc.mu.unlock(io);
     _ = api.close(conn, 0, "done") catch {};
     return out;
 }
 
-/// Runs before the test gives up on a host that keeps stalling between the
-/// release and the server's opening of the held packets.
-const max_reorder_runs: usize = 10;
-
-/// Repeats `reorderAcrossKeyUpdate` until a run is conclusive and returns
-/// it. Every run must keep the deadline; an inconclusive one is no pass.
-fn reorderUntilConclusive(hold_from_pn: u64, when: Release) !PrevKeysOutcome {
-    var runs: [max_reorder_runs]PrevKeysOutcome = undefined;
-    for (0..max_reorder_runs) |i| {
-        runs[i] = try reorderAcrossKeyUpdate(hold_from_pn, when);
-        runs[i].print(testlog.print, when, i + 1);
-        errdefer runs[i].print(std.debug.print, when, i + 1);
-        try runs[i].expectDeadlineKept();
-        if (runs[i].conclusive(when)) return runs[i];
-    }
-    for (runs, 1..) |run, n| run.print(std.debug.print, when, n);
-    std.debug.print("  SONNY-6649 {s}: in none of {d} runs was the server seen to open every held packet {s} its discard deadline for the previous keys, so the retention was not tested\n", .{ @tagName(when), max_reorder_runs, if (when == .at_once) "before" else "after" });
-    return error.NoConclusiveRun;
+/// `reorderAcrossKeyUpdate`, with the checks every run must pass.
+fn soundReorder(hold_from_pn: u64, when: Release, attempt: usize) !PrevKeysOutcome {
+    const out = try reorderAcrossKeyUpdate(hold_from_pn, when);
+    out.print(testlog.print, when, attempt);
+    errdefer out.print(std.debug.print, when, attempt);
+    try out.expectSound();
+    return out;
 }
+
+/// Runs before the reorder test gives up on a host that keeps stalling
+/// between the release and the server's opening of the held packets.
+const max_reorder_runs: usize = 10;
 
 test "SONNY-6649 packets reordered across a key update are opened with the previous keys (RFC 9001 §6.5)" {
     // RFC 9001 §6.5: packets protected with older keys might arrive late,
@@ -835,11 +869,22 @@ test "SONNY-6649 packets reordered across a key update are opened with the previ
     // receiver kept them for 16 packets opened with them instead: of the
     // last packets of the old generation, reordered behind the first ones of
     // the new generation, those after the 16th were dropped as undecryptable.
-    // A packet the server opens before its deadline must be accepted; a
-    // stalled host can only make a run inconclusive, which is repeated.
+    // Every held packet the server opens before its deadline must be
+    // accepted, and every other packet always. Only one thing is excused and
+    // repeated: held packets rejected after the deadline, because the host
+    // stalled between their release and their opening.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    _ = try reorderUntilConclusive(472, .at_once);
+    var runs: [max_reorder_runs]PrevKeysOutcome = undefined;
+    for (&runs, 1..) |*run, attempt| {
+        run.* = try soundReorder(472, .at_once, attempt);
+        // More than the 16 the receiver once allowed.
+        try testing.expect(run.held > 16);
+        if (run.rejected == 0) return;
+    }
+    for (runs, 1..) |run, attempt| run.print(std.debug.print, .at_once, attempt);
+    std.debug.print("  SONNY-6649: in each of {d} runs the server opened held packets only after its discard deadline for the previous keys, so their retention was not tested\n", .{max_reorder_runs});
+    return error.HostStalledInEveryRun;
 }
 
 test "SONNY-6649 the previous receive keys are discarded three PTOs after the key update (RFC 9001 §6.5)" {
@@ -847,12 +892,15 @@ test "SONNY-6649 the previous receive keys are discarded three PTOs after the ke
     // under the new keys (RFC 9001 §6.5). They were kept until 16 packets
     // had been opened with them, so without reordering for the life of the
     // generation. Packets of the old generation released after the server's
-    // three PTOs must no longer open.
+    // three PTOs must no longer open. A stalled host only makes them later,
+    // so one run decides.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
-    const out = try reorderUntilConclusive(505, .after_retention);
-    errdefer out.print(std.debug.print, .after_retention, 0);
+    const out = try soundReorder(505, .after_retention, 1);
+    errdefer out.print(std.debug.print, .after_retention, 1);
+    try testing.expect(out.held > 0);
     try testing.expect(out.deadline_us < 0);
+    try testing.expectEqual(out.held, out.rejected);
     try testing.expect(!out.prev_keys_kept);
 }
 

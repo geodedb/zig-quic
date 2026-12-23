@@ -72,26 +72,46 @@ pub const ShortInfo = struct { phase: bool, pn: u64 };
 /// `port`: datagrams the kernel discarded because its receive buffer was
 /// full. Null if the file or the socket is not found.
 pub fn socketKernelDrops(port: u16) ?u64 {
+    var buf: [proc_udp_capacity]u8 = undefined;
+    const line = procUdpLine(&buf, port) orelse return null;
+    var fields = std.mem.tokenizeScalar(u8, line, ' ');
+    var last: []const u8 = "";
+    while (fields.next()) |f| last = f;
+    return std.fmt.parseInt(u64, last, 10) catch null;
+}
+
+/// The `rx_queue` column of the same line: memory held by datagrams that
+/// the socket's owner has not read yet, 0 if there is none.
+pub fn socketQueuedBytes(port: u16) ?u64 {
+    var buf: [proc_udp_capacity]u8 = undefined;
+    const line = procUdpLine(&buf, port) orelse return null;
+    // sl local_address rem_address st tx_queue:rx_queue ...
+    var fields = std.mem.tokenizeScalar(u8, line, ' ');
+    for (0..4) |_| _ = fields.next() orelse return null;
+    const queues = fields.next() orelse return null;
+    const colon = std.mem.indexOfScalar(u8, queues, ':') orelse return null;
+    return std.fmt.parseInt(u64, queues[colon + 1 ..], 16) catch null;
+}
+
+const proc_udp_capacity: usize = 256 * 1024;
+
+/// The line of /proc/net/udp for the 127.0.0.1 socket bound to `port`.
+fn procUdpLine(buf: *[proc_udp_capacity]u8, port: u16) ?[]const u8 {
     const rc = linux.open("/proc/net/udp", .{}, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
-    var buf: [256 * 1024]u8 = undefined;
     var n: usize = 0;
     while (n < buf.len) {
-        const r = linux.read(fd, buf[n..].ptr, buf.len - n);
-        if (linux.errno(r) != .SUCCESS or r == 0) break;
-        n += r;
+        const got = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(got) != .SUCCESS or got == 0) break;
+        n += got;
     }
     var key_buf: [16]u8 = undefined;
     const key = std.fmt.bufPrint(&key_buf, "0100007F:{X:0>4} ", .{port}) catch return null;
     var lines = std.mem.splitScalar(u8, buf[0..n], '\n');
     while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, key) == null) continue;
-        var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        var last: []const u8 = "";
-        while (fields.next()) |f| last = f;
-        return std.fmt.parseInt(u64, last, 10) catch null;
+        if (std.mem.indexOf(u8, line, key) != null) return line;
     }
     return null;
 }
@@ -214,6 +234,12 @@ pub const ShortLog = struct {
 pub const capture_capacity: usize = 2048;
 pub const max_held: usize = 64;
 
+pub const ReleaseGate = struct {
+    ctx: *anyopaque,
+    before: *const fn (ctx: *anyopaque) void,
+    after: *const fn (ctx: *anyopaque) void,
+};
+
 /// One direction of the relay. Tracks the sender's key generation as seen on
 /// the wire: it advances when a packet with a newer packet number carries
 /// the other key phase bit.
@@ -243,8 +269,10 @@ pub const Link = struct {
     hold_from_pn: ?u64 = null,
     held: [max_held][capture_capacity]u8 = undefined,
     held_len: [max_held]usize = undefined,
-    held_pn: [max_held]u64 = undefined,
     held_count: usize = 0,
+    /// Called around the sending of the held datagrams. The relay forwards
+    /// nothing in either direction until the call returns.
+    release_gate: ?ReleaseGate = null,
     release_requested: std.atomic.Value(bool) = .init(false),
     /// Held datagrams sent, once released.
     released: std.atomic.Value(usize) = .init(0),
@@ -306,7 +334,6 @@ pub const Link = struct {
             if (g == 0 and info.pn >= from and !self.release_requested.load(.acquire) and self.held_count < max_held and pkt.len <= capture_capacity) {
                 @memcpy(self.held[self.held_count][0..pkt.len], pkt);
                 self.held_len[self.held_count] = pkt.len;
-                self.held_pn[self.held_count] = info.pn;
                 self.held_count += 1;
                 return false;
             }
@@ -406,6 +433,12 @@ pub const Relay = struct {
         return false;
     }
 
+    fn sendHeld(self: *Relay, count: usize) void {
+        if (self.up.release_gate) |g| g.before(g.ctx);
+        for (0..count) |i| self.sendToServer(self.up.held[i][0..self.up.held_len[i]]);
+        if (self.up.release_gate) |g| g.after(g.ctx);
+    }
+
     pub fn run(self: *Relay) void {
         var buf: [65536]u8 = undefined;
         var fds = [_]linux.pollfd{
@@ -424,7 +457,7 @@ pub const Relay = struct {
                 _ = linux.sendto(self.back, &buf, rc, 0, @ptrCast(&self.server), @sizeOf(linux.sockaddr.in));
             }
             const due = self.up.takeDue();
-            for (0..due) |i| _ = linux.sendto(self.back, &self.up.held[i], self.up.held_len[i], 0, @ptrCast(&self.server), @sizeOf(linux.sockaddr.in));
+            if (due > 0) self.sendHeld(due);
             while (true) {
                 var from: linux.sockaddr.in = undefined;
                 var from_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
