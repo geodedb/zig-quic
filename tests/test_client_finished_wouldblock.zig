@@ -136,7 +136,7 @@ test "client Finished refused with WouldBlock is retried and the handshake compl
                 gate.blocked,
                 gate.finished_submissions,
                 if (conn.tls_context) |tls| tls.flags.local_finished_sent else false,
-                conn.pending_hs_send,
+                conn.pending_hs_send.load(.acquire),
                 conn.pending_hs_messages != null,
                 if (conn.last_handshake_error) |err| @errorName(err) else "none",
             },
@@ -150,7 +150,7 @@ test "client Finished refused with WouldBlock is retried and the handshake compl
     try testing.expect(conn.tls_context.?.flags.local_finished_sent);
     try testing.expect(conn.crypto_tx_off_handshake > 0);
     try testing.expect(conn.pending_hs_messages == null);
-    try testing.expect(!conn.pending_hs_send);
+    try testing.expect(!conn.pending_hs_send.load(.acquire));
     // The server verified the client's Finished, which it only can if the
     // retried bytes reached it intact.
     const sc = server_conn orelse return error.ServerDidNotAccept;

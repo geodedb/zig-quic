@@ -26,7 +26,7 @@ const recovery = @import("quic_recovery");
 
 /// RFC 9000 §14: no larger datagram before the path is known to carry it, and
 /// at least this size for an ack-eliciting Initial packet (§14.1).
-const datagram_size: usize = 1200;
+pub const datagram_size: usize = 1200;
 /// RFC 9002 §6.2.4: a sender may send up to two full-sized datagrams when a
 /// PTO expires. What is still missing after them follows as soon as their ACK
 /// shows the loss.
@@ -36,8 +36,12 @@ const aead_tag_len: usize = 16;
 /// Type byte, 8-byte offset and 2-byte length: the largest CRYPTO frame header
 /// that fits a datagram of `datagram_size`.
 const max_crypto_header: usize = 11;
-/// Room for CRYPTO data even behind an unusually long Retry token.
-const min_crypto_chunk: usize = 256;
+/// The longest header, packet number and tag without a token. The last three
+/// 2s are the Token Length and Length fields and the packet number.
+const max_overhead: usize = 1 + 4 + 1 + 20 + 1 + 20 + 2 + 2 + packet_number_len + aead_tag_len;
+/// Behind a longer Retry token, an Initial packet of `datagram_size` has no
+/// room for a useful piece of the ClientHello.
+pub const max_retry_token: usize = datagram_size - max_overhead - max_crypto_header - 64;
 
 /// Bytes [start, end) of a CRYPTO stream.
 pub const Range = struct { start: u64, end: u64 };
@@ -178,18 +182,40 @@ pub fn bind(comptime Connection: type) type {
             self.crypto_recovery = .{};
         }
 
-        /// Keep a copy of `data`, which begins at `offset`, as the flight of
-        /// `space`. Without memory the previous flight stays valid.
-        pub fn retainFlight(self: *Connection, space: Space, offset: u64, data: []const u8) error{OutOfMemory}!void {
-            const copy = try self.allocator.dupe(u8, data);
-            const kept, const start = switch (space) {
-                .Initial => .{ &self.crypto_retx_initial, &self.crypto_retx_initial_off },
-                .Handshake => .{ &self.crypto_retx_handshake, &self.crypto_retx_handshake_off },
+        /// Make `data`, which TLS has just handed out, the flight of `space`
+        /// and the next bytes of its CRYPTO stream. Takes ownership and cannot
+        /// fail: TLS does not hand the bytes out a second time. Until a packet
+        /// that carries them is recorded, they count as unsent.
+        pub fn adoptFlight(self: *Connection, space: Space, data: []u8) void {
+            if (data.len == 0) return self.allocator.free(data);
+            const kept, const start, const next = switch (space) {
+                .Initial => .{ &self.crypto_retx_initial, &self.crypto_retx_initial_off, &self.crypto_tx_off_initial },
+                .Handshake => .{ &self.crypto_retx_handshake, &self.crypto_retx_handshake_off, &self.crypto_tx_off_handshake },
                 .Application => unreachable,
             };
             if (kept.*) |old| self.allocator.free(old);
-            kept.* = copy;
-            start.* = offset;
+            kept.* = data;
+            start.* = next.*;
+            next.* += data.len;
+        }
+
+        pub const Unsent = struct { offset: u64, data: []const u8 };
+
+        /// The first bytes of the flight at or after `from`, `max` at most,
+        /// that are neither acknowledged nor in a recorded packet.
+        pub fn unsentCrypto(self: *const Connection, space: Space, from: u64, max: usize) ?Unsent {
+            const all = flight(self, space);
+            const known = if (space == .Initial) &self.crypto_recovery.initial else &self.crypto_recovery.handshake;
+            const range = known.nextMissing(.{ .start = @max(from, all.range.start), .end = all.range.end }, true) orelse return null;
+            const at: usize = @intCast(range.start - all.range.start);
+            return .{ .offset = range.start, .data = all.data[at..][0..@min(max, @as(usize, @intCast(range.end - range.start)))] };
+        }
+
+        /// Whether a part of the server's flight still has to go out.
+        pub fn hasUnsentFlight(self: *const Connection) bool {
+            return (!self.initial_keys_dropped and
+                (self.pending_initial_packet != null or unsentCrypto(self, .Initial, 0, 1) != null)) or
+                unsentCrypto(self, .Handshake, 0, 1) != null;
         }
 
         /// Handle an ACK in the Initial or Handshake space. `lost`: recovery
@@ -263,6 +289,12 @@ pub fn bind(comptime Connection: type) type {
             return count;
         }
 
+        /// Server: send unacknowledged ServerHello bytes again, in one datagram.
+        /// Nothing goes out when all are acknowledged.
+        pub fn repeatServerHello(self: *Connection) void {
+            _ = sendMissing(self, .Initial, false, 1);
+        }
+
         fn destination(self: *const Connection, space: Space) []const u8 {
             const cid = if (space == .Initial and self.role == .Client) &self.peer_initial_dcid else &self.peer_initial_scid;
             return cid.bytes[0..cid.len];
@@ -273,7 +305,7 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// Bytes that a long header, packet number and tag add to the frames.
-        fn packetOverhead(self: *const Connection, space: Space) usize {
+        pub fn packetOverhead(self: *const Connection, space: Space) usize {
             const fixed = 1 + 4 + 1 + destination(self, space).len + 1 + self.our_scid.len +
                 2 + packet_number_len + aead_tag_len; // 2: the Length field
             if (space != .Initial) return fixed;
@@ -281,9 +313,11 @@ pub fn bind(comptime Connection: type) type {
             return fixed + token_len + @as(usize, if (token_len < 64) 1 else 2);
         }
 
-        fn maxCryptoChunk(self: *const Connection, space: Space) usize {
-            const limit = @min(datagram_size, self.path_mtu);
-            return @max(min_crypto_chunk, limit -| (packetOverhead(self, space) + max_crypto_header));
+        /// The most CRYPTO bytes for a packet that has a datagram for itself.
+        pub fn maxCryptoChunk(self: *const Connection, space: Space) usize {
+            // A NEW_TOKEN frame may leave a longer token, but only once no
+            // Initial packet is sent any more. The value must stay above 0.
+            return @max(1, datagram_size -| (packetOverhead(self, space) + max_crypto_header));
         }
 
         fn initialKeys(self: *const Connection) packet.InitialKeys {
@@ -330,7 +364,8 @@ pub fn bind(comptime Connection: type) type {
             };
             defer self.allocator.free(pkt);
             const sent = self.send(pkt) catch |err| {
-                logger.warn("{s} probe not sent: {s}", .{ @tagName(space), @errorName(err) });
+                // Expected at the anti-amplification limit.
+                if (err != error.WouldBlock) logger.warn("{s} probe not sent: {s}", .{ @tagName(space), @errorName(err) });
                 return false;
             };
             if (sent != pkt.len) {
@@ -339,6 +374,7 @@ pub fn bind(comptime Connection: type) type {
             }
             self.onPacketSent(space, pn.*, pkt.len, true);
             pn.* +%= 1;
+            if (space == .Handshake) self.handshake_packet_sent = true;
             return true;
         }
 
@@ -387,12 +423,18 @@ pub fn bind(comptime Connection: type) type {
             return space == probe_space and self.rec.ptoDeadlineNs(other) == null;
         }
 
+        /// Whether the anti-amplification limit leaves no room for a full
+        /// probe. A timer would then only raise the backoff.
+        pub fn handshakeProbeBlocked(self: *const Connection) bool {
+            return !self.withinAmplification(datagram_size);
+        }
+
         /// When the PTO of the Initial or Handshake space expires. Connection.mu
         /// is held as well.
         pub fn handshakePtoDeadlineNs(self: *Connection, space: Space, now_ns: u64) ?u64 {
             // RFC 9002 §6.2.2.1: no timer while the server may not send. The
             // next datagram from the client arms it again.
-            if (self.overAmplification()) return null;
+            if (handshakeProbeBlocked(self)) return null;
             const since = &self.crypto_recovery.idle_since_ns[if (space == .Initial) 0 else 1];
             if (self.rec.ptoDeadlineNs(space)) |deadline| {
                 since.* = 0;

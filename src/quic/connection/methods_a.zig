@@ -252,7 +252,7 @@ pub fn bind(comptime Connection: type) type {
             const pkt = packet_storage[0..pkt_len];
             const sent = self.send(pkt) catch |err| {
                 logger.warn("HANDSHAKE_DONE send failed: {s}", .{@errorName(err)});
-                return if (err == error.WouldBlock) error.WouldBlock else error.SendFailed;
+                return classifiedSendError(err);
             };
             if (sent != pkt.len) return error.ShortWrite;
             // MAX_DATA, MAX_STREAMS and NEW_CONNECTION_ID are resent if this
@@ -269,35 +269,56 @@ pub fn bind(comptime Connection: type) type {
             self.handshake_done_sent = true;
         }
 
-        /// Send bytes to peer using configured sender callback; if none, act as no-op that accounts amplification.
-        /// Send bytes via installed sender callback (accounting amplification); in tests with no sender, acts as no-op success.
+        const DirectSendFn = *const fn (peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize;
+        const ContextSendFn = *const fn (ctx: ?*anyopaque, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize;
+        const Route = union(enum) {
+            /// The endpoint's paced sender.
+            paced,
+            direct: DirectSendFn,
+            context: struct { ctx: ?*anyopaque, send_fn: ContextSendFn },
+        };
+
+        /// Send one datagram through the endpoint's paced sender. Without a
+        /// sender (tests) it only counts the bytes. Congestion control is
+        /// enforced by the callers and the recovery module, not here.
+        /// error.WouldBlock: the anti-amplification limit or the socket.
         pub fn send(self: *Connection, data: []const u8) !usize {
-            // Amplification guard: if address not validated and we already exceeded 3x budget, refuse to send
-            if (self.overAmplification()) return error.WouldBlock;
+            return transmit(self, .paced, self.peer, data) catch |err| switch (err) {
+                error.AmplificationLimited => error.WouldBlock,
+                else => err,
+            };
+        }
 
-            // PHASE 48 REMOVED: The crude congestion control check was blocking legitimate sends.
-            // The recovery module already handles congestion control properly via onPacketSent/onAckReceived.
-            // Congestion control is enforced through:
-            // 1. onShortHeaderPacketSent() -> rec.onPacketSent() tracking bytes_in_flight
-            // 2. onAckReceivedSpace() -> rec.onAckReceivedWithEcn() updating cwnd
-            // 3. Loss detection and retransmission in recovery module
-            // This allows proper slow-start, congestion avoidance, and pacing.
+        /// Send one datagram at once through `send_fn`, for the paths that
+        /// answer a received packet.
+        pub fn sendDirect(self: *Connection, send_fn: DirectSendFn, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize {
+            return transmit(self, .{ .direct = send_fn }, peer, data);
+        }
 
-            if (self.sender_fn) |f| {
-                const ctx = self.sender_ctx orelse return data.len;
-                const n = try f(ctx, self, data);
-                if (data.len == 141) {
-                    logger.debugPrint("sender_fn returned {} bytes for 141-byte packet\n", .{n});
-                }
-                self.addTxUnvalidated(n);
-                return n;
+        /// As `sendDirect`, for a `send_fn` that takes a context.
+        pub fn sendThrough(self: *Connection, ctx: ?*anyopaque, send_fn: ContextSendFn, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize {
+            return transmit(self, .{ .context = .{ .ctx = ctx, .send_fn = send_fn } }, peer, data);
+        }
+
+        /// The one place where a connection hands over a datagram. Until the
+        /// peer's address is validated, the bytes sent stay within three times
+        /// the bytes received, this datagram included (RFC 9000 §8.1). A
+        /// client has no limit: its address counts as validated from the start.
+        fn transmit(self: *Connection, route: Route, peer: @FieldType(Connection, "peer"), data: []const u8) anyerror!usize {
+            if (!self.withinAmplification(data.len)) {
+                self.amplification_blocked.store(true, .release);
+                return error.AmplificationLimited;
             }
-            // Test mode: no endpoint sender installed; pretend all bytes were sent.
-            if (data.len == 141) {
-                logger.debugPrint("No sender_fn, test mode - pretending 141 bytes sent\n", .{});
-            }
-            self.addTxUnvalidated(data.len);
-            return data.len;
+            const sent = switch (route) {
+                .direct => |f| try f(peer, data),
+                .context => |r| try r.send_fn(r.ctx, peer, data),
+                .paced => if (self.sender_fn) |f|
+                    (if (self.sender_ctx) |ctx| try f(ctx, self, data) else data.len)
+                else
+                    data.len,
+            };
+            self.addTxUnvalidated(sent);
+            return sent;
         }
 
         fn quicVarintLen(value: usize) usize {
@@ -313,8 +334,14 @@ pub fn bind(comptime Connection: type) type {
             return 1 + 4 + 1 + dcid_len + 1 + scid_len + token_len_len + token_len + quicVarintLen(length_value) + pn_len + plaintext_len + 16;
         }
 
-        /// Send CRYPTO frame data in an Initial packet (Phase 24)
+        /// Send CRYPTO data in Initial packets, each in its own datagram.
+        /// After an error, crypto_tx_off_initial tells how much was sent.
         pub fn sendInitialCrypto(self: *Connection, crypto_data: []const u8) !void {
+            var chunks = std.mem.window(u8, crypto_data, self.maxCryptoChunk(.Initial), self.maxCryptoChunk(.Initial));
+            while (chunks.next()) |chunk| try sendInitialCryptoPacket(self, chunk);
+        }
+
+        fn sendInitialCryptoPacket(self: *Connection, crypto_data: []const u8) !void {
             const tx = self.initial_tx_keys orelse return error.NoKeys;
 
             // #163: stack buffer replaces per-call ArrayList assembly.
@@ -378,8 +405,14 @@ pub fn bind(comptime Connection: type) type {
             logger.debugPrint("[sendInitialCrypto] Sent {} bytes of CRYPTO in Initial packet\n", .{crypto_data.len});
         }
 
-        /// Send CRYPTO frame data in a Handshake packet (Phase 24)
+        /// Send CRYPTO data in Handshake packets, each in its own datagram.
+        /// After an error, crypto_tx_off_handshake tells how much was sent.
         pub fn sendHandshakeCrypto(self: *Connection, crypto_data: []const u8) !void {
+            var chunks = std.mem.window(u8, crypto_data, self.maxCryptoChunk(.Handshake), self.maxCryptoChunk(.Handshake));
+            while (chunks.next()) |chunk| try sendHandshakeCryptoPacket(self, chunk);
+        }
+
+        fn sendHandshakeCryptoPacket(self: *Connection, crypto_data: []const u8) !void {
             const tx = self.hs_tx_keys orelse return error.NoKeys;
 
             // #163: stack buffer replaces per-call ArrayList assembly.
@@ -420,8 +453,7 @@ pub fn bind(comptime Connection: type) type {
             defer self.allocator.free(out);
             const sent = self.send(out) catch |err| {
                 logger.warn("sendHandshakeCrypto send failed: {s}", .{@errorName(err)});
-                if (err == error.WouldBlock) return error.WouldBlock;
-                return error.SendFailed;
+                return classifiedSendError(err);
             };
             if (sent != out.len) {
                 logger.warn("sendHandshakeCrypto short send: sent={} expected={}", .{ sent, out.len });
@@ -448,47 +480,110 @@ pub fn bind(comptime Connection: type) type {
             try flushClientHandshakeCryptoLocked(self);
         }
 
-        /// On any failure the Finished stays in pending_hs_messages and
-        /// pending_hs_send stays set, so the endpoint poll loop tries again
-        /// or closes the connection.
+        /// On any failure the Finished stays in pending_hs_messages. After a
+        /// lasting socket error the timer tries again. Otherwise
+        /// pending_hs_send stays set, and the endpoint poll loop tries again or
+        /// closes the connection.
         fn flushClientHandshakeCryptoLocked(self: *Connection) !void {
             if (self.role != .Client) return error.NotClient;
             const outgoing = self.pending_hs_messages orelse {
-                self.pending_hs_send = false;
+                self.pending_hs_send.store(false, .release);
                 return;
             };
-            self.pending_hs_send = true;
+            self.pending_hs_send.store(true, .release);
             const tls_ctx = self.tls_context orelse return error.NoTlsContext;
-            self.sendHandshakeCrypto(outgoing) catch |err| {
-                if (err == error.WouldBlock) return;
-                return err;
+            const before = self.crypto_tx_off_handshake;
+            self.sendHandshakeCrypto(outgoing[self.pending_hs_sent..]) catch |err| {
+                // The next attempt begins with the datagram that failed.
+                self.pending_hs_sent += @intCast(self.crypto_tx_off_handshake - before);
+                switch (sendRetry(err)) {
+                    .next_poll => return,
+                    .timer => {
+                        self.pending_hs_send.store(false, .release);
+                        return deferHandshakeSend(self);
+                    },
+                    .never => return err,
+                }
             };
             self.allocator.free(outgoing);
             self.pending_hs_messages = null;
-            self.pending_hs_send = false;
+            self.pending_hs_send.store(false, .release);
+            noteHandshakeSent(self);
             try tls_ctx.markLocalFinished();
             self.maybeDeriveAppKeysAfterFlush();
         }
 
-        /// Whether sending the same handshake message again can succeed. The
-        /// other errors come from the message or the connection state, so
-        /// that the connection cannot complete its handshake.
-        pub fn isRetryableSendError(err: anyerror) bool {
+        pub const SendRetry = enum { next_poll, timer, never };
+
+        /// When to send the same handshake message again.
+        pub fn sendRetry(err: anyerror) SendRetry {
             return switch (err) {
-                // PoolExhausted: other sends hold every packet buffer now.
-                error.WouldBlock, error.SendFailed, error.ShortWrite, error.OutOfMemory, error.PoolExhausted => true,
-                else => false,
+                // The socket or an allocator is short of buffers, which soon
+                // passes. PoolExhausted: other sends hold every packet buffer.
+                error.WouldBlock, error.SystemResources, error.OutOfMemory, error.PoolExhausted => .next_poll,
+                // The socket refuses the datagram and may do so for long.
+                error.SendFailed, error.ShortWrite => .timer,
+                // The message or the connection state is at fault, so that the
+                // connection cannot complete its handshake. MessageTooBig: no
+                // datagram of the handshake is larger than 1200 bytes, and QUIC
+                // cannot use a path that does not carry those (RFC 9000 §14).
+                // Path MTU probes do not come here.
+                else => .never,
             };
+        }
+
+        /// The error of a transport as `sendRetry` knows it.
+        pub fn classifiedSendError(err: anyerror) anyerror {
+            return if (sendRetry(err) == .next_poll or err == error.MessageTooBig) err else error.SendFailed;
+        }
+
+        /// The longest wait for the timer, so that a handshake goes on soon
+        /// after a long outage.
+        const max_handshake_send_delay_ms: u64 = 4 * std.time.ms_per_s;
+
+        /// A lasting socket error held back handshake output: try again when a
+        /// timer expires, after twice as long each time like a probe (RFC 9002
+        /// §6.2.1), up to a limit. A failed send uses no credit of the
+        /// anti-amplification limit, so that nothing else would bound the
+        /// attempts. Caller holds endpoint_rx_serial_mu.
+        pub fn deferHandshakeSend(self: *Connection) void {
+            self.hs_send_deferred.store(true, .release);
+            self.markPtoDirty();
+        }
+
+        /// The output went out, or no longer waits for the socket.
+        pub fn noteHandshakeSent(self: *Connection) void {
+            self.hs_send_deferred.store(false, .release);
+            self.hs_send_timeouts.store(0, .release);
+        }
+
+        /// Caller holds Connection.mu.
+        pub fn armHandshakeSendTimer(self: *Connection, ep: anytype) void {
+            if (self.hs_send_timer_armed or !self.hs_send_deferred.load(.acquire)) return;
+            const delay_ns = self.rec.rtt.computePtoNsWithBackoff(self.hs_send_timeouts.load(.acquire), self.rec.timer_granularity_ns);
+            const delay_ms = std.math.clamp(delay_ns / std.time.ns_per_ms, 1, max_handshake_send_delay_ms);
+            _ = ep.scheduleConnPto(self, .HandshakeSend, @intCast(delay_ms)) catch return self.markPtoDirty();
+            self.hs_send_timer_armed = true;
+        }
+
+        /// Whether the output still waits, so that it has to be sent now.
+        /// Caller holds Connection.mu.
+        pub fn handshakeSendTimerExpired(self: *Connection) bool {
+            self.hs_send_timer_armed = false;
+            if (self.closed or !self.hs_send_deferred.swap(false, .acq_rel)) return false;
+            self.hs_send_timeouts.store(self.hs_send_timeouts.load(.acquire) +| 1, .release);
+            return true;
         }
 
         /// Server: send HANDSHAKE_DONE when the handshake is complete. The
         /// peer is authenticated by then, so a failure here is ours alone: the
-        /// endpoint poll loop tries again.
+        /// endpoint poll loop or the timer tries again.
         fn sendHandshakeDoneOrDefer(self: *Connection) void {
             if (self.role != .Server or self.handshake_done_sent or !self.hasConfirmedAppTxKeys()) return;
             self.sendHandshakeDoneControl() catch |err| {
                 logger.warn("HANDSHAKE_DONE deferred: {s}", .{@errorName(err)});
-                self.pending_hs_send = true;
+                if (sendRetry(err) == .timer) return deferHandshakeSend(self);
+                self.pending_hs_send.store(true, .release);
             };
         }
 
@@ -569,8 +664,8 @@ pub fn bind(comptime Connection: type) type {
         /// that carried the bytes is their encryption level (RFC 9001 §4.1.3).
         ///
         /// An error means that the peer's handshake cannot continue. Failures
-        /// to send our own messages are not returned: they set
-        /// pending_hs_send, and the endpoint poll loop deals with them.
+        /// to send our own messages are not returned: the endpoint poll loop
+        /// deals with them, see pending_hs_send and deferHandshakeSend.
         pub fn pushCrypto(self: *Connection, space: CryptoSpace, hs: []const u8) !void {
             const tls_ctx = self.tls_context orelse {
                 // No TLS Context (test scenarios): consume the bytes.
@@ -638,6 +733,7 @@ pub fn bind(comptime Connection: type) type {
                             // pollCrypto transfers ownership. Keep the Finished
                             // until submission succeeds, including WouldBlock.
                             self.pending_hs_messages = outgoing_crypto;
+                            self.pending_hs_sent = 0;
                         }
                     } else |err| {
                         // Unimplemented means no outgoing data.

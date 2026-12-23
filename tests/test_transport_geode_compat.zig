@@ -148,6 +148,25 @@ test "transport geode compat: invalid states and nonblocking contracts" {
     try testing.expectError(transport.QuicError.InvalidState, qt.accept());
 }
 
+test "transport geode compat: Retry is off by default and reaches the endpoint" {
+    const allocator = std.heap.page_allocator;
+    try ensureTestCertFiles(allocator);
+    for ([_]?bool{ null, true }) |setting| {
+        var config: transport.QuicTransport.Config = .{
+            .address = "127.0.0.1",
+            .port = allocatePort(),
+            .cert_path = "tests/certs/cert.pem",
+            .key_path = "tests/certs/key.pem",
+            .allow_insecure = true,
+        };
+        if (setting) |on| config.enable_retry = on;
+        var qt = try transport.QuicTransport.init(allocator, config);
+        defer qt.deinit();
+        try qt.listen();
+        try testing.expectEqual(setting orelse false, qt.endpoint.?.cfg.enable_retry);
+    }
+}
+
 test "transport geode compat: PollSync waits for active readers" {
     var sync = transport.PollSync{};
     var io_entered = std.atomic.Value(bool).init(false);

@@ -272,6 +272,9 @@ const stream_mod = @import("connection/stream.zig");
 const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
 const recv_credit_mod = @import("connection/recv_credit.zig");
 pub const crypto_retx = @import("connection/crypto_retx.zig");
+/// The size of a full handshake datagram, see crypto_retx.zig.
+pub const handshake_datagram_size = crypto_retx.datagram_size;
+pub const max_retry_token = crypto_retx.max_retry_token;
 pub const retx_diag = @import("connection/retx_diag.zig");
 const Segment = stream_mod.Segment;
 pub const StreamRx = stream_mod.StreamRx;
@@ -431,7 +434,7 @@ test "connection init resets default-backed runtime fields from allocator fill b
     try std.testing.expect(c.zero_rtt_keys == null);
     try std.testing.expect(!c.zero_rtt_enabled);
     try std.testing.expect(!c.handshake_done_seen);
-    try std.testing.expect(!c.pending_hs_send);
+    try std.testing.expect(!c.pending_hs_send.load(.acquire));
     try std.testing.expect(!c.packet_pool.in_use[0]);
 }
 
@@ -602,16 +605,24 @@ pub const Connection = struct {
     key_install_error: ?anyerror = null,
     /// Deferred handshake output. A client sets it while its Finished waits in
     /// pending_hs_messages, a server while HANDSHAKE_DONE could not be sent.
-    /// On the server, also set when `processInitial`
-    /// calls `sendHandshakePackets` and gets `error.NoHandshakeKeys` — i.e.,
-    /// `pollCrypto(.Handshake)` did not derive `hs_tx_keys` in time. The
-    /// endpoint poll loop drains this flag on subsequent ticks (after the TLS
-    /// state machine has had more cycles via the next inbound CRYPTO frame or
-    /// a follow-up `pollCrypto`) and retries the flush. Without this retry,
-    /// a transient first-tick race strands the connection until the QUIC
-    /// idle timeout expires (the production msft-graph --workers 16
-    /// reproducer that surfaced this bug).
-    pending_hs_send: bool = false,
+    /// On the server, also set when `flushServerFlight` could not send the
+    /// flight because the socket or an allocator was short of buffers. The
+    /// endpoint poll loop then tries again on each poll, and sleeps for a few
+    /// milliseconds at most meanwhile. So it is not set for a connection that
+    /// waits for the peer.
+    ///
+    /// Written under endpoint_rx_serial_mu, and set by an expired HandshakeSend
+    /// timer, which holds Connection.mu instead. An atomic is enough: the timer
+    /// can only lose its `true` to a flush that runs at the same moment, and
+    /// that flush sends the output or defers it again itself.
+    pending_hs_send: std.atomic.Value(bool) = .init(false),
+    /// A lasting socket error held back handshake output, which waits for its
+    /// timer. See `deferHandshakeSend`.
+    hs_send_deferred: std.atomic.Value(bool) = .init(false),
+    /// How many of these timers expired since such output last went out.
+    hs_send_timeouts: std.atomic.Value(u32) = .init(0),
+    /// The timer for it runs. Guarded by Connection.mu.
+    hs_send_timer_armed: bool = false,
     // Temporary demo flag: whether server auto-echo response on stream 0 was sent
     app_echo_sent: bool = false,
     /// Tracks when the TLS engine has verified the peer's Finished, enabling short-header traffic.
@@ -853,11 +864,24 @@ pub const Connection = struct {
     address_validated: bool = false,
     bytes_rx_unvalidated: u64 = 0,
     bytes_tx_unvalidated: u64 = 0,
+    /// Bytes of the packet that changed the peer's address, credited before
+    /// that packet is authenticated so that PATH_CHALLENGE can go out.
+    rx_credited_early: u64 = 0,
+    /// The anti-amplification limit held back a datagram. The next datagram
+    /// from the client sends what is missing. Atomic: a sender may hold
+    /// Connection.mu or endpoint_rx_serial_mu.
+    amplification_blocked: std.atomic.Value(bool) = .init(false),
+    /// Initial packets still to be answered, once per datagram: with an ACK,
+    /// and on a server with its flight. endpoint_rx_serial_mu.
+    initial_ack_owed: bool = false,
+    initial_flight_owed: bool = false,
     // Retry token buffer - use .empty for safe default (Zig 0.15 ArrayListUnmanaged)
     initial_token: std.ArrayList(u8) = .empty,
     // Retry tracking (RFC 9000 §7.4.1 / RFC 9001 §5.8).
     retry_sent: bool = false,
     retry_received: bool = false,
+    /// Client: a Version Negotiation packet has chosen the version.
+    version_negotiated: bool = false,
     retry_packets_observed: u32 = 0,
     retry_apply_count: u32 = 0,
     retry_reject_integrity: u32 = 0,
@@ -915,9 +939,12 @@ pub const Connection = struct {
     /// Which bytes of these flights are in flight or acknowledged.
     crypto_recovery: crypto_retx.State = .{},
 
-    // Pending Handshake-level TLS messages (EncryptedExtensions, Certificate, Finished)
-    // popped from TLS but not sent yet (waiting for keys or client send capacity).
+    // Client: Handshake-level TLS messages popped from TLS but not sent yet
+    // (waiting for keys or send capacity). A server keeps its flight in
+    // crypto_retx_initial and crypto_retx_handshake from the start.
     pending_hs_messages: ?[]u8 = null,
+    /// How many bytes of `pending_hs_messages` have been sent.
+    pending_hs_sent: usize = 0,
 
     // Pending Initial packet for coalescing with Handshake packet (RFC 9000 §12.2)
     pending_initial_packet: ?[]u8 = null,
@@ -1349,6 +1376,7 @@ pub const Connection = struct {
         self.crypto_retx_handshake = null;
         self.crypto_recovery = .{};
         self.pending_hs_messages = null;
+        self.pending_hs_sent = 0;
         self.pending_initial_packet = null;
         // Initialize ack_ranges_buf array
         self.ack_ranges_buf = undefined;
@@ -1385,7 +1413,10 @@ pub const Connection = struct {
         self.handshake_done_sent = false;
         self.handshake_done_pn = null;
         self.handshake_done_seen = false;
-        self.pending_hs_send = false;
+        self.pending_hs_send.store(false, .release);
+        self.hs_send_deferred = .init(false);
+        self.hs_send_timeouts = .init(0);
+        self.hs_send_timer_armed = false;
         self.last_handshake_error = null;
         self.key_install_error = null;
         self.session_ticket_sent = false;
@@ -1444,8 +1475,13 @@ pub const Connection = struct {
         self.address_validated = (role == .Client); // Clients don't need address validation
         self.bytes_rx_unvalidated = 0;
         self.bytes_tx_unvalidated = 0;
+        self.rx_credited_early = 0;
+        self.amplification_blocked = .init(false);
+        self.initial_ack_owed = false;
+        self.initial_flight_owed = false;
         self.retry_sent = false;
         self.retry_received = false;
+        self.version_negotiated = false;
         self.retry_packets_observed = 0;
         self.retry_apply_count = 0;
         self.retry_reject_integrity = 0;
@@ -2163,34 +2199,26 @@ pub const Connection = struct {
         if (integ_limit) |v| self.aead_integrity_limit = v;
     }
 
-    /// Return true if anti-amplification budget permits sending (server before validation).
-    /// RFC 9000 §8.1 caps a server's response to three times the amount of data
-    /// received before the client address is validated. Uses division (tx/3 <=
-    /// rx) to avoid overflow for very large counters.
-    ///
-    /// Localhost exemption: when `exempt_localhost` is true (default), loopback
-    /// addresses are always permitted. This mirrors `overAmplification()`.
+    /// Bytes that may still be sent to an address that is not validated: three
+    /// times the bytes received from it, less those sent (RFC 9000 §8.1). No
+    /// limit applies after validation, nor on loopback while
+    /// `exempt_localhost` is set (QuicConfig.exempt_localhost, default true).
+    fn amplificationCredit(self: *const Connection) u64 {
+        if (self.address_validated or (self.exempt_localhost and self.isLocalhost())) return std.math.maxInt(u64);
+        const limit = @as(u128, self.bytes_rx_unvalidated) * 3;
+        return @intCast(@min(limit -| self.bytes_tx_unvalidated, std.math.maxInt(u64)));
+    }
+
+    /// Whether a datagram of `len` bytes stays within the anti-amplification
+    /// limit. Every send checks this in `transmit` (methods_a.zig).
+    pub fn withinAmplification(self: *const Connection, len: usize) bool {
+        return len <= self.amplificationCredit();
+    }
+
+    /// Whether the anti-amplification limit leaves room for any byte. A packet
+    /// may still be too large, so `send` can refuse it nevertheless.
     pub fn canSendUnderAmplification(self: *const Connection) bool {
-        if (self.address_validated) return true;
-
-        // Exempt localhost connections from amplification protection when configured.
-        // Controlled by QuicConfig.exempt_localhost (default true) so operators can
-        // enforce strict RFC 9000 §8.1 even on loopback for conformance testing.
-        const is_local = self.isLocalhost();
-        if (self.exempt_localhost and is_local) return true;
-
-        const result = (self.bytes_tx_unvalidated / 3) <= self.bytes_rx_unvalidated;
-
-        logger.debugPrint("[AMPLIFICATION] validated={} isLocalhost={} rx={} tx={} tx/3={} allow={}\n", .{
-            false,
-            is_local,
-            self.bytes_rx_unvalidated,
-            self.bytes_tx_unvalidated,
-            self.bytes_tx_unvalidated / 3,
-            result,
-        });
-
-        return result;
+        return self.withinAmplification(1);
     }
 
     /// Length in bytes of the packet number field of 1-RTT packet `pn`.
@@ -2253,22 +2281,9 @@ pub const Connection = struct {
         return false;
     }
 
-    /// Return true if we are currently over the anti-amplification limit.
-    /// RFC 9000 §8.1 states that an endpoint must limit the data it sends to
-    /// thrice the amount received until validation, unless exempt (e.g.,
-    /// localhost in our implementation-specific carve-out).
-    /// Return true if currently exceeding allowed 3x amplification limit.
+    /// Whether the anti-amplification limit is used up.
     pub fn overAmplification(self: *const Connection) bool {
-        if (self.address_validated) return false;
-
-        // CANARY: REQ=REQ-TRANSPORT-001; FEATURE="AmplificationProtection"; ASPECT=LocalhostExemption; STATUS=IMPLEMENTED; OWNER=transport; UPDATED=2025-10-15
-        // Exempt localhost connections from amplification protection when configured (#124).
-        // Controlled by QuicConfig.exempt_localhost (default true) so operators can
-        // enforce strict RFC 9000 §8.1 even on loopback for conformance testing.
-        if (self.exempt_localhost and self.isLocalhost()) return false;
-
-        // Apply standard amplification protection for non-localhost connections
-        return (self.bytes_tx_unvalidated / 3) > self.bytes_rx_unvalidated;
+        return !self.canSendUnderAmplification();
     }
 
     /// Saturating add to RX unvalidated counter to avoid wrap.
@@ -2279,9 +2294,8 @@ pub const Connection = struct {
         if (self.address_validated or n == 0) return;
         const max = std.math.maxInt(u64);
         const add: u64 = @intCast(n);
-        // Handshake recovery waits while the budget is spent.
-        const was_over = self.overAmplification();
-        defer if (was_over) self.markPtoDirty();
+        // Handshake recovery waits while the credit is too small for a probe.
+        defer self.markPtoDirty();
         if (self.bytes_rx_unvalidated > max - add) {
             self.bytes_rx_unvalidated = max;
         } else {
@@ -2324,11 +2338,19 @@ pub const Connection = struct {
     pub const sendHandshakeDoneControl = methods_a.sendHandshakeDoneControl;
     pub const storePeerLeafCertificate = methods_a.storePeerLeafCertificate;
     pub const send = methods_a.send;
+    pub const maxCryptoChunk = methods_crypto.maxCryptoChunk;
+    pub const packetOverhead = methods_crypto.packetOverhead;
     pub const sendInitialCrypto = methods_a.sendInitialCrypto;
     pub const sendHandshakeCrypto = methods_a.sendHandshakeCrypto;
     pub const flushClientHandshakeCrypto = methods_a.flushClientHandshakeCrypto;
     pub const pushCrypto = methods_a.pushCrypto;
-    pub const isRetryableSendError = methods_a.isRetryableSendError;
+    pub const SendRetry = methods_a.SendRetry;
+    pub const sendRetry = methods_a.sendRetry;
+    pub const classifiedSendError = methods_a.classifiedSendError;
+    pub const deferHandshakeSend = methods_a.deferHandshakeSend;
+    pub const armHandshakeSendTimer = methods_a.armHandshakeSendTimer;
+    pub const handshakeSendTimerExpired = methods_a.handshakeSendTimerExpired;
+    pub const noteHandshakeSent = methods_a.noteHandshakeSent;
     pub const dropHandshakeKeysAfterDone = methods_a.dropHandshakeKeysAfterDone;
     pub const acceptPeerTransportParameters = methods_a.acceptPeerTransportParameters;
     pub const handleInitialCrypto = methods_a.handleInitialCrypto;
@@ -2351,6 +2373,8 @@ pub const Connection = struct {
     pub const setPtoExpiredInitial = methods_a.setPtoExpiredInitial;
     pub const setPtoExpiredHandshake = methods_a.setPtoExpiredHandshake;
     pub const setPtoExpiredApp = methods_a.setPtoExpiredApp;
+    pub const sendDirect = methods_a.sendDirect;
+    pub const sendThrough = methods_a.sendThrough;
     pub const sendPathChallenge = methods_a.sendPathChallenge;
     pub const sendPathChallengeAt = methods_a.sendPathChallengeAt;
     pub const onPathValidationTimeout = methods_a.onPathValidationTimeout;
@@ -2402,14 +2426,18 @@ pub const Connection = struct {
     pub const sendPtoProbeInitial = methods_crypto.sendPtoProbeInitial;
     pub const sendPtoProbeHandshake = methods_crypto.sendPtoProbeHandshake;
     pub const canSendCrypto = methods_crypto.canSendCrypto;
+    pub const handshakeProbeBlocked = methods_crypto.handshakeProbeBlocked;
     pub const handshakePtoDeadlineNs = methods_crypto.handshakePtoDeadlineNs;
     pub const noteCryptoSent = methods_crypto.noteCryptoSent;
+    pub const adoptFlight = methods_crypto.adoptFlight;
+    pub const unsentCrypto = methods_crypto.unsentCrypto;
+    pub const repeatServerHello = methods_crypto.repeatServerHello;
+    pub const hasUnsentFlight = methods_crypto.hasUnsentFlight;
     pub const notePendingInitialSent = methods_crypto.notePendingInitialSent;
     pub const onAckCrypto = methods_crypto.onAckCrypto;
     pub const pollTlsCrypto = methods_crypto.pollTlsCrypto;
     pub const resendLostCrypto = methods_crypto.resendLostCrypto;
     pub const resetCryptoRecovery = methods_crypto.resetCryptoRecovery;
-    pub const retainFlight = methods_crypto.retainFlight;
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;
     pub const sendConnectionClose = methods_b.sendConnectionClose;
     pub const deriveHandshakeKeys = methods_b.deriveHandshakeKeys;

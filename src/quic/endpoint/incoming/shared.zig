@@ -26,12 +26,24 @@ pub const RxContext = struct {
     cfg: *const cfg.QuicConfig,
     send_fn: SendFn,
     schedule_timer_fn: ScheduleTimerFn,
+    /// Called with the connection's endpoint_rx_serial_mu held.
     send_initial_probe_fn: SendInitialProbeFn,
     setup_sender_fn: SetupSenderFn,
     mark_pending_hs_send_fn: ?MarkPendingHsSendFn = null,
     test_capture_enabled: bool,
     endpoint_role: endpoint_types.EndpointRole,
     endpoint_ctx: ?*anyopaque = null,
+    /// Another Initial packet for the same connection follows in this
+    /// datagram: leave the answer to the last one.
+    more_initials: bool = false,
+    /// Size of the datagram until a packet in it is authenticated, then 0. All
+    /// of a datagram counts as received (RFC 9000 §8.1). null: the packet is
+    /// the whole datagram.
+    datagram_credit: ?*usize = null,
+    /// Set when this packet drew a Retry.
+    retry_sent: bool = false,
+    /// Protects `conns`. Set when the caller does not hold it.
+    endpoint_mu: ?*std.Io.Mutex = null,
     generated_token_secret: *const [32]u8 = undefined,
     max_connections: usize = 10000,
     short_header_timing: ?*ShortHeaderTimingStats = null,

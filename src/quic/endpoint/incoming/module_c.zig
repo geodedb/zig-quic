@@ -294,6 +294,8 @@ pub fn processShortHeaderResolved(
                 },
             );
         }
+        // The credit was for this packet only.
+        conn.rx_credited_early = 0;
         if (err == error.StatelessReset) {
             if (ctx.test_capture_enabled) {
                 logger.debugPrint("stateless-reset: closing connection\n", .{});
@@ -309,7 +311,9 @@ pub fn processShortHeaderResolved(
     // Anti-amplification: the packet authenticated above, so credit its bytes
     // to the unvalidated-address RX budget now (RFC 9000 §8.1). This mirrors the
     // Initial-packet path, which also credits only after a successful decrypt.
-    conn.addRxUnvalidated(bytes.len);
+    // onPathAddressChanged may have credited this packet already.
+    conn.addRxUnvalidated(bytes.len -| conn.rx_credited_early);
+    conn.rx_credited_early = 0;
 
     const dec_res = decrypt_result.decoded;
     const used_next = decrypt_result.used_next;

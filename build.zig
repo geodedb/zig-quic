@@ -3217,11 +3217,55 @@ pub fn build(b: *std.Build) void {
     b.step("test-handshake-loss", "Verify that the handshake recovers from lost datagrams").dependOn(&run_handshake_loss.step);
     if (filter == null) test_step.dependOn(&run_handshake_loss.step);
 
+    const amplification_limit_tests = addTst(b, testlog_mod, compat_mod, "tests/test_amplification_limit.zig", target, optimize);
+    amplification_limit_tests.root_module.addImport("quic_api", quic_api_mod);
+    amplification_limit_tests.root_module.addImport("quic_config", quic_config_mod);
+    amplification_limit_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    amplification_limit_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    amplification_limit_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    amplification_limit_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    amplification_limit_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_amplification_limit = b.addRunArtifact(amplification_limit_tests);
+    b.step("test-amplification-limit", "Verify that no send passes the anti-amplification limit").dependOn(&run_amplification_limit.step);
+    if (filter == null) test_step.dependOn(&run_amplification_limit.step);
+
+    const flight_send_failure_tests = addTst(b, testlog_mod, compat_mod, "tests/test_flight_send_failure.zig", target, optimize);
+    flight_send_failure_tests.root_module.addImport("quic_api", quic_api_mod);
+    flight_send_failure_tests.root_module.addImport("quic_config", quic_config_mod);
+    flight_send_failure_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    flight_send_failure_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    flight_send_failure_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    flight_send_failure_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    flight_send_failure_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_flight_send_failure = b.addRunArtifact(flight_send_failure_tests);
+    b.step("test-flight-send-failure", "Verify that a failed send loses no handshake data").dependOn(&run_flight_send_failure.step);
+    if (filter == null) test_step.dependOn(&run_flight_send_failure.step);
+
+    const datagram_size_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_datagram_size.zig", target, optimize);
+    datagram_size_tests.root_module.addImport("quic_api", quic_api_mod);
+    datagram_size_tests.root_module.addImport("quic_config", quic_config_mod);
+    datagram_size_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    datagram_size_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    datagram_size_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    datagram_size_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    datagram_size_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    datagram_size_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_datagram_size = b.addRunArtifact(datagram_size_tests);
+    b.step("test-handshake-datagram-size", "Verify the sizes of handshake datagrams").dependOn(&run_datagram_size.step);
+    if (filter == null) test_step.dependOn(&run_datagram_size.step);
+
     const crypto_retx_tests = addTst(b, testlog_mod, compat_mod, "tests/unit/connection/test_crypto_retx.zig", target, optimize);
     crypto_retx_tests.root_module.addImport("quic_conn", quic_conn_mod);
     const run_crypto_retx = b.addRunArtifact(crypto_retx_tests);
     b.step("test-crypto-retx", "Verify which CRYPTO bytes are sent again").dependOn(&run_crypto_retx.step);
     if (filter == null) test_step.dependOn(&run_crypto_retx.step);
+
+    const vn_pin_tests = addTst(b, testlog_mod, compat_mod, "tests/test_version_negotiation_pin.zig", target, optimize);
+    vn_pin_tests.root_module.addImport("quic_api", quic_api_mod);
+    vn_pin_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    const run_vn_pin = b.addRunArtifact(vn_pin_tests);
+    b.step("test-version-negotiation-pin", "Verify that Version Negotiation pins the connection it changes").dependOn(&run_vn_pin.step);
+    if (filter == null) test_step.dependOn(&run_vn_pin.step);
 
     const peer_identity_tests = addTst(b, testlog_mod, compat_mod, "tests/test_transport_peer_identity.zig", target, optimize);
     peer_identity_tests.root_module.addImport("transport", transport_public);

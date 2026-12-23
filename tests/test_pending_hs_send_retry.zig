@@ -31,13 +31,13 @@
 //   3. In the endpoint poll loop (`Endpoint.pollWithStats` in
 //      src/quic/endpoint.zig), add a Phase 4.5 drain that snapshots
 //      the endpoint pending-hs-send set and retries `sendHandshakePackets`.
-//      On success, clear the flag. On a second `NoHandshakeKeys`, leave the
-//      flag set; the next tick tries again.
+//      On success, clear the flag. On `NoHandshakeKeys`, a timer tries
+//      again (`hs_send_deferred`), so that polls can sleep meanwhile.
 //
 // What this test proves:
 //
 //   The poll loop's Phase 4.5 retry path consumes `pending_hs_send`
-//   when keys are present, and leaves it set (without erroring) when
+//   when keys are present, and defers to a timer (without erroring) when
 //   keys are still missing. We exercise both cases directly so the
 //   regression is gated on pure unit-level invariants that don't
 //   depend on packet-arrival timing on a quiet localhost (which the
@@ -247,7 +247,7 @@ test "pending_hs_send: poll drains the flag when hs_tx_keys are installed" {
 
     // The retry path called sendHandshakePackets, which succeeded because
     // hs_tx_keys is non-null, and cleared the flag.
-    try std.testing.expect(!conn.pending_hs_send);
+    try std.testing.expect(!conn.pending_hs_send.load(.acquire));
 
     testlog.print("Test passed: poll() drained pending_hs_send when keys are installed\n", .{});
 }
@@ -263,7 +263,7 @@ test "pending_hs_send: poll drains the flag when hs_tx_keys are installed" {
 // NoHandshakeKeys again, and left the flag for the next tick).
 // ---------------------------------------------------------------------------
 
-test "pending_hs_send: poll leaves flag set when keys are still missing" {
+test "pending_hs_send: poll leaves the retry to a timer when keys are still missing" {
     if (skip_under_fips) return error.SkipZigTest;
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -293,12 +293,15 @@ test "pending_hs_send: poll leaves flag set when keys are still missing" {
 
     _ = try ep.pollWithStats(0);
 
-    // Retry attempted, got NoHandshakeKeys again, did NOT clear the flag.
+    // Retry attempted, got NoHandshakeKeys again, and left the next attempt
+    // to a timer, so that polls can sleep until then.
     // (Did NOT crash, did NOT escalate to last_handshake_error either.)
-    try std.testing.expect(conn.pending_hs_send);
+    try std.testing.expect(conn.hs_send_deferred.load(.acquire) and conn.hs_send_timer_armed);
+    try std.testing.expect(!conn.pending_hs_send.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), ep.pending_hs_send_count.load(.acquire));
     try std.testing.expect(conn.last_handshake_error == null);
 
-    testlog.print("Test passed: poll() preserved pending_hs_send when keys are missing\n", .{});
+    testlog.print("Test passed: poll() left the retry to a timer when keys are missing\n", .{});
 }
 
 // ---------------------------------------------------------------------------
@@ -319,7 +322,7 @@ test "pending_hs_send: poll leaves flag set when keys are still missing" {
 // connection on a subsequent tick.
 // ---------------------------------------------------------------------------
 
-test "pending_hs_send: processInitial sets the flag on NoHandshakeKeys (no error log)" {
+test "pending_hs_send: processInitial defers the flight on NoHandshakeKeys (no error log)" {
     if (skip_under_fips) return error.SkipZigTest;
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -376,7 +379,7 @@ test "pending_hs_send: processInitial sets the flag on NoHandshakeKeys (no error
     // returns null on the retry, and the keys check returns
     // error.NoHandshakeKeys.
     conn.hs_tx_keys = null;
-    conn.pending_hs_send = false; // Make sure we observe the SET, not a leftover.
+    conn.pending_hs_send.store(false, .release); // Make sure we observe the SET, not a leftover.
 
     // Build a second Initial with a different packet number (server expects
     // monotonically-increasing PNs). We reuse the same CRYPTO payload so the
@@ -396,14 +399,14 @@ test "pending_hs_send: processInitial sets the flag on NoHandshakeKeys (no error
 
     ep.testInject(peer, initial_pkt_2);
 
-    // Post-fix: pending_hs_send is set so the poll loop will retry.
+    // Post-fix: hs_send_deferred is set so that a timer will retry.
     // Pre-fix: the flag did not exist; processInitial logged
     // `processInitial: sendHandshakePackets failed: NoHandshakeKeys`
     // and the connection silently stalled.
-    try std.testing.expect(conn.pending_hs_send);
+    try std.testing.expect(conn.hs_send_deferred.load(.acquire));
     // Importantly, the NoHandshakeKeys path does NOT escalate to
     // last_handshake_error — only fatal errors do.
     try std.testing.expect(conn.last_handshake_error == null);
 
-    testlog.print("Test passed: processInitial set pending_hs_send on NoHandshakeKeys race\n", .{});
+    testlog.print("Test passed: processInitial deferred the flight on NoHandshakeKeys race\n", .{});
 }

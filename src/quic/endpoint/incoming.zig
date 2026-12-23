@@ -296,22 +296,17 @@ pub fn processVersionNegotiation(
     // Decode Version Negotiation packet
     const vn = packet.decodeVersionNegotiation(aa, bytes) catch return;
 
-    // Look up connection by peer + DCID or SCID
-    const ph = hashSockaddr(&peer.storage, peer.len);
-    var found: ?*conn_mod.Connection = null;
-    const k1 = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(vn.dcid) };
-    const k2 = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(vn.scid) };
-
-    if (ctx.conns.getPtr(k1)) |e| {
-        found = e.*;
-    } else if (ctx.conns.getPtr(k2)) |e2| {
-        found = e2.*;
-    }
-
-    const c = found orelse return;
-
     // Check if VN is enabled in config
     if (!ctx.cfg.compatible_vn) return; // Ignore VN when disabled
+
+    // Pin the connection under the map lock, and wait for its receive state
+    // only after releasing that lock (see processRetryPacket).
+    const c = pinVersionNegotiationConnection(ctx, peer, vn.dcid, vn.scid) orelse return;
+    defer c.releaseEndpointRxRef();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    c.endpoint_rx_serial_mu.lockUncancelable(io);
+    defer c.endpoint_rx_serial_mu.unlock(io);
+    if (c.closed or !awaitsVersionNegotiation(c)) return;
 
     // Validate VN packet per RFC 9000 §6.2.1
     if (!packet.shouldAcceptVersionNegotiation(c.initial_version, vn.versions)) return;
@@ -342,12 +337,39 @@ pub fn processVersionNegotiation(
     // Update connection to use chosen version
     c.version = chosen;
     c.version_v2 = (chosen == packet.QUIC_V2);
+    c.version_negotiated = true;
 
     // Send new Initial packet with chosen version -- failure is non-fatal;
     // client will retransmit on PTO expiry.
     ctx.send_initial_probe_fn(c) catch |err| {
         logger.debugPrint("[INCOMING] Initial probe after VN failed: {s}\n", .{@errorName(err)});
     };
+}
+
+/// Whether nothing has come from the server yet: a client discards a Version
+/// Negotiation packet after any other packet, an earlier one of its kind
+/// included (RFC 9000 §6.2). Caller holds endpoint_rx_serial_mu.
+fn awaitsVersionNegotiation(c: *const conn_mod.Connection) bool {
+    return !c.version_negotiated and !c.retry_received and
+        !c.pn_initial.have_any and !c.pn_handshake.have_any and !c.pn_app.have_any;
+}
+
+/// The client connection that a Version Negotiation packet names, pinned.
+/// A server does not process these packets (RFC 9000 §6.2).
+fn pinVersionNegotiationConnection(
+    ctx: *RxContext,
+    peer: conn_mod.SockAddr,
+    dcid: []const u8,
+    scid: []const u8,
+) ?*conn_mod.Connection {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (ctx.endpoint_mu) |mu| mu.lockUncancelable(io);
+    defer if (ctx.endpoint_mu) |mu| mu.unlock(io);
+    const ph = hashSockaddr(&peer.storage, peer.len);
+    const c = ctx.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(dcid) }) orelse
+        ctx.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(scid) }) orelse return null;
+    if (c.role != .Client) return null;
+    return if (c.acquireEndpointRxRef()) c else null;
 }
 
 /// DCID length enumeration result
@@ -483,6 +505,7 @@ pub fn prepareInitialConnection(
             ) catch return .consumed;
             defer ctx.allocator.free(retry_bytes);
 
+            ctx.retry_sent = true;
             _ = ctx.send_fn(peer, retry_bytes) catch |err| {
                 logger.debugPrint("[INCOMING] stateless Retry send failed: {s}\n", .{@errorName(err)});
             };
@@ -751,6 +774,7 @@ pub fn processInitialResolved(
 
         // Send Retry packet -- fire-and-forget: UDP send failures are
         // non-fatal; the client will retransmit its Initial.
+        ctx.retry_sent = true;
         _ = ctx.send_fn(peer, retry_bytes) catch |err| {
             logger.debugPrint("[INCOMING] Retry send failed: {s}\n", .{@errorName(err)});
         };
@@ -784,6 +808,10 @@ pub fn processInitialResolved(
         };
     }
 
+    // Runs also when this packet turns out to be invalid: an earlier packet of
+    // the datagram may have left its answer to this one.
+    defer if (!ctx.more_initials) answerInitials(ctx, peer, conn, version);
+
     // Decrypt Initial packet
     // RFC 9000 §12.3: expected_pn is largest received in this packet number
     // space plus one (or zero when no packet was received yet).
@@ -809,7 +837,9 @@ pub fn processInitialResolved(
 
     // Track bytes received from unvalidated address (anti-amplification)
     if (conn.role == .Server and !conn.address_validated) {
-        conn.addRxUnvalidated(bytes.len);
+        const credit = if (ctx.datagram_credit) |left| left.* else bytes.len;
+        if (ctx.datagram_credit) |left| left.* = 0;
+        conn.addRxUnvalidated(credit);
     }
 
     // Parse frames from decrypted payload
@@ -921,66 +951,59 @@ pub fn processInitialResolved(
         conn.recordAckElicitingRx(.Initial, now_ns);
     }
 
-    // Send ServerHello if we're a server and TLS has responses
+    // Also for a packet without CRYPTO, such as a probe (RFC 9000 §13.2.1).
+    if (saw_ack_eliciting) conn.initial_ack_owed = true;
     // Try after each CRYPTO frame in case ClientHello is fragmented
-    logger.debugPrint("[processInitial] Checking ServerHello condition: role={s}, saw_crypto={}\n", .{
-        if (conn.role == .Server) "Server" else "Client",
-        saw_crypto,
-    });
-    if (conn.role == .Server and saw_crypto) {
-        // Acknowledge the client's Initial before sending the ServerHello
-        // flight. The client drops its Initial keys once that flight gives
-        // it Handshake keys, so an ACK sent after the flight arrived too late
-        // to be read, and the client confirmed the handshake without an RTT
-        // sample: its first application PTO then used the 333 ms initial RTT,
-        // about 1 s (RFC 9002 §5.1, §6.2.2; RFC 9000 §13.2.1 asks for the
-        // acknowledgement to be sent promptly). SONNY-6522, NEWGAP-11.
-        sendInitialAck(ctx, peer, conn, version);
-        logger.debugPrint("[processInitial] Attempting to send ServerHello...\n", .{});
-        // ServerHello must be sent in Initial packet (RFC 9001 §4.1.1)
-        var hs_ctx = handshake_integration.HandshakeContext{
-            .conn = conn,
-            .peer = peer,
-            .allocator = ctx.allocator,
-            .send_fn = ctx.send_fn,
-            .cfg = ctx.cfg,
-        };
-        handshake_integration.sendServerHello(&hs_ctx) catch |err| {
-            conn.last_handshake_error = err;
-            logger.err("processInitial: sendServerHello failed: {s}", .{@errorName(err)});
-        };
+    if (conn.role == .Server and saw_crypto) conn.initial_flight_owed = true;
+}
 
-        // Send Handshake packets if Handshake keys are available
-        // RFC 9001 §4.1: "A server sends the first Handshake packet as soon as it has Handshake keys"
-        //
-        // 2026-04-30: NoHandshakeKeys is a transient race, not a fatal error.
-        // Even with the 4b246b2 reorder (pollCrypto before key check) the
-        // `onSecretAvailable` callback that installs `conn.hs_tx_keys` may
-        // not have fired yet on this tick. Under concurrent fan-out
-        // (msft-graph --workers 16) this stranded 12/16 connections behind
-        // a single first-tick miss until the QUIC idle timeout expired.
-        // Set `conn.pending_hs_send` so the endpoint poll loop retries the
-        // flush on subsequent ticks; demote the log to debug because the
-        // retry path makes this self-healing.
-        handshake_integration.sendHandshakePackets(&hs_ctx) catch |err| {
-            if (err == error.NoHandshakeKeys) {
-                conn.pending_hs_send = true;
-                if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
-                logger.debugPrint(
-                    "processInitial: sendHandshakePackets deferred until handshake keys available (conn={*})\n",
-                    .{conn},
-                );
-            } else {
-                conn.last_handshake_error = err;
-                logger.err("processInitial: sendHandshakePackets failed: {s}", .{@errorName(err)});
-            }
-        };
+/// Answer the Initial packets of a datagram: once, however many there are, so
+/// that a datagram of small packets does not draw one datagram for each.
+fn answerInitials(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Connection, version: u32) void {
+    if (conn.closed) return;
+    // Acknowledge the client's Initial before sending the ServerHello
+    // flight. The client drops its Initial keys once that flight gives
+    // it Handshake keys, so an ACK sent after the flight arrived too late
+    // to be read, and the client confirmed the handshake without an RTT
+    // sample: its first application PTO then used the 333 ms initial RTT,
+    // about 1 s (RFC 9002 §5.1, §6.2.2; RFC 9000 §13.2.1 asks for the
+    // acknowledgement to be sent promptly). SONNY-6522, NEWGAP-11.
+    const asked = conn.initial_ack_owed;
+    sendOwedInitialAck(ctx, peer, conn, version);
+    if (conn.role != .Server) return;
+
+    var hs_ctx = handshake_integration.HandshakeContext{
+        .conn = conn,
+        .peer = peer,
+        .allocator = ctx.allocator,
+        .send_fn = ctx.send_fn,
+        .cfg = ctx.cfg,
+    };
+    // A client that still asks in Initial packets, and has not acknowledged
+    // ServerHello, probably lost it. It cannot read the rest of the flight
+    // without it, so ServerHello gets the new credit first (RFC 9002 §6.2.3).
+    if (asked and conn.amplification_blocked.load(.acquire) and !conn.handshakeProbeBlocked()) conn.repeatServerHello();
+    if (conn.initial_flight_owed) {
+        conn.initial_flight_owed = false;
+        conn.amplification_blocked.store(false, .release);
+        handshake_integration.flushServerFlight(&hs_ctx);
+    } else if (!conn.handshakeProbeBlocked()) {
+        handshake_integration.resumeBlockedFlight(&hs_ctx);
     }
+    // A failed send is tried again by the poll loop.
+    if (conn.pending_hs_send.load(.acquire)) {
+        if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
+    }
+    // A waiting ServerHello owns the next packet number, so the ACK could not
+    // go out before it.
+    sendOwedInitialAck(ctx, peer, conn, version);
+}
 
-    // The server acknowledges before sending its own flight, see above.
-    // A probe without CRYPTO is acknowledged too (RFC 9000 §13.2.1).
-    const acknowledged = conn.role == .Server and saw_crypto;
-    if (saw_ack_eliciting and !acknowledged and conn.pending_initial_packet == null and conn.canSendUnderAmplification()) sendInitialAck(ctx, peer, conn, version);
+/// Send the ACK that is owed, if any. It stays owed while the limit blocks it.
+fn sendOwedInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Connection, version: u32) void {
+    if (!conn.initial_ack_owed or conn.pending_initial_packet != null or !conn.canSendUnderAmplification()) return;
+    conn.initial_ack_owed = false;
+    sendInitialAck(ctx, peer, conn, version);
 }
 
 /// Acknowledge the peer's Initial packets in a standalone Initial packet.
@@ -1045,7 +1068,10 @@ fn sendInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: anytype, versi
         if (pkt) |bytes_out_initial| {
             var bytes_out = bytes_out_initial;
             if (conn.role == .Client and bytes_out.len < 1200) {
-                const pad_needed = 1200 - bytes_out.len;
+                // Padding makes the Length field two bytes long. It has one
+                // byte while the number, frames and tag have less than 64.
+                const length_growth: usize = if (2 + ack_payload.items.len + 16 < 64) 1 else 0;
+                const pad_needed = 1200 -| (bytes_out.len + length_growth);
                 ctx.allocator.free(bytes_out);
                 ack_payload.appendNTimes(ctx.allocator.*, @intFromEnum(frame.FrameType.PADDING), pad_needed) catch |err| {
                     logger.debugPrint("[INCOMING] PADDING append failed: {s}\n", .{@errorName(err)});
@@ -1070,7 +1096,11 @@ fn sendInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: anytype, versi
             }
             defer ctx.allocator.free(bytes_out);
             // Fire-and-forget: UDP send may fail transiently; loss recovery retransmits.
-            _ = ctx.send_fn(peer, bytes_out) catch |err| {
+            _ = conn.sendDirect(ctx.send_fn, peer, bytes_out) catch |err| {
+                if (err == error.AmplificationLimited) {
+                    conn.initial_ack_owed = true;
+                    return;
+                }
                 logger.debugPrint("[INCOMING] ACK send failed: {s}\n", .{@errorName(err)});
             };
             conn.onPacketSent(.Initial, conn.pn_initial_tx, bytes_out.len, false);

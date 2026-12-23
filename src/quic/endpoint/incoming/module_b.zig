@@ -49,8 +49,8 @@ inline fn hashSockaddr(sa: *const posix.sockaddr.storage, len: u32) u64 {
 }
 
 // CANARY: REQ=REQ-QUIC-HC-081; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeSendAccounting; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
-fn sendHandshakeDatagramFull(send_fn: SendFn, peer: conn_mod.SockAddr, data: []const u8, comptime label: []const u8) bool {
-    const sent = send_fn(peer, data) catch |err| {
+fn sendHandshakeDatagramFull(conn: *conn_mod.Connection, send_fn: SendFn, peer: conn_mod.SockAddr, data: []const u8, comptime label: []const u8) bool {
+    const sent = conn.sendDirect(send_fn, peer, data) catch |err| {
         logger.warn("{s} send failed: {s}", .{ label, @errorName(err) });
         return false;
     };
@@ -211,6 +211,8 @@ fn processHandshakeResolvedWithHeader(
         conn.*.initial_keys_dropped = true;
         conn.*.initial_rx_keys = null;
         conn.*.initial_tx_keys = null;
+        if (conn.*.pending_initial_packet) |pkt| conn.*.allocator.free(pkt);
+        conn.*.pending_initial_packet = null;
         conn.*.discardSpaceRecovery(.Initial);
         conn.*.pto_initial_active = false;
         conn.*.pto_initial_id = 0;
@@ -293,7 +295,7 @@ fn processHandshakeResolvedWithHeader(
                     return;
                 };
 
-                if (conn.pending_hs_send) {
+                if (conn.pending_hs_send.load(.acquire)) {
                     if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
                 }
 
@@ -339,12 +341,25 @@ fn processHandshakeResolvedWithHeader(
         conn.*.recordAckElicitingRx(.Handshake, now_ns);
     }
 
+    // This packet validated the client's address: send the rest of a flight
+    // that the anti-amplification limit held back.
+    if (conn.role == .Server) {
+        var hs_ctx = handshake_integration.HandshakeContext{
+            .conn = conn,
+            .peer = peer,
+            .allocator = ctx.allocator,
+            .send_fn = send_fn,
+            .cfg = ctx.cfg,
+        };
+        handshake_integration.resumeBlockedFlight(&hs_ctx);
+        if (conn.pending_hs_send.load(.acquire)) {
+            if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
+        }
+    }
+
     // Send pending Handshake CRYPTO data (e.g., server Finished, client Finished)
     if (conn.*.hs_tx_keys) |tx_keys| {
         // Poll TLS Context for Handshake-level CRYPTO data
-        var crypto_data: ?[]const u8 = null;
-        var owns_data = false;
-
         if (conn.tls_context == null) return; // No TLS Context, skip processing
         const hs_data = blk: {
             conn.tls_context_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -364,22 +379,14 @@ fn processHandshakeResolvedWithHeader(
             };
         };
         if (hs_data) |data| {
-            crypto_data = data;
-            owns_data = true;
-        }
-
-        if (crypto_data) |data| {
-            defer if (owns_data) ctx.allocator.free(data);
             const n = data.len;
             // Fragment CRYPTO data across multiple packets if needed
             const max_crypto_per_packet: usize = 1100;
             var crypto_offset: usize = 0;
             const base_off = conn.*.crypto_tx_off_handshake;
 
-            conn.*.retainFlight(.Handshake, base_off, data) catch |err| {
-                logger.warn("processHandshake: CRYPTO flight not kept, not sent: {s}", .{@errorName(err)});
-                return;
-            };
+            // Kept before it is sent: a probe timeout sends what is missing.
+            conn.adoptFlight(.Handshake, data);
 
             while (crypto_offset < n) {
                 const chunk_size = @min(max_crypto_per_packet, n - crypto_offset);
@@ -410,7 +417,7 @@ fn processHandshakeResolvedWithHeader(
 
                 if (pkt) |bytes_out| {
                     defer ctx.allocator.free(bytes_out);
-                    if (!sendHandshakeDatagramFull(send_fn, peer, bytes_out, "Handshake CRYPTO")) return;
+                    if (!sendHandshakeDatagramFull(conn, send_fn, peer, bytes_out, "Handshake CRYPTO")) break;
                     conn.*.noteCryptoSent(.Handshake, conn.*.pn_handshake_tx, crypto_frame_offset, chunk.len);
                     conn.*.onPacketSent(.Handshake, conn.*.pn_handshake_tx, bytes_out.len, true);
                     conn.*.pn_handshake_tx +%= 1;
@@ -420,8 +427,6 @@ fn processHandshakeResolvedWithHeader(
 
                 crypto_offset += chunk_size;
             }
-
-            conn.*.crypto_tx_off_handshake += n;
 
             // Attempt delayed 1-RTT key derivation after flushing TLS outbox
             conn.*.maybeDeriveAppKeysAfterFlush();
@@ -470,7 +475,7 @@ fn processHandshakeResolvedWithHeader(
 
             if (pkt) |bytes_out| {
                 defer ctx.allocator.free(bytes_out);
-                if (sendHandshakeDatagramFull(send_fn, peer, bytes_out, "Handshake ACK")) {
+                if (sendHandshakeDatagramFull(conn, send_fn, peer, bytes_out, "Handshake ACK")) {
                     // ACK-only packet is not ack-eliciting
                     conn.*.pn_handshake_tx +%= 1;
                 }

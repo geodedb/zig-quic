@@ -289,7 +289,7 @@ pub fn handleDatagram(
 
             if (pkt_len != 0) {
                 const pkt = packet_storage[0..pkt_len];
-                _ = ctx.send_fn(ctx.peer, pkt) catch |err| {
+                _ = ctx.conn.sendDirect(ctx.send_fn, ctx.peer, pkt) catch |err| {
                     logger.warn("DATAGRAM echo send failed: {s}", .{@errorName(err)});
                 };
                 ctx.conn.onShortHeaderPacketSent(pkt.len, true);
@@ -609,7 +609,7 @@ pub fn handlePathChallenge(
 
         if (pkt_len != 0) {
             const pkt = packet_storage[0..pkt_len];
-            _ = ctx.send_fn(ctx.peer, pkt) catch |err| {
+            _ = ctx.conn.sendDirect(ctx.send_fn, ctx.peer, pkt) catch |err| {
                 logger.warn("PATH_RESPONSE send failed: {s}", .{@errorName(err)});
             };
             ctx.conn.onShortHeaderPacketSent(pkt.len, true);

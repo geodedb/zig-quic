@@ -174,8 +174,7 @@ pub const AckContext = struct {
 ///
 /// Returns: void (errors are logged but not propagated)
 ///
-/// RFC 9000 §8.1: "A server MAY send a single packet containing only an ACK
-/// frame in response to each received datagram when under amplification limit."
+/// RFC 9000 §8.1: ACKs count against the anti-amplification limit.
 // CANARY: REQ=REQ-QUIC-HC-074; FEATURE="QUIC High-Concurrency Requests"; ASPECT=AckSendAccounting; STATUS=IMPL; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-27
 fn sendAppPacketAndTrack(
     ack_ctx: *AckContext,
@@ -183,8 +182,8 @@ fn sendAppPacketAndTrack(
     ack_eliciting: bool,
     comptime label: []const u8,
 ) bool {
-    const sent = ack_ctx.send_fn(ack_ctx.peer, pkt) catch |err| {
-        logger.warn(label ++ " send failed: {s}", .{@errorName(err)});
+    const sent = ack_ctx.conn.sendDirect(ack_ctx.send_fn, ack_ctx.peer, pkt) catch |err| {
+        if (err != error.AmplificationLimited) logger.warn(label ++ " send failed: {s}", .{@errorName(err)});
         return false;
     };
     if (sent != pkt.len) {
@@ -521,45 +520,9 @@ pub fn generateAndSendAck(
                     }
                 }
             } else {
-                // RFC 9000 §8.1: Send ACK-only when under amplification limit
-                logger.debugPrint("[P42-21-ACK-BLOCKED] ⚠️  ACK blocked by amplification limit\n", .{});
-                var ack_only: std.ArrayList(u8) = .empty;
-                defer ack_only.deinit(ack_ctx.allocator.*);
-                const w2 = @import("compat").arrayListWriter(&ack_only, ack_ctx.allocator.*);
-                const ack_desc2 = conn.buildAckApp();
-
-                if (ack_ctx.test_capture_enabled) {
-                    logger.debugPrint("APP ack-only branch\n", .{});
-                    if (ack_ecn_common) |e2| {
-                        logger.debugPrint("APP ACK_ECN ack-only ce={d} ect0={d} ect1={d}\n", .{ e2.ce, e2.ect0, e2.ect1 });
-                    } else {
-                        logger.debugPrint("APP ACK ack-only (no ECN)\n", .{});
-                    }
-                }
-
-                const ack_delay2 = conn.getAckDelayEncoded(.Application, now_ns);
-                const ack2 = frame.Frame{ .ack = .{ .largest = ack_desc2.largest, .ack_delay = ack_delay2, .first_range = ack_desc2.first_range, .ranges = ack_desc2.ranges, .ecn = ack_ecn_common } };
-                _ = ack2.write(w2) catch 0;
-
-                const dcid_ack5 = conn.shortHeaderDcid();
-
-                const packet_storage = try conn.packet_pool.checkout();
-                defer conn.packet_pool.release(packet_storage);
-                const pkt_len = packet.encodeShortProtectedInto(
-                    packet_storage,
-                    dcid_ack5,
-                    conn.pn_app_tx,
-                    conn.appPacketNumberLen(conn.pn_app_tx),
-                    ack_only.items,
-                    tx_keys,
-                    conn.tx_key_phase,
-                ) catch 0;
-
-                if (pkt_len != 0) {
-                    const pkt = packet_storage[0..pkt_len];
-                    // ACK-only is not ack-eliciting
-                    _ = sendAppPacketAndTrack(ack_ctx, pkt, false, "ACK-only");
-                }
+                // The limit covers ACKs too (RFC 9000 §8.1). The packets stay
+                // unacknowledged until the next one brings credit.
+                logger.debugPrint("[P42-21-ACK-BLOCKED] ACK blocked by amplification limit\n", .{});
             }
         }
     }
