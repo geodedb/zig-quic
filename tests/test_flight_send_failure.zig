@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 CodePros
+//
+//! A send that fails must not lose handshake data. TLS hands every message out
+//! once, so the endpoint has to keep it and send it again by itself: a client
+//! whose ClientHello was acknowledged only sends PINGs.
+
+const std = @import("std");
+const testing = std.testing;
+const frame = @import("quic_frame");
+const ks = @import("quic_tls");
+const packet = @import("quic_packet");
+const support = @import("peer_auth_support.zig");
+
+const Endpoint = @FieldType(support.Pair, "server");
+const Transport = @FieldType(Endpoint, "transport");
+const Connection = support.api.Connection;
+const SockAddr = @FieldType(Connection, "peer");
+const a = testing.allocator;
+
+const failures = [_]anyerror{ error.SendFailed, error.WouldBlock };
+
+/// An endpoint's transport that refuses chosen datagrams and keeps the rest.
+const Link = struct {
+    ep: *Endpoint = undefined,
+    inner: Transport = undefined,
+    /// Refuse the datagram with this number, and the first one as well.
+    fail_at: ?usize = null,
+    fail_first: bool = false,
+    /// Refuse every datagram from this one on.
+    fail_from: ?usize = null,
+    failure: anyerror = error.SendFailed,
+    attempts: usize = 0,
+    failed: usize = 0,
+    delivered: std.ArrayList([]u8) = .empty,
+
+    fn install(self: *Link, ep: *Endpoint) void {
+        self.ep = ep;
+        self.inner = ep.transport;
+        ep.transport.context = @ptrCast(self);
+        ep.transport.sendFn = send;
+        ep.transport.sendBatchFn = null;
+        ep.transport.recvFn = recv;
+        ep.transport.recvBatchFn = null;
+        ep.transport.pollFn = poll;
+        ep.transport.getLocalAddrFn = localAddr;
+    }
+
+    fn remove(self: *Link) void {
+        self.ep.transport = self.inner;
+        for (self.delivered.items) |d| a.free(d);
+        self.delivered.deinit(a);
+    }
+
+    fn from(raw: *anyopaque) *Link {
+        return @ptrCast(@alignCast(raw));
+    }
+
+    fn send(raw: *anyopaque, peer: SockAddr, data: []const u8) anyerror!usize {
+        const self = from(raw);
+        const index = self.attempts;
+        self.attempts += 1;
+        const refused = self.fail_at == index or (self.fail_first and index == 0) or
+            index >= self.fail_from orelse std.math.maxInt(usize);
+        if (refused) {
+            self.failed += 1;
+            return self.failure;
+        }
+        const copy = try a.dupe(u8, data);
+        errdefer a.free(copy);
+        try self.delivered.append(a, copy);
+        return self.inner.send(peer, data);
+    }
+
+    fn recv(raw: *anyopaque, buf: []u8) anyerror!RecvResult {
+        return from(raw).inner.recv(buf);
+    }
+
+    fn poll(raw: *anyopaque, timeout_ms: i32) anyerror!void {
+        return from(raw).inner.poll(timeout_ms);
+    }
+
+    fn localAddr(raw: *anyopaque) anyerror!SockAddr {
+        return from(raw).inner.getLocalAddr();
+    }
+
+    const RecvResult = @typeInfo(@typeInfo(@typeInfo(@FieldType(Transport, "recvFn")).pointer.child).@"fn".return_type.?).error_union.payload;
+};
+
+const Setup = struct {
+    server_id: *const support.Identity,
+    client_id: ?*const support.Identity = null,
+    exempt_localhost: bool = true,
+    server: Link = .{},
+    client: Link = .{},
+};
+
+const Run = struct {
+    anchors: [1][]const u8 = undefined,
+    pair: support.Pair = undefined,
+    server: Link = .{},
+    client: Link = .{},
+
+    fn start(self: *Run, s: Setup) !void {
+        self.* = .{ .server = s.server, .client = s.client };
+        self.anchors = .{s.server_id.ca};
+        self.pair = .{
+            .server_cfg = .{
+                .alpn = &support.alpn,
+                .inline_server_cert_der = s.server_id.cert,
+                .inline_server_priv_p256 = s.server_id.key,
+                .exempt_localhost = s.exempt_localhost,
+                .enable_retry = false,
+            },
+            .client_cfg = .{ .alpn = &support.alpn, .exempt_localhost = s.exempt_localhost, .inline_ca_chain_der = &self.anchors },
+        };
+        if (s.client_id) |id| {
+            self.pair.server_cfg.require_client_cert = true;
+            self.pair.server_cfg.inline_client_ca_der = &self.anchors;
+            self.pair.client_cfg.inline_client_cert_der = id.cert;
+            self.pair.client_cfg.inline_client_priv_key = id.key;
+        }
+        self.pair.server = try Endpoint.init(a, "127.0.0.1:0", &self.pair.server_cfg);
+        errdefer self.pair.server.deinit();
+        self.pair.client = try Endpoint.init(a, "127.0.0.1:0", &self.pair.client_cfg);
+        errdefer self.pair.client.deinit();
+        self.client.install(&self.pair.client);
+        errdefer self.client.remove();
+        self.server.install(&self.pair.server);
+        errdefer self.server.remove();
+        var buf: [32]u8 = undefined;
+        const addr = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{support.api.getPort(&self.pair.server)});
+        self.pair.conn = try support.api.connect(&self.pair.client, addr, support.server_name);
+    }
+
+    fn stop(self: *Run) void {
+        self.client.remove();
+        self.server.remove();
+        self.pair.stop();
+    }
+
+    fn complete(self: *Run) !void {
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (support.nowMs() < deadline) {
+            if (self.pair.accepted) |s| {
+                if (s.peer_finished_verified and s.handshake_done_sent and self.pair.conn.handshake_done_seen) return;
+            }
+            try self.pair.poll();
+        }
+        return error.HandshakeStalled;
+    }
+
+    /// Poll the server alone until the client could read its whole flight.
+    fn deliverFlight(self: *Run) !Coverage {
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (support.nowMs() < deadline) {
+            try self.pair.pollServer();
+            const s = self.pair.accepted orelse continue;
+            if (s.crypto_tx_off_handshake == 0) continue;
+            const got = try self.coverage();
+            if (got.initial == s.crypto_tx_off_initial and got.handshake == s.crypto_tx_off_handshake) return got;
+        }
+        return error.FlightNotDelivered;
+    }
+
+    /// What the server's delivered datagrams carry.
+    fn coverage(self: *Run) !Coverage {
+        const s = self.pair.accepted.?;
+        const c = self.pair.conn;
+        const dcid = c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len];
+        const k = ks.deriveKeyIvHp(ks.deriveClientServerInitial(ks.deriveInitialSecret(false, dcid)).server);
+        var initial: Stream = .{};
+        var handshake: Stream = .{};
+        for (self.server.delivered.items) |datagram| {
+            var rest: []const u8 = datagram;
+            if (rest[0] & 0xf0 == 0xc0) {
+                const first = try support.SendFault.firstPacket(rest);
+                const decoded = try packet.decodeInitialProtected(a, first, .{ .key = k.key, .iv = k.iv, .hp = k.hp });
+                defer a.free(decoded.payload);
+                try initial.read(decoded.payload);
+                rest = rest[first.len..];
+            }
+            if (rest.len == 0 or rest[0] & 0xf0 != 0xe0) continue;
+            var plain: [2048]u8 = undefined;
+            try handshake.read(try openHandshake(rest, s.hs_tx_keys.?, &plain));
+        }
+        return .{
+            .initial = initial.contiguous(),
+            .handshake = handshake.contiguous(),
+            .repeated = initial.repeated + handshake.repeated,
+            .first_message = if (initial.seen[0]) initial.bytes[0] else null,
+        };
+    }
+};
+
+/// Decrypt the Handshake packet that fills `bytes` (RFC 9001 §5). The library
+/// has no public decoder for one. All packet numbers here fit two bytes.
+fn openHandshake(bytes: []const u8, keys: packet.InitialKeys, out: []u8) ![]const u8 {
+    const Gcm = std.crypto.aead.aes_gcm.Aes128Gcm;
+    var header: [64]u8 = undefined;
+    var pn_at: usize = 5; // first byte and version
+    pn_at += 1 + @as(usize, bytes[pn_at]); // destination connection ID
+    pn_at += 1 + @as(usize, bytes[pn_at]); // source connection ID
+    pn_at += @as(usize, 1) << @intCast(bytes[pn_at] >> 6); // length
+    var mask: [16]u8 = undefined;
+    std.crypto.core.aes.Aes128.initEnc(keys.hp).encrypt(&mask, bytes[pn_at + 4 ..][0..16]);
+    const body = pn_at + 2;
+    @memcpy(header[0..body], bytes[0..body]);
+    header[0] ^= mask[0] & 0x0f;
+    header[pn_at] ^= mask[1];
+    header[pn_at + 1] ^= mask[2];
+    try testing.expectEqual(@as(u8, 1), header[0] & 3); // two bytes
+    var nonce = keys.iv;
+    nonce[10] ^= header[pn_at];
+    nonce[11] ^= header[pn_at + 1];
+    const len = bytes.len - body - Gcm.tag_length;
+    try Gcm.decrypt(out[0..len], bytes[body..][0..len], bytes[body + len ..][0..Gcm.tag_length].*, header[0..body], nonce, keys.key);
+    return out[0..len];
+}
+
+const Coverage = struct { initial: usize, handshake: usize, repeated: usize, first_message: ?u8 };
+
+const Stream = struct {
+    seen: [32 * 1024]bool = @splat(false),
+    bytes: [32 * 1024]u8 = undefined,
+    repeated: usize = 0,
+
+    fn read(self: *Stream, payload: []const u8) !void {
+        var off: usize = 0;
+        while (off < payload.len) {
+            if (payload[off] == 0) { // PADDING
+                off += 1;
+                continue;
+            }
+            const parsed = try frame.parse(payload[off..]);
+            off += parsed.n;
+            if (parsed.frame != .crypto) continue;
+            const data = parsed.frame.crypto.data;
+            for (data, @as(usize, @intCast(parsed.frame.crypto.offset))..) |byte, i| {
+                if (self.seen[i]) self.repeated += 1;
+                self.seen[i] = true;
+                self.bytes[i] = byte;
+            }
+        }
+    }
+
+    fn contiguous(self: *const Stream) usize {
+        return std.mem.indexOfScalar(bool, &self.seen, false) orelse self.seen.len;
+    }
+};
+
+fn wide(n: usize) !support.Identity {
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.appendSlice(a, "DNS:localhost");
+    for (0..n) |i| try names.print(a, ",DNS:{d}.a-rather-long-host-name.example.com", .{i});
+    return support.Identity.createNamed(names.items);
+}
+
+test "the server sends each datagram of its flight again after a failed send" {
+    try support.skipUnsupported();
+    const id = try wide(100); // five or more Handshake packets
+    defer id.deinit();
+    var exact: usize = 0;
+    for (failures) |failure| for ([_]bool{ false, true }) |fail_ack| {
+        // Datagram 0 is the ACK of the ClientHello.
+        var i: usize = 1;
+        while (true) : (i += 1) {
+            errdefer std.debug.print("{s} for datagram {d}, ACK failed: {}\n", .{ @errorName(failure), i, fail_ack });
+            var r: Run = undefined;
+            try r.start(.{ .server_id = &id, .server = .{ .fail_at = i, .fail_first = fail_ack, .failure = failure } });
+            defer r.stop();
+            // The client does not help: it reads nothing until the end.
+            const got = try r.deliverFlight();
+            const s = r.pair.accepted.?;
+            const past_end = r.server.failed == @intFromBool(fail_ack);
+            // A probe timeout repeats data. It fires only on a stalled host.
+            if (s.pto_initial_count + s.pto_handshake_count == 0) {
+                exact += 1;
+                try testing.expectEqual(@as(usize, 0), got.repeated);
+            }
+            try testing.expectEqual(@as(?anyerror, null), s.last_handshake_error);
+            try r.complete();
+            if (past_end) break;
+        }
+        try testing.expect(i > 5);
+    };
+    try testing.expect(exact > 0);
+}
+
+test "a failed send of a flight that the amplification limit also holds back is made up for" {
+    try support.skipUnsupported();
+    const id = try wide(170); // 8 KB
+    defer id.deinit();
+    for (failures) |failure| for ([_]bool{ false, true }) |fail_ack| {
+        for (1..12) |i| {
+            errdefer std.debug.print("{s} for datagram {d}, ACK failed: {}\n", .{ @errorName(failure), i, fail_ack });
+            var r: Run = undefined;
+            try r.start(.{ .server_id = &id, .exempt_localhost = false, .server = .{ .fail_at = i, .fail_first = fail_ack, .failure = failure } });
+            defer r.stop();
+            try r.complete();
+        }
+    };
+}
+
+test "the client sends each datagram of its flight again after a failed send" {
+    try support.skipUnsupported();
+    const id = try wide(25); // a client's flight has to fit one 2 KiB packet
+    defer id.deinit();
+    for (failures) |failure| {
+        // Datagram 0 is the ClientHello, whose failure connect() reports.
+        var i: usize = 1;
+        while (true) : (i += 1) {
+            errdefer std.debug.print("{s} for datagram {d}\n", .{ @errorName(failure), i });
+            var r: Run = undefined;
+            try r.start(.{ .server_id = &id, .client_id = &id, .client = .{ .fail_at = i, .failure = failure } });
+            defer r.stop();
+            try r.complete();
+            if (r.client.failed == 0) break;
+        }
+        try testing.expect(i > 2);
+    }
+}
+
+test "a HelloRetryRequest is sent again after a failed send" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    for (failures) |failure| for ([_]bool{ false, true }) |fail_ack| {
+        var r: Run = undefined;
+        try r.start(.{ .server_id = &id, .server = .{ .fail_at = 1, .fail_first = fail_ack, .failure = failure } });
+        defer r.stop();
+        // The server reads a ClientHello whose key shares are all for groups
+        // that it does not know (RFC 8446 §4.1.4).
+        const hello = r.pair.conn.crypto_retx_initial.?;
+        try replaceKeyShareGroups(hello);
+        const datagram = try clientInitial(r.pair.conn, hello);
+        defer a.free(datagram);
+        discardPending(&r);
+        r.pair.server.testInject(r.pair.conn.peer, datagram);
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (true) {
+            try testing.expect(support.nowMs() < deadline);
+            try r.pair.pollServer();
+            if (r.pair.accepted == null) continue;
+            const got = try r.coverage();
+            if (got.initial == 0) continue;
+            // server_hello, which a HelloRetryRequest also is.
+            try testing.expectEqual(@as(?u8, 2), got.first_message);
+            try testing.expectEqual(got.initial, r.pair.accepted.?.crypto_tx_off_initial);
+            break;
+        }
+        try testing.expect(r.server.failed > 0);
+        try testing.expect(r.pair.accepted.?.hs_tx_keys == null);
+    };
+}
+
+/// Read and drop the genuine ClientHello that waits in the server's socket.
+fn discardPending(r: *Run) void {
+    var buf: [2048]u8 = undefined;
+    r.server.inner.poll(1000) catch return;
+    _ = r.server.inner.recv(&buf) catch return;
+}
+
+fn clientInitial(c: *const Connection, hello: []const u8) ![]u8 {
+    const dcid = c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len];
+    const k = ks.deriveKeyIvHp(ks.deriveClientServerInitial(ks.deriveInitialSecret(false, dcid)).client);
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(a);
+    try support.appendCrypto(&payload, 0, hello);
+    if (payload.items.len < 1200) try payload.appendNTimes(a, 0, 1200 - payload.items.len);
+    return packet.encodeInitialProtected(a, c.version, dcid, c.our_scid.bytes[0..c.our_scid.len], &.{}, 50, 2, payload.items, .{ .key = k.key, .iv = k.iv, .hp = k.hp });
+}
+
+/// Give every entry of the key_share extension an unknown group.
+fn replaceKeyShareGroups(hello: []u8) !void {
+    const u16At = struct {
+        fn read(bytes: []const u8, off: usize) usize {
+            return std.mem.readInt(u16, bytes[off..][0..2], .big);
+        }
+    }.read;
+    var off: usize = 4 + 2 + 32; // header, legacy_version, random
+    off += 1 + @as(usize, hello[off]); // session ID
+    off += 2 + u16At(hello, off); // cipher suites
+    off += 1 + @as(usize, hello[off]); // compression methods
+    off += 2;
+    while (off + 4 <= hello.len) {
+        const kind = u16At(hello, off);
+        const len = u16At(hello, off + 2);
+        off += 4;
+        if (kind == 51) {
+            var entry = off + 2;
+            while (entry < off + len) : (entry += 4 + u16At(hello, entry + 2)) {
+                std.mem.writeInt(u16, hello[entry..][0..2], 0x7a7a, .big);
+            }
+            return;
+        }
+        off += len;
+    }
+    return error.NoKeyShare;
+}
+
+test "a socket that keeps failing is tried once for each poll" {
+    try support.skipUnsupported();
+    const id = try wide(100);
+    defer id.deinit();
+    var r: Run = undefined;
+    try r.start(.{ .server_id = &id, .server = .{ .fail_from = 2 } });
+    defer r.stop();
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (r.server.failed == 0) {
+        try testing.expect(support.nowMs() < deadline);
+        try r.pair.pollServer();
+    }
+    const s = r.pair.accepted.?;
+    const before = r.server.failed;
+    const polls = 50;
+    for (0..polls) |_| try r.pair.pollServer();
+    const probes = 4 * (s.pto_initial_count + s.pto_handshake_count);
+    try testing.expect(r.server.failed - before >= polls / 2);
+    try testing.expect(r.server.failed - before <= polls + probes);
+    r.server.fail_from = null;
+    try r.complete();
+}

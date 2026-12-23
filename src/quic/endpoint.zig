@@ -2336,29 +2336,9 @@ pub const Endpoint = struct {
                         self.retryHandshakeCompletion(&hs_ctx);
                         continue;
                     }
-                    handshake_integration.sendHandshakePackets(&hs_ctx) catch |err| {
-                        if (err == error.NoHandshakeKeys) {
-                            // Still no keys — leave the flag set; next tick
-                            // will try again. pollCrypto inside
-                            // sendHandshakePackets above already drove the
-                            // TLS state machine; we just have to wait for
-                            // the next inbound CRYPTO frame to advance it.
-                            self.markPendingHandshakeSend(c);
-                            continue;
-                        }
-                        // Any other error is unexpected here; log it and
-                        // clear the flag so we don't loop on a permanent
-                        // failure (e.g., closed TLS context).
-                        c.last_handshake_error = err;
-                        c.pending_hs_send = false;
-                        logger.err(
-                            "pollWithStats: pending sendHandshakePackets failed: {s}",
-                            .{@errorName(err)},
-                        );
-                        continue;
-                    };
-                    // Success: clear the flag.
-                    c.pending_hs_send = false;
+                    // Still no keys, or the send failed again: next tick.
+                    handshake_integration.flushServerFlight(&hs_ctx);
+                    if (c.pending_hs_send) self.markPendingHandshakeSend(c);
                 }
             }
         }

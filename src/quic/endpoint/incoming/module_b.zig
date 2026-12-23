@@ -350,14 +350,14 @@ fn processHandshakeResolvedWithHeader(
             .cfg = ctx.cfg,
         };
         handshake_integration.resumeBlockedFlight(&hs_ctx);
+        if (conn.pending_hs_send) {
+            if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
+        }
     }
 
     // Send pending Handshake CRYPTO data (e.g., server Finished, client Finished)
     if (conn.*.hs_tx_keys) |tx_keys| {
         // Poll TLS Context for Handshake-level CRYPTO data
-        var crypto_data: ?[]const u8 = null;
-        var owns_data = false;
-
         if (conn.tls_context == null) return; // No TLS Context, skip processing
         const hs_data = blk: {
             conn.tls_context_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -377,22 +377,14 @@ fn processHandshakeResolvedWithHeader(
             };
         };
         if (hs_data) |data| {
-            crypto_data = data;
-            owns_data = true;
-        }
-
-        if (crypto_data) |data| {
-            defer if (owns_data) ctx.allocator.free(data);
             const n = data.len;
             // Fragment CRYPTO data across multiple packets if needed
             const max_crypto_per_packet: usize = 1100;
             var crypto_offset: usize = 0;
             const base_off = conn.*.crypto_tx_off_handshake;
 
-            conn.*.retainFlight(.Handshake, base_off, data) catch |err| {
-                logger.warn("processHandshake: CRYPTO flight not kept, not sent: {s}", .{@errorName(err)});
-                return;
-            };
+            // Kept before it is sent: a probe timeout sends what is missing.
+            conn.adoptFlight(.Handshake, data);
 
             while (crypto_offset < n) {
                 const chunk_size = @min(max_crypto_per_packet, n - crypto_offset);
@@ -423,7 +415,7 @@ fn processHandshakeResolvedWithHeader(
 
                 if (pkt) |bytes_out| {
                     defer ctx.allocator.free(bytes_out);
-                    if (!sendHandshakeDatagramFull(conn, send_fn, peer, bytes_out, "Handshake CRYPTO")) return;
+                    if (!sendHandshakeDatagramFull(conn, send_fn, peer, bytes_out, "Handshake CRYPTO")) break;
                     conn.*.noteCryptoSent(.Handshake, conn.*.pn_handshake_tx, crypto_frame_offset, chunk.len);
                     conn.*.onPacketSent(.Handshake, conn.*.pn_handshake_tx, bytes_out.len, true);
                     conn.*.pn_handshake_tx +%= 1;
@@ -433,8 +425,6 @@ fn processHandshakeResolvedWithHeader(
 
                 crypto_offset += chunk_size;
             }
-
-            conn.*.crypto_tx_off_handshake += n;
 
             // Attempt delayed 1-RTT key derivation after flushing TLS outbox
             conn.*.maybeDeriveAppKeysAfterFlush();

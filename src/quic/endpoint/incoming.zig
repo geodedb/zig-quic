@@ -963,55 +963,20 @@ fn answerInitials(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Conn
         .send_fn = ctx.send_fn,
         .cfg = ctx.cfg,
     };
-    const was_blocked = conn.amplification_blocked.load(.acquire);
     if (conn.initial_flight_owed) {
         conn.initial_flight_owed = false;
-        // Once the whole flight was handed over, TLS has nothing new, and
-        // sending what the limit held back is better than a PING.
-        if (!was_blocked or conn.crypto_tx_off_handshake == 0) sendServerFlight(ctx, &hs_ctx);
+        conn.amplification_blocked.store(false, .release);
+        handshake_integration.flushServerFlight(&hs_ctx);
+    } else if (!conn.handshakeProbeBlocked()) {
+        handshake_integration.resumeBlockedFlight(&hs_ctx);
     }
-    if (was_blocked and !conn.handshakeProbeBlocked()) handshake_integration.resumeBlockedFlight(&hs_ctx);
+    // A failed send is tried again by the poll loop.
+    if (conn.pending_hs_send) {
+        if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
+    }
     // A waiting ServerHello owns the next packet number, so the ACK could not
     // go out before it.
     sendOwedInitialAck(ctx, peer, conn, version);
-}
-
-fn sendServerFlight(ctx: *RxContext, hs_ctx: *handshake_integration.HandshakeContext) void {
-    const conn = hs_ctx.conn;
-    // TLS callbacks find the connection through a thread-local.
-    handshake_integration.setCurrentConnection(conn);
-    defer handshake_integration.clearCurrentConnection();
-    // ServerHello must be sent in Initial packet (RFC 9001 §4.1.1)
-    handshake_integration.sendServerHello(hs_ctx) catch |err| {
-        conn.last_handshake_error = err;
-        logger.err("processInitial: sendServerHello failed: {s}", .{@errorName(err)});
-    };
-
-    // Send Handshake packets if Handshake keys are available
-    // RFC 9001 §4.1: "A server sends the first Handshake packet as soon as it has Handshake keys"
-    //
-    // 2026-04-30: NoHandshakeKeys is a transient race, not a fatal error.
-    // Even with the 4b246b2 reorder (pollCrypto before key check) the
-    // `onSecretAvailable` callback that installs `conn.hs_tx_keys` may
-    // not have fired yet on this tick. Under concurrent fan-out
-    // (msft-graph --workers 16) this stranded 12/16 connections behind
-    // a single first-tick miss until the QUIC idle timeout expired.
-    // Set `conn.pending_hs_send` so the endpoint poll loop retries the
-    // flush on subsequent ticks; demote the log to debug because the
-    // retry path makes this self-healing.
-    handshake_integration.sendHandshakePackets(hs_ctx) catch |err| {
-        if (err == error.NoHandshakeKeys) {
-            conn.pending_hs_send = true;
-            if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
-            logger.debugPrint(
-                "processInitial: sendHandshakePackets deferred until handshake keys available (conn={*})\n",
-                .{conn},
-            );
-        } else {
-            conn.last_handshake_error = err;
-            logger.err("processInitial: sendHandshakePackets failed: {s}", .{@errorName(err)});
-        }
-    };
 }
 
 /// Send the ACK that is owed, if any. It stays owed while the limit blocks it.

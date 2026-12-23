@@ -3209,6 +3209,18 @@ pub fn build(b: *std.Build) void {
     b.step("test-amplification-limit", "Verify that no send passes the anti-amplification limit").dependOn(&run_amplification_limit.step);
     if (filter == null) test_step.dependOn(&run_amplification_limit.step);
 
+    const flight_send_failure_tests = addTst(b, testlog_mod, compat_mod, "tests/test_flight_send_failure.zig", target, optimize);
+    flight_send_failure_tests.root_module.addImport("quic_api", quic_api_mod);
+    flight_send_failure_tests.root_module.addImport("quic_config", quic_config_mod);
+    flight_send_failure_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    flight_send_failure_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    flight_send_failure_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    flight_send_failure_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    flight_send_failure_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_flight_send_failure = b.addRunArtifact(flight_send_failure_tests);
+    b.step("test-flight-send-failure", "Verify that a failed send loses no handshake data").dependOn(&run_flight_send_failure.step);
+    if (filter == null) test_step.dependOn(&run_flight_send_failure.step);
+
     const crypto_retx_tests = addTst(b, testlog_mod, compat_mod, "tests/unit/connection/test_crypto_retx.zig", target, optimize);
     crypto_retx_tests.root_module.addImport("quic_conn", quic_conn_mod);
     const run_crypto_retx = b.addRunArtifact(crypto_retx_tests);

@@ -601,8 +601,8 @@ pub const Connection = struct {
     key_install_error: ?anyerror = null,
     /// Deferred handshake output. A client sets it while its Finished waits in
     /// pending_hs_messages, a server while HANDSHAKE_DONE could not be sent.
-    /// On the server, also set when `processInitial`
-    /// calls `sendHandshakePackets` and gets `error.NoHandshakeKeys` — i.e.,
+    /// On the server, also set when `flushServerFlight` could not send the
+    /// flight, or gets `error.NoHandshakeKeys` — i.e.,
     /// `pollCrypto(.Handshake)` did not derive `hs_tx_keys` in time. The
     /// endpoint poll loop drains this flag on subsequent ticks (after the TLS
     /// state machine has had more cycles via the next inbound CRYPTO frame or
@@ -914,8 +914,9 @@ pub const Connection = struct {
     /// Which bytes of these flights are in flight or acknowledged.
     crypto_recovery: crypto_retx.State = .{},
 
-    // Pending Handshake-level TLS messages (EncryptedExtensions, Certificate, Finished)
-    // popped from TLS but not sent yet (waiting for keys or client send capacity).
+    // Client: Handshake-level TLS messages popped from TLS but not sent yet
+    // (waiting for keys or send capacity). A server keeps its flight in
+    // crypto_retx_initial and crypto_retx_handshake from the start.
     pending_hs_messages: ?[]u8 = null,
 
     // Pending Initial packet for coalescing with Handshake packet (RFC 9000 §12.2)
@@ -2381,12 +2382,14 @@ pub const Connection = struct {
     pub const handshakeProbeBlocked = methods_crypto.handshakeProbeBlocked;
     pub const handshakePtoDeadlineNs = methods_crypto.handshakePtoDeadlineNs;
     pub const noteCryptoSent = methods_crypto.noteCryptoSent;
+    pub const adoptFlight = methods_crypto.adoptFlight;
+    pub const unsentCrypto = methods_crypto.unsentCrypto;
+    pub const hasUnsentFlight = methods_crypto.hasUnsentFlight;
     pub const notePendingInitialSent = methods_crypto.notePendingInitialSent;
     pub const onAckCrypto = methods_crypto.onAckCrypto;
     pub const pollTlsCrypto = methods_crypto.pollTlsCrypto;
     pub const resendLostCrypto = methods_crypto.resendLostCrypto;
     pub const resetCryptoRecovery = methods_crypto.resetCryptoRecovery;
-    pub const retainFlight = methods_crypto.retainFlight;
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;
     pub const sendConnectionClose = methods_b.sendConnectionClose;
     pub const deriveHandshakeKeys = methods_b.deriveHandshakeKeys;

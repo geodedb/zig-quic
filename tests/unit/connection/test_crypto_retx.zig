@@ -53,22 +53,33 @@ test "without memory the bytes stay missing" {
     try expectMissing(all, t.nextMissing(all, true));
 }
 
-test "a flight that cannot be replaced for lack of memory stays valid" {
+test "a flight is kept without memory and unsent until a packet carries it" {
     var alloc = testing.allocator;
     var conn: conn_mod.Connection = undefined;
-    conn.init(&alloc, .Client, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
+    conn.init(&alloc, .Server, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
     defer conn.deinit();
-    for ([_]@FieldType(conn_mod.Connection, "crypto_retx_initial_off"){ 0, 5 }) |offset| {
-        try conn.retainFlight(.Initial, offset, "hello");
-        try conn.retainFlight(.Handshake, offset, "finished");
-    }
-    var none = testing.failing_allocator;
-    conn.allocator = &none;
-    try testing.expectError(error.OutOfMemory, conn.retainFlight(.Initial, 10, "other"));
-    try testing.expectError(error.OutOfMemory, conn.retainFlight(.Handshake, 13, "other"));
-    conn.allocator = &alloc;
-    try testing.expectEqualStrings("hello", conn.crypto_retx_initial.?);
+    // A HelloRetryRequest, then ServerHello.
+    const first = try alloc.dupe(u8, "retry");
+    const second = try alloc.dupe(u8, "server hello");
+    // Allocates nothing, but still frees.
+    var none = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var none_alloc = none.allocator();
+    conn.allocator = &none_alloc;
+    defer conn.allocator = &alloc;
+    conn.adoptFlight(.Initial, first);
+    try testing.expectEqual(@as(u64, 5), conn.crypto_tx_off_initial);
+    conn.adoptFlight(.Initial, second);
     try testing.expectEqual(@as(u64, 5), conn.crypto_retx_initial_off);
-    try testing.expectEqualStrings("finished", conn.crypto_retx_handshake.?);
-    try testing.expectEqual(@as(u64, 5), conn.crypto_retx_handshake_off);
+    try testing.expectEqual(@as(u64, 17), conn.crypto_tx_off_initial);
+    try testing.expect(conn.hasUnsentFlight());
+
+    conn.allocator = &alloc;
+    const head = conn.unsentCrypto(.Initial, 0, 6).?;
+    try testing.expectEqual(@as(u64, 5), head.offset);
+    try testing.expectEqualStrings("server", head.data);
+    conn.noteCryptoSent(.Initial, 0, 5, 6);
+    try testing.expectEqualStrings(" hello", conn.unsentCrypto(.Initial, 0, 100).?.data);
+    conn.noteCryptoSent(.Initial, 1, 11, 6);
+    try testing.expect(conn.unsentCrypto(.Initial, 0, 100) == null);
+    try testing.expect(!conn.hasUnsentFlight());
 }

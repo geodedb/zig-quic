@@ -178,18 +178,40 @@ pub fn bind(comptime Connection: type) type {
             self.crypto_recovery = .{};
         }
 
-        /// Keep a copy of `data`, which begins at `offset`, as the flight of
-        /// `space`. Without memory the previous flight stays valid.
-        pub fn retainFlight(self: *Connection, space: Space, offset: u64, data: []const u8) error{OutOfMemory}!void {
-            const copy = try self.allocator.dupe(u8, data);
-            const kept, const start = switch (space) {
-                .Initial => .{ &self.crypto_retx_initial, &self.crypto_retx_initial_off },
-                .Handshake => .{ &self.crypto_retx_handshake, &self.crypto_retx_handshake_off },
+        /// Make `data`, which TLS has just handed out, the flight of `space`
+        /// and the next bytes of its CRYPTO stream. Takes ownership and cannot
+        /// fail: TLS does not hand the bytes out a second time. Until a packet
+        /// that carries them is recorded, they count as unsent.
+        pub fn adoptFlight(self: *Connection, space: Space, data: []u8) void {
+            if (data.len == 0) return self.allocator.free(data);
+            const kept, const start, const next = switch (space) {
+                .Initial => .{ &self.crypto_retx_initial, &self.crypto_retx_initial_off, &self.crypto_tx_off_initial },
+                .Handshake => .{ &self.crypto_retx_handshake, &self.crypto_retx_handshake_off, &self.crypto_tx_off_handshake },
                 .Application => unreachable,
             };
             if (kept.*) |old| self.allocator.free(old);
-            kept.* = copy;
-            start.* = offset;
+            kept.* = data;
+            start.* = next.*;
+            next.* += data.len;
+        }
+
+        pub const Unsent = struct { offset: u64, data: []const u8 };
+
+        /// The first bytes of the flight at or after `from`, `max` at most,
+        /// that are neither acknowledged nor in a recorded packet.
+        pub fn unsentCrypto(self: *const Connection, space: Space, from: u64, max: usize) ?Unsent {
+            const all = flight(self, space);
+            const known = if (space == .Initial) &self.crypto_recovery.initial else &self.crypto_recovery.handshake;
+            const range = known.nextMissing(.{ .start = @max(from, all.range.start), .end = all.range.end }, true) orelse return null;
+            const at: usize = @intCast(range.start - all.range.start);
+            return .{ .offset = range.start, .data = all.data[at..][0..@min(max, @as(usize, @intCast(range.end - range.start)))] };
+        }
+
+        /// Whether a part of the server's flight still has to go out.
+        pub fn hasUnsentFlight(self: *const Connection) bool {
+            return (!self.initial_keys_dropped and
+                (self.pending_initial_packet != null or unsentCrypto(self, .Initial, 0, 1) != null)) or
+                unsentCrypto(self, .Handshake, 0, 1) != null;
         }
 
         /// Handle an ACK in the Initial or Handshake space. `lost`: recovery

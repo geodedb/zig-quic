@@ -104,29 +104,48 @@ fn sendDatagramFull(ctx: *HandshakeContext, data: []const u8) !void {
     }
 }
 
-/// Send `data` unless the anti-amplification limit forbids it now. Returns
-/// whether it was sent; if not, `resumeBlockedFlight` sends the data later.
-fn sendWithinLimit(ctx: *HandshakeContext, data: []const u8) !bool {
-    sendDatagramFull(ctx, data) catch |err| {
-        if (err == error.AmplificationLimited) return false;
-        return err;
+/// Send what is still missing of the server's flight, or a PING when nothing
+/// is. A flush stops at the first datagram that does not go out, and the next
+/// flush begins with it. After error.AmplificationLimited that is when the
+/// client's next datagram arrives (`resumeBlockedFlight`). After a failure that
+/// may pass it is the next poll: `pending_hs_send` is set, and the caller puts
+/// the connection in the endpoint's retry set. Caller holds
+/// endpoint_rx_serial_mu.
+pub fn flushServerFlight(ctx: *HandshakeContext) void {
+    const conn = ctx.conn;
+    // The client has the whole flight. pending_hs_send now stands for
+    // HANDSHAKE_DONE, see Endpoint.retryHandshakeCompletion.
+    if (conn.peer_finished_verified) return;
+    conn.pending_hs_send = false;
+    sendServerFlight(ctx) catch |err| {
+        if (err == error.AmplificationLimited) return;
+        // 2026-04-30: NoHandshakeKeys is a transient race, not a fatal error.
+        // The `onSecretAvailable` callback that installs `conn.hs_tx_keys` may
+        // not have fired yet on this tick. Under concurrent fan-out this left
+        // connections behind until the QUIC idle timeout expired.
+        if (err == error.NoHandshakeKeys or conn_mod.Connection.isRetryableSendError(err)) {
+            conn.pending_hs_send = true;
+            logger.debugPrint("server flight deferred: {s} (conn={*})\n", .{ @errorName(err), conn });
+            return;
+        }
+        // It would fail the same way every time.
+        conn.last_handshake_error = err;
+        logger.err("server flight not sent: {s}", .{@errorName(err)});
     };
-    return true;
+}
+
+fn sendServerFlight(ctx: *HandshakeContext) !void {
+    // ServerHello must be sent in Initial packet (RFC 9001 §4.1.1)
+    if (!ctx.conn.initial_keys_dropped) try sendServerHello(ctx);
+    // RFC 9001 §4.1: "A server sends the first Handshake packet as soon as it has Handshake keys"
+    try sendHandshakePackets(ctx);
 }
 
 /// Send what the anti-amplification limit held back, as far as the bytes
 /// received since then allow. Caller holds endpoint_rx_serial_mu.
 pub fn resumeBlockedFlight(ctx: *HandshakeContext) void {
-    const conn = ctx.conn;
-    if (!conn.amplification_blocked.swap(false, .acq_rel)) return;
-    if (conn.pending_initial_packet != null or conn.pending_hs_messages != null) {
-        sendHandshakePackets(ctx) catch |err| if (err != error.NoHandshakeKeys) {
-            conn.last_handshake_error = err;
-            logger.err("blocked handshake flight not sent: {s}", .{@errorName(err)});
-        };
-    }
-    conn.resendLostCrypto(.Initial);
-    conn.resendLostCrypto(.Handshake);
+    if (!ctx.conn.amplification_blocked.swap(false, .acq_rel)) return;
+    if (ctx.conn.hasUnsentFlight()) flushServerFlight(ctx);
 }
 
 /// End a connection that failed during the handshake: tell the peer `code` in
@@ -726,11 +745,7 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
     // Check if we have Initial TX keys
     const initial_tx_keys = conn.initial_tx_keys orelse return error.NoInitialKeys;
 
-    const PolledCrypto = struct {
-        initial: []u8,
-        handshake: ?[]u8,
-    };
-    const polled = blk: {
+    {
         conn.tls_context_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer conn.tls_context_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
@@ -738,64 +753,41 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
         defer clearCurrentConnection();
 
         // Poll TLS Context for ServerHello at Initial level.
-        const initial_data = conn.pollTlsCrypto(ctx.allocator.*, .Initial) catch {
-            // No ServerHello available yet.
+        // What it hands out is kept before anything is sent.
+        if (conn.pollTlsCrypto(ctx.allocator.*, .Initial)) |initial_data| {
+            logger.debugPrint("sendServerHello: Context provided {} bytes at Initial level\n", .{initial_data.len});
+            conn.adoptFlight(.Initial, initial_data);
+
+            // Also poll Handshake level for Certificate+Finished messages.
+            if (conn.pollTlsCrypto(ctx.allocator.*, .Handshake)) |handshake_data| {
+                logger.debugPrint("sendServerHello: Context provided {} bytes at Handshake level\n", .{handshake_data.len});
+                conn.adoptFlight(.Handshake, handshake_data);
+            } else |err| {
+                // It's okay if no Handshake data is available yet.
+                logger.debugPrint("sendServerHello: No Handshake CRYPTO data (error: {})\n", .{err});
+            }
+        } else |_| {
+            // No ServerHello available yet, or it was handed out before.
             logger.debugPrint("sendServerHello: Context has no Initial CRYPTO data\n", .{});
-            return;
-        };
-
-        // Also poll Handshake level for Certificate+Finished messages.
-        const handshake_data = conn.pollTlsCrypto(ctx.allocator.*, .Handshake) catch |err| hs_blk: {
-            // It's okay if no Handshake data is available yet.
-            logger.debugPrint("sendServerHello: No Handshake CRYPTO data (error: {})\n", .{err});
-            break :hs_blk null;
-        };
-
-        break :blk PolledCrypto{
-            .initial = initial_data,
-            .handshake = handshake_data,
-        };
-    };
-    const sh_data = polled.initial;
-    defer ctx.allocator.free(sh_data);
-
-    logger.debugPrint("sendServerHello: Context provided {} bytes at Initial level\n", .{sh_data.len});
-
-    // These are stored in pending_hs_messages for sendHandshakePackets to send later.
-    if (polled.handshake) |hs_msgs| {
-        defer ctx.allocator.free(hs_msgs);
-        logger.debugPrint("sendServerHello: Context provided {} bytes at Handshake level\n", .{hs_msgs.len});
-
-        // Allocate first: after a failure the old buffer must stay valid.
-        const hs_buf = ctx.allocator.dupe(u8, hs_msgs) catch return error.AllocFailed;
-        if (conn.pending_hs_messages) |old_buf| ctx.allocator.free(old_buf);
-        conn.pending_hs_messages = hs_buf;
+        }
     }
-
-    // Context API already separated messages by encryption level
-    const serverhello_data = sh_data;
-    logger.debugPrint("sendServerHello: Context separated messages - ServerHello={} bytes\n", .{serverhello_data.len});
+    // It holds the last part of ServerHello, so all others have been sent.
+    if (conn.pending_initial_packet != null) return;
 
     // Fragment ServerHello CRYPTO data across multiple Initial packets if needed
     const max_crypto_per_packet: usize = 1100; // ~1200 MTU - headers - overhead
-    var crypto_offset: usize = 0;
-    const base_off = conn.crypto_tx_off_initial;
-    const serverhello_len = serverhello_data.len;
-
-    // Keep the flight before sending it: whatever does not go out counts as
-    // missing and is sent later (ServerHello only, not Handshake messages).
-    conn.retainFlight(.Initial, base_off, serverhello_data) catch return error.AllocFailed;
-    conn.crypto_tx_off_initial += serverhello_len;
 
     // Check if we should coalesce with Handshake packet
     // RFC 9000 §12.2: Initial and Handshake packets MUST be coalesced when possible
     // We will send a Handshake packet if we have keys (even if just a PING for coalescing)
     const will_send_handshake = conn.hs_tx_keys != null;
 
-    while (crypto_offset < serverhello_len) {
-        const chunk_size = @min(max_crypto_per_packet, serverhello_len - crypto_offset);
-        const chunk = serverhello_data[crypto_offset .. crypto_offset + chunk_size];
-        const is_last_chunk = (crypto_offset + chunk_size >= serverhello_len);
+    var from: u64 = 0;
+    while (conn.unsentCrypto(.Initial, from, max_crypto_per_packet)) |unsent| {
+        const chunk = unsent.data;
+        const crypto_frame_offset = unsent.offset;
+        from = crypto_frame_offset + chunk.len;
+        const is_last_chunk = conn.unsentCrypto(.Initial, from, 1) == null;
 
         // #163: assemble frames into a stack buffer; no per-call ArrayList growth.
         // 2048 is safely above the RFC 9000 §14.1 1200-byte Initial floor + CRYPTO chunk.
@@ -804,7 +796,6 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
         const fw = fbs.writer();
 
         // Add CRYPTO frame
-        const crypto_frame_offset = base_off + crypto_offset;
         _ = (frame.Frame{ .crypto = .{ .offset = crypto_frame_offset, .data = chunk } }).write(fw) catch 0;
 
         // Use peer's SCID as DCID for Initial response
@@ -821,7 +812,7 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
             2, // PN length
             fbs.getWritten(),
             initial_tx_keys,
-        ) catch return error.PacketEncodeFailed;
+        ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PacketEncodeFailed;
 
         // RFC 9000 §14.1: UDP datagrams carrying ack-eliciting Initial packets
         // MUST be at least 1200 bytes. We satisfy that on the *datagram* level,
@@ -852,33 +843,26 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
                 2, // PN length
                 fbs.getWritten(),
                 initial_tx_keys,
-            ) catch return error.PacketEncodeFailed;
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PacketEncodeFailed;
         }
 
-        defer ctx.allocator.free(pkt);
-
         // If this is the last Initial packet and we have Handshake keys, buffer it for coalescing
-        if (is_last_chunk and will_send_handshake) {
-            // Store Initial packet for coalescing
-            const initial_copy = ctx.allocator.dupe(u8, pkt) catch return error.AllocFailed;
-            if (conn.pending_initial_packet) |old_pkt| ctx.allocator.free(old_pkt);
-            conn.pending_initial_packet = initial_copy;
-            conn.crypto_recovery.pending_initial = .{ .start = crypto_frame_offset, .end = crypto_frame_offset + chunk.len };
+        if (will_coalesce_now) {
+            conn.pending_initial_packet = pkt;
+            conn.crypto_recovery.pending_initial = .{ .start = crypto_frame_offset, .end = from };
             logger.debugPrint("sendServerHello: Buffered Initial packet ({} bytes) for coalescing\n", .{pkt.len});
         } else {
             // Send Initial packet immediately (not the last one or no Handshake to coalesce)
-            if (try sendWithinLimit(ctx, pkt)) {
-                conn.noteCryptoSent(.Initial, conn.pn_initial_tx, crypto_frame_offset, chunk.len);
-                conn.onPacketSent(.Initial, conn.pn_initial_tx, pkt.len, true);
-                conn.pn_initial_tx +%= 1;
-            }
+            defer ctx.allocator.free(pkt);
+            try sendDatagramFull(ctx, pkt);
+            conn.noteCryptoSent(.Initial, conn.pn_initial_tx, crypto_frame_offset, chunk.len);
+            conn.onPacketSent(.Initial, conn.pn_initial_tx, pkt.len, true);
+            conn.pn_initial_tx +%= 1;
         }
-
-        crypto_offset += chunk_size;
     }
 
     // Mark ServerHello as sent
-    conn.server_hello_sent = true;
+    if (conn.crypto_tx_off_initial > 0) conn.server_hello_sent = true;
 }
 
 /// Send a Handshake packet with just a PING frame (no CRYPTO data).
@@ -963,7 +947,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
         logger.debugPrint("sendHandshakePing: Sending coalesced packet (Initial {} + Handshake {} = {} bytes)\n", .{ initial_pkt.len, hs_pkt.len, coalesced_len });
 
         // Send the coalesced packet
-        if (!try sendWithinLimit(ctx, coalesced_buf[0..coalesced_len])) return;
+        try sendDatagramFull(ctx, coalesced_buf[0..coalesced_len]);
         conn.notePendingInitialSent(conn.pn_initial_tx);
         conn.onPacketSent(.Initial, conn.pn_initial_tx, initial_pkt.len, true);
         conn.pn_initial_tx +%= 1;
@@ -972,7 +956,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
     } else {
         // No Initial packet to coalesce, send Handshake packet alone
         logger.debugPrint("sendHandshakePing: No pending Initial packet, sending Handshake alone\n", .{});
-        if (!try sendWithinLimit(ctx, hs_pkt)) return;
+        try sendDatagramFull(ctx, hs_pkt);
     }
 
     conn.onPacketSent(.Handshake, conn.pn_handshake_tx, hs_pkt.len, true);
@@ -1003,8 +987,8 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
 
     // Server: If handshake flight not yet enqueued, queue it now
     // This generates EncryptedExtensions, Certificate, CertificateVerify, Finished
-    // Get pending Handshake messages stored by sendServerHello
-    // If there are no pending messages, try popping new data from TLS Context
+    // If nothing that sendServerHello kept is unsent, try popping new data
+    // from TLS Context
     //
     // 2026-04-28: poll TLS for Handshake-level CRYPTO data BEFORE checking
     // hs_tx_keys.  Reason: pollCrypto(.Handshake) advances the TLS state
@@ -1019,16 +1003,8 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
     // later.  Symptom: 12 of 16 client connections never reach the accept
     // queue, msft-graph stalls at flushed=281, and proto_reader sees only
     // c=4 active connections.
-    var pending_data: []const u8 = undefined;
-    var owns_buffer = false;
-    var pending_is_connection_owned = false;
-
-    if (conn.pending_hs_messages) |buffered| {
-        logger.debugPrint("sendHandshakePackets: Using {} bytes of pending messages\n", .{buffered.len});
-        pending_data = buffered;
-        pending_is_connection_owned = true;
-    } else {
-        logger.debugPrint("sendHandshakePackets: No pending messages, checking TLS Context for new data\n", .{});
+    if (conn.unsentCrypto(.Handshake, 0, 1) == null) {
+        logger.debugPrint("sendHandshakePackets: No unsent messages, checking TLS Context for new data\n", .{});
 
         // Poll TLS Context for Handshake-level CRYPTO data.  This call also
         // drives the TLS state machine, which fires onSecretAvailable
@@ -1050,8 +1026,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
 
         if (hs_data) |data| {
             logger.debugPrint("sendHandshakePackets: Context provided {} bytes at Handshake level\n", .{data.len});
-            pending_data = data;
-            owns_buffer = true; // Context allocates with allocator, we must free
+            conn.adoptFlight(.Handshake, data);
         } else {
             // No CRYPTO data from Context.  Re-check whether Handshake TX
             // keys are now installed (they may have been derived by the
@@ -1082,68 +1057,20 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
     };
     logger.debugPrint("sendHandshakePackets: Have Handshake TX keys\n", .{});
 
-    defer if (owns_buffer) {
-        ctx.allocator.free(pending_data);
-    };
-
-    const n = pending_data.len;
-    if (conn.role == .Server) {
-        var h = std.hash.Wyhash.init(0); // fips-exempt: non-security — Wyhash pending-data fingerprint, not a FIPS algorithm.
-        h.update(pending_data);
-        const hash = h.final();
-        logger.debugPrint("sendHandshakePackets: Handshake payload hash=0x{X:0>16}\n", .{hash});
-
-        var cursor = pending_data;
-        var idx: usize = 0;
-        while (true) {
-            const parsed = tls13.parseHandshakeOne(cursor) catch |err| {
-                logger.debugPrint("sendHandshakePackets: Failed to parse handshake message {}: {}\n", .{ idx, err });
-                break;
-            };
-            if (parsed) |hs_msg| {
-                logger.debugPrint("sendHandshakePackets: HS[{d}] type={s} len={} remaining={}\n", .{
-                    idx,
-                    @tagName(hs_msg.typ),
-                    hs_msg.body.len,
-                    cursor.len,
-                });
-                cursor = cursor[hs_msg.n..];
-                idx += 1;
-                if (cursor.len == 0) break;
-            } else {
-                logger.debugPrint("sendHandshakePackets: HS parse incomplete at idx {} remaining={}\n", .{ idx, cursor.len });
-                break;
-            }
-        }
-    }
-    logger.debugPrint("sendHandshakePackets: Sending {} bytes of CRYPTO data\n", .{n});
-    if (n == 0) {
-        return;
-    }
-
-    if (!pending_is_connection_owned) {
-        if (conn.pending_hs_messages) |old_buf| ctx.allocator.free(old_buf);
-        const buffered = ctx.allocator.alloc(u8, n) catch return error.AllocFailed;
-        @memcpy(buffered[0..n], pending_data[0..n]);
-        conn.pending_hs_messages = buffered;
-    }
-
     // Fragment CRYPTO data across multiple Handshake packets if needed
     const max_crypto_per_packet: usize = 1100;
-    var crypto_offset: usize = 0;
-    const base_off = conn.crypto_tx_off_handshake;
-
     var first_packet = true;
-    while (crypto_offset < n) {
-        const chunk_size = @min(max_crypto_per_packet, n - crypto_offset);
-        const chunk = pending_data[crypto_offset .. crypto_offset + chunk_size];
+    var from: u64 = 0;
+    while (conn.unsentCrypto(.Handshake, from, max_crypto_per_packet)) |unsent| {
+        const chunk = unsent.data;
+        const crypto_frame_offset = unsent.offset;
+        from = crypto_frame_offset + chunk.len;
 
         var frames_buf: [4096]u8 = undefined;
         var frames_stream = @import("compat").fixedBufWriter(&frames_buf);
         const w = frames_stream.writer();
 
         // Add CRYPTO frame
-        const crypto_frame_offset = base_off + crypto_offset;
         _ = (frame.Frame{ .crypto = .{ .offset = crypto_frame_offset, .data = chunk } }).write(w) catch 0;
 
         // RFC 9000 §14.1 + §12.2: when this Handshake packet is the FIRST in a
@@ -1221,7 +1148,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
             2, // PN length
             frames_data,
             hs_tx_keys,
-        ) catch return error.PacketEncodeFailed;
+        ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PacketEncodeFailed;
 
         defer ctx.allocator.free(pkt);
 
@@ -1245,8 +1172,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
             logger.debugPrint("sendHandshakePackets: Sending coalesced packet (Initial {} + Handshake {} = {} bytes)\n", .{ initial_pkt.len, pkt.len, coalesced_len });
 
             // Send the coalesced packet
-            // Both flights stay pending while the limit holds this back.
-            if (!try sendWithinLimit(ctx, coalesced_buf[0..coalesced_len])) return;
+            try sendDatagramFull(ctx, coalesced_buf[0..coalesced_len]);
             conn.notePendingInitialSent(conn.pn_initial_tx);
             conn.onPacketSent(.Initial, conn.pn_initial_tx, initial_pkt.len, true);
             conn.pn_initial_tx +%= 1;
@@ -1254,9 +1180,8 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
             conn.pending_initial_packet = null;
             logger.debugPrint("sendHandshakePackets: send_fn returned {} bytes sent\n", .{coalesced_len});
         } else {
-            // Send Handshake packet alone (not first or no Initial to coalesce).
-            // The rest of the flight is kept below and counts as missing.
-            if (!try sendWithinLimit(ctx, pkt)) break;
+            // Send Handshake packet alone (not first or no Initial to coalesce)
+            try sendDatagramFull(ctx, pkt);
         }
 
         conn.noteCryptoSent(.Handshake, conn.pn_handshake_tx, crypto_frame_offset, chunk.len);
@@ -1264,17 +1189,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
         conn.pn_handshake_tx +%= 1;
         conn.handshake_packet_sent = true; // Mark that we've sent at least one Handshake packet
 
-        crypto_offset += chunk_size;
         first_packet = false;
-    }
-
-    // Save retransmit buffer
-    conn.retainFlight(.Handshake, base_off, pending_data) catch return error.AllocFailed;
-    conn.crypto_tx_off_handshake += n;
-
-    if (conn.pending_hs_messages) |buffered| {
-        ctx.allocator.free(buffered);
-        conn.pending_hs_messages = null;
     }
 }
 
@@ -1337,7 +1252,7 @@ pub fn sendHandshakeDone(ctx: *HandshakeContext) !void {
         frames_data,
         app_tx_keys,
         conn.tx_key_phase,
-    ) catch return error.PacketEncodeFailed;
+    ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PacketEncodeFailed;
 
     const pkt = packet_storage[0..pkt_len];
     try sendDatagramFull(ctx, pkt);
