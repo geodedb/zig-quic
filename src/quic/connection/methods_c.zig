@@ -28,7 +28,6 @@ pub fn bind(comptime Connection: type) type {
                 const sid = e.key_ptr.*;
                 if (e.value_ptr.emptyEndPending()) {
                     // As with accept: report the end once.
-                    e.value_ptr.queued = false;
                     self.unqueueIncomingStream(sid);
                     self.maybeRetireStream(sid);
                     return .{ .id = sid, .n = 0 };
@@ -346,8 +345,9 @@ pub fn bind(comptime Connection: type) type {
 
         /// Take a stream whose state goes away out of the accept queue.
         pub fn unqueueIncomingStream(self: *Connection, stream_id: u64) void {
+            if (self.streams_rx.getPtr(stream_id)) |rx| rx.queued = false;
             const i = std.mem.indexOfScalar(u64, self.incoming_stream_queue.items, stream_id) orelse return;
-            _ = self.incoming_stream_queue.swapRemove(i);
+            _ = self.incoming_stream_queue.orderedRemove(i);
         }
 
         // RFC-9000 2.1.  Stream Types and Identifiers
@@ -399,6 +399,9 @@ pub fn bind(comptime Connection: type) type {
         /// stream again when data arrived on it after the last time.
         /// A stream that ended without data is returned too, once; reading it
         /// reports the end.
+        ///
+        /// Read a returned stream until WouldBlock or its end. Neither data
+        /// that was already there nor a FIN after the data returns it again.
         /// GAP-0200: Thread-safe - acquires connection mutex
         pub fn acceptStream(self: *Connection) !u64 {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -426,10 +429,11 @@ pub fn bind(comptime Connection: type) type {
             }
 
             // Remove and return a stream from the queue.
-            // Uses swapRemove for O(1) dequeue — stream acceptance order is not guaranteed.
+            // In order, or a stream could wait behind newer ones for good; the
+            // queue is no longer than the stream limit allows.
             // A stream leaves the queue when its state is released, so a
             // queued one has receive state.
-            const stream_id = self.incoming_stream_queue.swapRemove(0);
+            const stream_id = self.incoming_stream_queue.orderedRemove(0);
             if (self.streams_rx.getPtr(stream_id)) |rx| rx.queued = false;
 
             // Also ensure TX state for bidirectional streams

@@ -141,6 +141,77 @@ test "frames for a stream above the advertised limit are STREAM_LIMIT_ERROR" {
     }
 }
 
+fn raiseUniLimit(c: *Connection) anyerror!void {
+    c.local_max_streams_uni += 5;
+    c.last_sent_max_streams_uni = c.local_max_streams_uni;
+}
+
+fn raiseBidiLimit(c: *Connection) anyerror!void {
+    c.local_max_streams_bidi += 5;
+    c.last_sent_max_streams_bidi = c.local_max_streams_bidi;
+}
+
+test "each stream type has its own limit" {
+    try skipUnsupported();
+    for ([_]FrameKind{ .stream, .reset, .blocked }) |kind| {
+        try expectRefused(kind, (stream_limit << 2) | 2, stream_limit_error, true, raiseBidiLimit);
+        try expectRefused(kind, stream_limit << 2, stream_limit_error, true, raiseUniLimit);
+    }
+}
+
+test "MAX_STREAM_DATA for a stream we only receive on is STREAM_STATE_ERROR" {
+    try skipUnsupported();
+    try expectRefused(.max_data, 2, stream_state_error, true, null);
+}
+
+test "streams are accepted in the order in which they became readable" {
+    try skipUnsupported();
+    var pair: Pair = undefined;
+    try startPair(&pair);
+    defer pair.stop();
+    const server = pair.accepted.?;
+    for (0..3) |_| _ = try sendOne(&pair);
+    // A new stream for each accept must not hold up the ones that wait.
+    for (0..20) |i| {
+        try testing.expectEqual(@as(u64, i << 2), try server.acceptStream());
+        _ = try sendOne(&pair);
+    }
+    // Nor may a stream that leaves the queue change the order.
+    teardown(server, 21 << 2);
+    try testing.expectEqual(@as(u64, 20 << 2), try server.acceptStream());
+    try testing.expectEqual(@as(u64, 22 << 2), try server.acceptStream());
+}
+
+fn sendOne(pair: *Pair) !u64 {
+    const id = try pair.conn.openStream(true);
+    try deliver(pair, pair.conn, pair.accepted.?, &.{stream(id, 0, "x", false)});
+    return id;
+}
+
+test "a stream torn down before the peer opened it does not come back" {
+    try skipUnsupported();
+    for ([_]u64{ 0, 4 }) |id| {
+        errdefer std.debug.print("stream {d}\n", .{id});
+        var pair: Pair = undefined;
+        try startPair(&pair);
+        defer pair.stop();
+        const server = pair.accepted.?;
+        // The client would refuse what the server sends on this stream.
+        var gate = LostPackets{};
+        gate.install(server);
+        _ = try server.writeStream(id, "x", false);
+        teardown(server, id);
+        pair.conn.opened_bidi = 2;
+        try deliver(&pair, pair.conn, server, &.{stream(id, 0, "abc", false)});
+        try testing.expect(!hasState(server, id));
+        try testing.expect(!server.hasIncomingStreams());
+        try testing.expectEqual(@as(u64, 3), server.conn_consumed_total);
+        try deliver(&pair, pair.conn, server, &.{stream(id, 3, "", true)});
+        try testing.expectEqual(@as(usize, 0), server.aborted_recv.count());
+        try testing.expectEqual(stream_limit + 1, server.local_max_streams_bidi);
+    }
+}
+
 test "a packet full of refused frames causes one close" {
     try skipUnsupported();
     var pair: Pair = undefined;

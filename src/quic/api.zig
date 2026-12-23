@@ -391,6 +391,10 @@ pub fn popWritableStream(conn: *Connection) ?QuicStreamId {
 ///
 /// RFC 9000 §2.1 permits endpoints to create bidirectional and unidirectional
 /// streams. The boolean mirrors the transport parameter `initial_max_streams_*`.
+///
+/// `error.OutOfStreams`: the peer's stream limit is reached, or the peer has
+/// not ended 1024 bidirectional streams that we tore down. Only the first
+/// changes with MAX_STREAMS.
 pub fn openStream(conn: *Connection, bidirectional: bool) !QuicStreamId {
     return conn.openStream(bidirectional);
 }

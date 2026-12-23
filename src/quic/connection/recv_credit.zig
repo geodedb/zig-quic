@@ -38,7 +38,7 @@ const blocked_answer_interval_ns = 10 * std.time.ns_per_ms;
 
 /// Streams that we opened and tore down while the peer has not ended its side.
 /// The peer decides how long they stay in `aborted_recv`, so opening another
-/// one fails at this number (24 KiB of entries, more than the streams that a
+/// one fails at this number (a table of about 50 KiB, for more streams than a
 /// peer allows at once by default). Streams of the peer need no such number:
 /// they keep their slot of the stream limit.
 pub const max_aborted_local_streams: usize = 1024;
@@ -127,9 +127,12 @@ pub fn bind(comptime Connection: type) type {
                 const receives = self.isPeerInitiatedStream(id) or (id & 0x2) == 0;
                 if (!receives or !self.stream_txs_init or !self.stream_txs.contains(id)) return false;
             }
-            self.aborted_recv.put(self.allocator.*, id, entry) catch |err| {
+            const slot = self.aborted_recv.getOrPut(self.allocator.*, id) catch |err| {
                 logger.err("aborted_recv.put failed for stream {d}, its later data will not be credited: {s}", .{ id, @errorName(err) });
+                return true;
             };
+            if (!slot.found_existing and !self.isPeerInitiatedStream(id)) self.aborted_local += 1;
+            slot.value_ptr.* = entry;
             return true;
         }
 
@@ -149,17 +152,14 @@ pub fn bind(comptime Connection: type) type {
             }
             if (final) {
                 _ = self.aborted_recv.remove(id);
+                if (!self.isPeerInitiatedStream(id)) self.aborted_local -= 1;
                 self.returnStreamSlot(id);
             }
         }
 
         /// Whether `max_aborted_local_streams` is reached.
         pub fn tooManyAbortedStreams(self: *const Connection) bool {
-            if (self.aborted_recv.count() < max_aborted_local_streams) return false;
-            var local: usize = 0;
-            var it = self.aborted_recv.keyIterator();
-            while (it.next()) |id| local += @intFromBool(!self.isPeerInitiatedStream(id.*));
-            return local >= max_aborted_local_streams;
+            return self.aborted_local >= max_aborted_local_streams;
         }
     };
 }

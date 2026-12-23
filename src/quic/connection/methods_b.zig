@@ -635,6 +635,12 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// openStream for callers that hold Connection.mu.
+        ///
+        /// OutOfStreams means one of two things. Usually the peer's stream
+        /// limit is reached, and MAX_STREAMS makes room. A bidirectional
+        /// stream is also refused while the peer has not ended
+        /// `max_aborted_local_streams` streams that we tore down; MAX_STREAMS
+        /// does not help then, and no STREAMS_BLOCKED is sent.
         pub fn openStreamUnlocked(self: *Connection, bidi: bool) !u64 {
             if (bidi) {
                 if (self.opened_bidi >= self.peer_max_streams_bidi) {
@@ -1383,6 +1389,12 @@ pub fn bind(comptime Connection: type) type {
         /// so an AEAD nonce, could be used twice.
         pub fn teardownStream(self: *Connection, stream_id: u64) void {
             if (self.hasStreamState(stream_id)) {
+                // A write can create state for a stream that the peer has not
+                // opened. It counts as opened now, or a later frame of the
+                // peer would bring the stream back.
+                if (self.admitStream(stream_id)) |_| {} else |err| {
+                    logger.err("stream {d} is not recorded as opened: {s}", .{ stream_id, @errorName(err) });
+                }
                 const end = stream_end_mod.StreamEnd{
                     .id = stream_id,
                     .final_size = self.unendedSendSize(stream_id),

@@ -870,6 +870,8 @@ pub const Connection = struct {
     conn_consumed_total: u64 = 0,
     /// Torn down streams on which the peer may still send.
     aborted_recv: std.AutoHashMapUnmanaged(u64, recv_credit_mod.AbortedRecv) = .empty,
+    /// How many of them we opened.
+    aborted_local: usize = 0,
     /// Out-of-order segments of all streams (connection/segment_limit.zig).
     buffered_segments: usize = 0,
     /// Packets dropped because they would have added too many.
@@ -1473,6 +1475,7 @@ pub const Connection = struct {
         self.conn_recv_highest_total = 0;
         self.conn_consumed_total = 0;
         self.aborted_recv = .empty;
+        self.aborted_local = 0;
         self.pending_stream_ends = .empty;
         self.buffered_segments = 0;
         self.segment_refusals = 0;
