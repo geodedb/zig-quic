@@ -890,7 +890,7 @@ test "a server drops long header packets for no connection before it takes the e
     const initial = 0xc0;
     const handshake = 0xe0;
     const retry = 0xf0;
-    // Its connection ID is unknown, so it would search the table.
+    // The rest of the datagram is dropped too.
     const short_header = [_]u8{0x40} ++ [_]u8{0x55} ** 40;
     for ([_]Stray{
         .{ .first_byte = initial, .per_packet = 10 },
