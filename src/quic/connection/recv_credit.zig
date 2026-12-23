@@ -7,8 +7,9 @@
 //! every stream, so retransmitted data counts once. `conn_consumed_total`
 //! counts the part that needs no buffer any more, because the application
 //! read it or the stream was reset or torn down. The limit is the consumed
-//! part plus the window, so at most a window is ever buffered. What the peer
-//! asks for with DATA_BLOCKED does not matter.
+//! part plus the window, so at most a window is ever buffered: a stream holds
+//! each byte once (StreamRx.insert). What the peer asks for with DATA_BLOCKED
+//! does not matter.
 //!
 //! Every byte the peer counts has to come back, or its credit shrinks until
 //! the connection stalls. `StreamRx.conn_credited` holds what a stream
@@ -86,6 +87,8 @@ pub fn bind(comptime Connection: type) type {
                 logger.err("MAX_DATA frame write failed: {s}", .{@errorName(err)});
                 return;
             };
+            // Not sent if no packet was built. One that was built but not sent
+            // counts as lost, and ctrl_retx sends the limit again.
             const pn = self.pn_app_tx;
             self.sendControlFrames(buf[0..w.end]);
             if (self.pn_app_tx != pn) self.last_sent_max_data = self.local_max_data;

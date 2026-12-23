@@ -49,6 +49,11 @@ pub const Segment = struct {
     /// 0 when the allocation is exactly `data`. Free with freeSegment().
     cap: usize = 0,
 
+    /// Offset after the last byte.
+    fn end(self: Segment) u64 {
+        return self.off + self.data.len;
+    }
+
     /// The whole allocation behind `data`.
     pub fn allocation(self: Segment) []u8 {
         return if (self.cap > self.data.len) self.data.ptr[0..self.cap] else self.data;
@@ -58,6 +63,31 @@ pub const Segment = struct {
 /// Free a segment's buffer, including capacity beyond `data.len`.
 pub fn freeSegment(alloc: std.mem.Allocator, seg: Segment) void {
     alloc.free(seg.allocation());
+}
+
+/// Capacity a stream keeps for its next data once the application read what it
+/// had. Enough for a dozen full packets between two reads, so that a steady
+/// transfer does not allocate per read, and small next to a window for each of
+/// a thousand idle streams.
+const idle_inbox_capacity = 16 * 1024;
+
+/// The same for the list of segments: a few holes are common after a loss.
+const idle_segment_capacity = 64;
+
+/// More than four times what is used, and worth giving back.
+fn hasSpare(capacity: usize, used: usize, keep: usize) bool {
+    return capacity > keep and capacity / 4 > used;
+}
+
+/// Shrink `list` to twice its length, but not below `keep`. The capacity falls
+/// a lot each time, so the copies cost no more than filling the list did.
+fn releaseSpare(comptime T: type, list: *std.ArrayList(T), alloc: std.mem.Allocator, keep: usize) void {
+    const used = list.items.len;
+    if (!hasSpare(list.capacity, used, keep)) return;
+    const target = @max(keep, 2 * used);
+    list.items.len = target;
+    list.shrinkAndFree(alloc, target);
+    list.items.len = used;
 }
 
 /// Stream receive state - handles out-of-order delivery and reassembly.
@@ -207,13 +237,13 @@ pub const StreamRx = struct {
     }
 
     /// Buffer a data segment for reassembly, keeping `bufs` sorted by
-    /// offset. Bytes already delivered are dropped and an exact
-    /// retransmission of a buffered segment is ignored. Data that starts
+    /// offset and free of overlaps: every byte is held at most once, so the
+    /// bytes held never exceed the flow control credit the peer used for
+    /// them. Of two copies of a byte the first one stays. Data that starts
     /// where the preceding segment ends is appended to it (SONNY-6649): a
     /// run of contiguous data is one segment however many STREAM frames
-    /// carried it, so the segment count bounds the gaps (holes) in the
-    /// received data, not the frames, and a sender of small frames behind
-    /// one lost packet stays at one segment.
+    /// carried it, so a sender of small frames behind one lost packet stays
+    /// at one segment.
     ///
     /// SONNY-6475: segments used to be appended and the whole list sorted
     /// and walked on every received packet. After one early loss in a large
@@ -232,58 +262,105 @@ pub const StreamRx = struct {
             seg_off = self.recv_off;
         }
         if (bytes.len == 0) return;
-        var at = self.segmentLowerBound(seg_off);
-        // Bytes the preceding segment already holds are not buffered twice
-        // (a retransmission into a coalesced run, SONNY-6649): drop them, and
-        // the rest, if any, starts where that segment ends.
+        const at = self.segmentLowerBound(seg_off);
+        // Drop what the preceding segment holds; the rest, if any, starts
+        // where that segment ends. No other segment starts before that.
         if (at > 0) {
-            const prev = self.bufs.items[at - 1];
-            const prev_end = prev.off + @as(u64, prev.data.len);
+            const prev_end = self.bufs.items[at - 1].end();
             if (prev_end > seg_off) {
                 const covered = prev_end - seg_off;
                 if (covered >= bytes.len) return;
                 bytes = bytes[@intCast(covered)..];
                 seg_off = prev_end;
-                at = self.segmentLowerBound(seg_off);
             }
         }
-        if (at < self.bufs.items.len) {
-            const next = self.bufs.items[at];
-            if (next.off == seg_off and next.data.len >= bytes.len) return;
+        // Segments [at, last) lie within the new data, which takes them in.
+        // A segment that reaches beyond it stays as it is, however large, and
+        // the new data ends where that one starts.
+        const new_end = seg_off + bytes.len;
+        var last = at;
+        while (last < self.bufs.items.len and self.bufs.items[last].end() <= new_end) : (last += 1) {
+            self.reassembly_steps +%= 1;
         }
-        if (at > 0) {
+        if (last < self.bufs.items.len and self.bufs.items[last].off < new_end) {
+            bytes = bytes[0..@intCast(self.bufs.items[last].off - seg_off)];
+        }
+        if (bytes.len == 0) return;
+        // An exact retransmission.
+        if (last == at + 1 and self.bufs.items[at].data.len == bytes.len) return;
+        self.store(alloc.*, seg_off, bytes, at, last);
+    }
+
+    /// Put `bytes` into `bufs` in place of the segments [at, last), which lie
+    /// within them and whose data is kept.
+    fn store(self: *StreamRx, alloc: std.mem.Allocator, off: u64, bytes: []const u8, at: usize, last: usize) void {
+        const inside = self.bufs.items[at..last];
+        if (at > 0 and self.bufs.items[at - 1].end() == off) {
             const prev = &self.bufs.items[at - 1];
-            if (prev.off + @as(u64, prev.data.len) == seg_off) {
-                if (appendToSegment(alloc.*, prev, bytes)) {
-                    self.buffered_bytes += bytes.len;
-                    return;
-                } else |_| {}
-            }
+            if (appendToSegment(alloc, prev, bytes)) {
+                self.takeIn(alloc, prev.data[prev.data.len - bytes.len ..], off, inside);
+                if (inside.len > 0) self.replaceSegments(alloc, at, last, &.{});
+                return;
+            } else |_| {}
         }
         // store a copy of segment
-        const owned = alloc.alloc(u8, bytes.len) catch return;
-        @memcpy(owned, bytes);
-        self.bufs.insert(alloc.*, at, .{ .off = seg_off, .data = owned }) catch {
-            alloc.free(owned);
+        const owned = alloc.dupe(u8, bytes) catch return;
+        const seg = Segment{ .off = off, .data = owned };
+        if (inside.len == 0) {
+            self.bufs.insert(alloc, at, seg) catch {
+                alloc.free(owned);
+                return;
+            };
+            self.buffered_bytes += bytes.len;
             return;
-        };
-        self.buffered_bytes += bytes.len;
+        }
+        self.takeIn(alloc, owned, off, inside);
+        self.replaceSegments(alloc, at, last, &.{seg});
+    }
+
+    fn replaceSegments(self: *StreamRx, alloc: std.mem.Allocator, at: usize, last: usize, by: []const Segment) void {
+        self.bufs.replaceRangeAssumeCapacity(at, last - at, by);
+        releaseSpare(Segment, &self.bufs, alloc, idle_segment_capacity);
+    }
+
+    /// `dst`, the data at `off`, now stands for the segments `inside` as
+    /// well: copy what they hold over it and free them.
+    fn takeIn(self: *StreamRx, alloc: std.mem.Allocator, dst: []u8, off: u64, inside: []const Segment) void {
+        self.buffered_bytes += dst.len;
+        for (inside) |seg| {
+            @memcpy(dst[@intCast(seg.off - off)..][0..seg.data.len], seg.data);
+            self.buffered_bytes -= seg.data.len;
+            freeSegment(alloc, seg);
+        }
     }
 
     /// Append `bytes` to `seg` in place, growing its allocation by at least
     /// its current size (at most 1 MiB at a time), so that a run built from
-    /// many small frames costs amortized O(bytes).
+    /// many small frames costs amortized O(bytes). There is no minimum: with
+    /// one, thousands of tiny segments would allocate far more than they hold.
     fn appendToSegment(alloc: std.mem.Allocator, seg: *Segment, bytes: []const u8) !void {
         const used = seg.data.len;
         const cap = seg.allocation().len;
         if (used + bytes.len > cap) {
-            const step = @max(bytes.len, @min(@max(cap, 1024), 1 << 20));
+            const step = @max(bytes.len, @min(cap, 1 << 20));
             const grown = try alloc.realloc(seg.allocation(), used + step);
             seg.data = grown[0..used];
             seg.cap = grown.len;
         }
         @memcpy(seg.data.ptr[used .. used + bytes.len], bytes);
         seg.data = seg.data.ptr[0 .. used + bytes.len];
+    }
+
+    /// Give back inbox memory after a read. The credit for the data that was
+    /// read returns to the peer, which could otherwise fill one stream after
+    /// another and make each keep its largest buffer.
+    pub fn trimInbox(self: *StreamRx, alloc: std.mem.Allocator) void {
+        const unread = self.available();
+        if (!hasSpare(self.inbox.capacity, unread, idle_inbox_capacity)) return;
+        std.mem.copyForwards(u8, self.inbox.items[0..unread], self.inbox.items[self.inbox_read_off..]);
+        self.inbox.items.len = unread;
+        self.inbox_read_off = 0;
+        releaseSpare(u8, &self.inbox, alloc, idle_inbox_capacity);
     }
 
     /// Try to drain contiguous segments into the inbox. Only the sorted
@@ -311,6 +388,7 @@ pub const StreamRx = struct {
             const items = self.bufs.items;
             std.mem.copyForwards(Segment, items[0 .. items.len - consumed], items[consumed..]);
             self.bufs.items.len -= consumed;
+            releaseSpare(Segment, &self.bufs, alloc.*, idle_segment_capacity);
         }
         self.refreshState();
     }

@@ -3174,6 +3174,12 @@ pub fn build(b: *std.Build) void {
     b.step("test-connection-flow-control", "Verify that receive credit follows the bytes consumed and never stalls a transfer").dependOn(&run_conn_credit.step);
     if (filter == null) test_step.dependOn(&run_conn_credit.step);
 
+    const reassembly_tests = addTst(b, testlog_mod, compat_mod, "tests/test_stream_reassembly.zig", target, optimize);
+    reassembly_tests.root_module.addImport("quic_conn", quic_conn_mod);
+    const run_reassembly = b.addRunArtifact(reassembly_tests);
+    b.step("test-stream-reassembly", "Verify that a stream holds each received byte once, in proportionate memory").dependOn(&run_reassembly.step);
+    if (filter == null) test_step.dependOn(&run_reassembly.step);
+
     const handshake_order_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order.zig", target, optimize);
     handshake_order_tests.root_module.addImport("quic_api", quic_api_mod);
     handshake_order_tests.root_module.addImport("quic_config", quic_config_mod);

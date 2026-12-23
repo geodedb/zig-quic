@@ -13,6 +13,8 @@ const compat = @import("compat");
 const logger = @import("quic_logger");
 const builtin = @import("builtin");
 const api = @import("quic_api");
+/// For defaults that must not differ from those of the endpoint.
+const quic_defaults = api.QuicConfig{ .alpn = &.{} };
 
 /// Zig 0.16.0 compat: milliTimestamp() was removed.
 fn milliTimestamp() i64 {
@@ -167,8 +169,8 @@ pub const QuicTransport = struct {
         // RFC 9000 §4.1 flow control: received data that the application has
         // not read yet, per stream and per connection. The defaults are those
         // of QuicConfig.
-        max_stream_data: u64 = 16 * 1024 * 1024,
-        max_data: u64 = 256 * 1024 * 1024,
+        max_stream_data: u64 = quic_defaults.max_stream_data,
+        max_data: u64 = quic_defaults.max_data,
         /// Path to the TLS certificate file.
         /// Required for secure server operation.
         cert_path: ?[]const u8 = null,

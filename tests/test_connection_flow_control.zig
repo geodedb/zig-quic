@@ -78,6 +78,13 @@ fn writeAll(pair: *Pair, c: *Connection, id: u64, len: usize) !void {
     }
 }
 
+/// teardownStream wants Connection.mu held.
+fn teardown(c: *Connection, id: u64) void {
+    c.lockForEndpoint();
+    defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    c.teardownStream(id);
+}
+
 /// Sees the MAX_DATA frames a connection sends and loses some of them.
 const Tap = struct {
     inner_ctx: *anyopaque,
@@ -280,7 +287,7 @@ test "data for a stream torn down early is counted and returned" {
     const server = pair.accepted.?;
     const id = try pair.conn.openStream(true);
     try sendWithGap(&pair, id);
-    server.teardownStream(id);
+    teardown(server, id);
     try testing.expectEqual(@as(u64, 30), server.conn_consumed_total);
     const steps = [_]struct { f: frame.Frame, total: u64 }{
         .{ .f = stream(id, 10, "0123456789"), .total = 30 },
@@ -317,11 +324,36 @@ test "a stream torn down early still has limits" {
         const server = pair.accepted.?;
         try testing.expectEqual(@as(u64, 0), try pair.conn.openStream(true));
         try sendWithGap(&pair, 0);
-        server.teardownStream(0);
+        teardown(server, 0);
         pair.server.test_capture_enabled = true;
         try deliver(&pair, pair.conn, server, &.{case.f});
         try testing.expect(server.closed);
         try testing.expectEqual(@as(?u64, case.code), try support.sentAppCloseCode(&pair.server, server));
+    }
+}
+
+test "a stream torn down early takes no more writes" {
+    try skipUnsupported();
+    for ([_]bool{ false, true }) |second| {
+        errdefer std.debug.print("second stream: {}\n", .{second});
+        var pair = newPair(4096, 4096);
+        try pair.start();
+        defer pair.stop();
+        try limits.finishHandshake(&pair);
+        const server = pair.accepted.?;
+        var id = try pair.conn.openStream(true);
+        if (second) id = try pair.conn.openStream(true);
+        const data = [_]u8{0x61} ** 100;
+        try deliver(&pair, pair.conn, server, &.{stream(id, 0, &data)});
+        teardown(server, id);
+        // New state would count what the peer sends from offset 0 again.
+        try testing.expectError(error.StreamStopped, server.writeStream(id, "x", false));
+        try testing.expectError(error.StreamStopped, server.closeStream(id, 0));
+        try testing.expectError(error.StreamStopped, server.resetStream(id, 0));
+        try testing.expect(server.isStreamRetired(id));
+        try deliver(&pair, pair.conn, server, &.{stream(id, 100, &data)});
+        try testing.expectEqual(@as(u64, 200), server.conn_recv_highest_total);
+        try testing.expectEqual(@as(u64, 200), server.conn_consumed_total);
     }
 }
 
@@ -338,7 +370,7 @@ test "streams the application abandons do not use up the connection" {
         const id = try pair.conn.openStream(true);
         try writeAll(&pair, pair.conn, id, 1000);
         try awaitReceived(&pair, server, i * 9000 + 1000);
-        server.teardownStream(id);
+        teardown(server, id);
         try writeAll(&pair, pair.conn, id, 8000);
         try pair.conn.closeStream(id, 0);
     }

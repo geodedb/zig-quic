@@ -980,13 +980,12 @@ pub fn bind(comptime Connection: type) type {
                 const stream_limit: u64 = @max(@max(s.local_max_stream_data, s.last_sent_max_stream_data), stream_window);
                 if (end_off > stream_limit) return error.FlowControlError;
 
-                // Bound out-of-order buffering: cap both the buffered byte count
-                // (to the receive window) and the number of distinct out-of-order
-                // segments (to bound per-segment struct overhead from a flood of
-                // tiny 1-byte gapped segments).
+                // Cap the number of distinct out-of-order segments, to bound
+                // per-segment struct overhead from a flood of tiny 1-byte gapped
+                // segments. The offsets above bound the bytes, because insert()
+                // holds each one once.
                 if (offset > s.recv_off and data.len > 0) {
                     if (s.bufs.items.len >= max_ooo_segments) return error.FlowControlError;
-                    if (s.buffered_bytes + @as(u64, data.len) > stream_window) return error.FlowControlError;
                 }
 
                 // Connection-level flow control: the sum of the highest received
@@ -1411,7 +1410,8 @@ pub fn bind(comptime Connection: type) type {
             }
             const pn = self.pn_app_tx;
             if (frames.items.len > 0) sendControlFrames(self, frames.items);
-            // Still due if no packet went out: the peer may wait for it.
+            // Still due if no packet was built. One that was built but not sent
+            // counts as lost, and ctrl_retx sends the limit again.
             if (max_data_written and self.pn_app_tx != pn) self.last_sent_max_data = self.local_max_data;
         }
     };

@@ -406,6 +406,8 @@ pub fn createServerConnection(
     // NOTE: TLS configuration (certificates, allow_insecure) now handled via TLS Context
     // Certificates are passed to createTlsContext() below
 
+    c.setReceiveWindows(config.max_data, config.max_stream_data);
+
     // Encode transport parameters for both Connection and TLS Context
     // Need to keep tp_bytes alive until after Context creation
     var tp_bytes: []u8 = &[_]u8{};
@@ -420,7 +422,6 @@ pub fn createServerConnection(
 
     // Set ALPN
     c.allowed_alpns = config.allowed_alpns;
-    c.setReceiveWindows(config.max_data, config.max_stream_data);
 
     // Configure pacing, localhost exemption, and congestion control max datagram size
     c.enable_pacing = config.enable_pacing;

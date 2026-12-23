@@ -750,6 +750,9 @@ pub fn bind(comptime Connection: type) type {
             // Higher-level loop (server echo) retries remaining bytes.
             trace("DEBUG writeStream: stream_id={}, data_len={}, fin={}\n", .{ id, data.len, fin });
             if (id == 0) {
+                // New state for a stream that was torn down would count the
+                // peer's data from offset 0 again.
+                if (self.isStreamRetired(id)) return error.StreamStopped;
                 // Handle stream 0 specially. For client-initiated stream 0:
                 // - Client role: lazy open if not already opened
                 // - Server role: just mark as opened (client already opened it)
@@ -1009,6 +1012,7 @@ pub fn bind(comptime Connection: type) type {
                 return error.WouldBlock;
             }
             const n = s.readInto(buf);
+            s.trimInbox(self.allocator.*);
             if (id == 0) {
                 self.stream_recv_state = s.state;
                 self.stream_recv_fin = s.isFinished();
@@ -1060,7 +1064,7 @@ pub fn bind(comptime Connection: type) type {
             defer self.mu.unlock(io);
             _ = app_error_code;
             if (id == 0) {
-                if (!self.stream_send_state.canWrite() or self.stream_send_aborted) return error.StreamStopped;
+                if (self.isStreamRetired(id) or !self.stream_send_state.canWrite() or self.stream_send_aborted) return error.StreamStopped;
             } else {
                 if (!self.stream_txs_init) return error.InvalidStream;
                 const st = self.stream_txs.getPtr(id) orelse {
@@ -1118,7 +1122,7 @@ pub fn bind(comptime Connection: type) type {
             defer self.mu.unlock(io);
             // Validate stream exists
             if (id == 0) {
-                if (!self.stream_send_state.canWrite() or self.stream_send_aborted) return error.StreamStopped;
+                if (self.isStreamRetired(id) or !self.stream_send_state.canWrite() or self.stream_send_aborted) return error.StreamStopped;
             } else {
                 if (!self.stream_txs_init) return error.InvalidStream;
                 const st = self.stream_txs.getPtr(id) orelse {
@@ -1334,7 +1338,12 @@ pub fn bind(comptime Connection: type) type {
         /// releases the state at once, retires the id (later frames for it are
         /// ignored) and, for a peer-initiated stream, returns its stream-count
         /// credit. Unread data and what the peer still sends on the stream
-        /// return to the connection window.
+        /// return to the connection window. Later writes return StreamStopped.
+        ///
+        /// The caller must hold `Connection.mu`, unlike for readStream,
+        /// closeStream and resetStream, which take it. This changes the credit
+        /// counters and may send MAX_DATA and MAX_STREAMS; without the lock a
+        /// packet number, and so an AEAD nonce, could be used twice.
         pub fn teardownStream(self: *Connection, stream_id: u64) void {
             self.noteStreamAborted(stream_id);
             self.releaseStreamState(stream_id);
