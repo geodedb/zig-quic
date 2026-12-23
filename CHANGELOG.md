@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** `allow_insecure = true` now fails with `error.InsecureTestingNotEnabled` unless the build sets `-Dtls-insecure-testing=true` (as a dependency: `.@"tls-insecure-testing" = true`). The option is off by default. Set it in test builds only.
 - The default build and `zig build cli` no longer install `qns-endpoint`, an interop test program that can skip peer authentication. Build it with `zig build qns-endpoint`.
-- A client no longer follows a server that answers from another address: it discards 1-RTT packets that do not come from the address it connected to (RFC 9000 §9). A server with several local addresses must answer from the one that was contacted. An endpoint of this library that is bound to a wildcard address leaves the choice of the source address to the operating system, so on such a host bind it to the address that clients use.
+- A client discards 1-RTT packets from another address than the one it connected to (RFC 9000 §9). A server on a host with several addresses must answer from the address that was contacted; if it did not, the handshake already failed before. An endpoint of this library that is bound to a wildcard address leaves the source address to the operating system, so on such a host bind it to the address that clients use.
 
 ### Fixed
 
