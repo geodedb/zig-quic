@@ -3131,6 +3131,21 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-auth", "Verify that a handshake completes only with an authenticated peer").dependOn(&run_peer_auth.step);
     if (filter == null) test_step.dependOn(&run_peer_auth.step);
 
+    const tls_failure_tests = addTst(b, testlog_mod, compat_mod, "tests/test_tls_failure.zig", target, optimize);
+    tls_failure_tests.root_module.addImport("quic_api", quic_api_mod);
+    tls_failure_tests.root_module.addImport("quic_config", quic_config_mod);
+    tls_failure_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    tls_failure_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    tls_failure_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    tls_failure_tests.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
+    tls_failure_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    tls_failure_tests.root_module.addImport("quic_tls13", tls13_mod);
+    tls_failure_tests.root_module.addImport("alert", alert_mod);
+    tls_failure_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_tls_failure = b.addRunArtifact(tls_failure_tests);
+    b.step("test-tls-failure", "Verify that a TLS failure ends the connection at once and with a reason").dependOn(&run_tls_failure.step);
+    if (filter == null) test_step.dependOn(&run_tls_failure.step);
+
     const peer_tp_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_transport_parameters.zig", target, optimize);
     peer_tp_tests.root_module.addImport("quic_api", quic_api_mod);
     peer_tp_tests.root_module.addImport("quic_config", quic_config_mod);

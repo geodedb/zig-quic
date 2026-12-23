@@ -1304,12 +1304,37 @@ pub const Endpoint = struct {
                 .consumed => return,
             }
         };
+        var refused = false;
+        // Runs last: it must not hold the RX ref or a connection lock.
+        defer if (refused) self.discardRefusedConnection(conn);
         defer conn.releaseEndpointRxRef();
 
         conn.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
         incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn);
+        refused = conn.closed and conn.handshake_failed and conn.role == .Server;
+    }
+
+    /// Free a server connection whose handshake failed before the application
+    /// saw it. Nobody else would: closed connections wait for the application
+    /// to destroy them, and anyone can send ClientHellos that TLS refuses. One
+    /// that the application has accepted belongs to it.
+    ///
+    /// The caller holds no lock and no RX ref, so another thread may have
+    /// destroyed `conn` already: look it up before reading it.
+    fn discardRefusedConnection(self: *Endpoint, conn: *conn_mod.Connection) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pto_lifetime_mu.lockUncancelable(io);
+        defer self.pto_lifetime_mu.unlock(io);
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        const queued = std.mem.indexOfScalar(*conn_mod.Connection, self.accepted.items, conn) != null;
+        if (!queued) {
+            if (!self.isConnectionLive(conn) or conn.accepted_enqueued) return;
+        }
+        if (!conn.closed or !conn.handshake_failed or conn.endpoint_destroying.load(.acquire)) return;
+        self.destroyConnections(&.{conn});
     }
 
     // CANARY: REQ=REQ-QUIC-HC-066; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -2678,6 +2703,7 @@ pub const Endpoint = struct {
     /// Restart the handshake with the server's token. Caller holds
     /// endpoint_rx_serial_mu, which owns the state that is replaced here.
     fn applyRetry(self: *Endpoint, c: *conn_mod.Connection, bytes: []const u8, version: u32, scid: []const u8, token_bytes: []const u8) void {
+        if (c.closed) return;
         c.retry_packets_observed +%= 1;
 
         // Verify Retry integrity using ODCID from current or original client Initial epoch.

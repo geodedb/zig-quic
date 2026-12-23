@@ -69,6 +69,9 @@ fn hashForSecretLen(secret_len: usize) !key_schedule.Hash {
     };
 }
 
+/// RFC 9000 §14.1: smallest datagram in which a client sends Initial packets.
+const min_client_datagram: usize = 1200;
+
 /// Context for TLS handshake processing.
 /// Focused context pattern - only includes what's needed for TLS integration.
 pub const HandshakeContext = struct {
@@ -121,6 +124,54 @@ pub fn failHandshake(ctx: *HandshakeContext, err: anyerror, code: u64) void {
     conn.sendConnectionClose(code, "") catch |send_err| {
         logger.warn("1-RTT CONNECTION_CLOSE not sent: {s}", .{@errorName(send_err)});
     };
+}
+
+/// The Initial counterpart of failHandshake, for a connection whose peer may
+/// not have Handshake keys yet (RFC 9000 §10.2.3). The peer gets one packet;
+/// if it is lost, the peer sends its message again and gets another.
+pub fn failInitial(ctx: *HandshakeContext, err: anyerror, code: u64) void {
+    const conn = ctx.conn;
+    conn.last_handshake_error = err;
+    defer conn.markClosed();
+    sendInitialClose(ctx, code) catch |send_err| {
+        logger.warn("Initial CONNECTION_CLOSE not sent: {s}", .{@errorName(send_err)});
+    };
+}
+
+fn sendInitialClose(ctx: *HandshakeContext, code: u64) !void {
+    const conn = ctx.conn;
+    const tx_keys = conn.initial_tx_keys orelse return error.NoInitialKeys;
+    var payload: [min_client_datagram]u8 = @splat(@intFromEnum(frame.FrameType.PADDING));
+    var fbs = @import("compat").fixedBufWriter(&payload);
+    _ = try (frame.Frame{ .connection_close = .{ .error_code = code } }).write(fbs.writer());
+    const client = conn.role == .Client;
+    // A client pads; its headers make the datagram exceed the minimum.
+    const len = if (client) payload.len else fbs.getWritten().len;
+    const pkt = try packet.encodeInitialProtected(
+        ctx.allocator.*,
+        conn.version,
+        conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len],
+        conn.our_scid.bytes[0..conn.our_scid.len],
+        if (client) conn.initial_token.items else "",
+        @as(u32, @truncate(conn.pn_initial_tx)),
+        2,
+        payload[0..len],
+        tx_keys,
+    );
+    defer ctx.allocator.free(pkt);
+    if (!fitsAmplificationLimit(conn, pkt.len)) return error.AmplificationLimited;
+    try sendDatagramFull(ctx, pkt);
+    if (!client) conn.addTxUnvalidated(pkt.len);
+    conn.pn_initial_tx +%= 1;
+}
+
+/// Whether a server may send `len` more bytes (RFC 9000 §8.1). Exact, unlike
+/// Connection.canSendUnderAmplification, which may exceed the limit by one
+/// datagram.
+fn fitsAmplificationLimit(conn: *const conn_mod.Connection, len: usize) bool {
+    if (conn.role == .Client or conn.address_validated) return true;
+    if (conn.exempt_localhost and conn.isLocalhost()) return true;
+    return conn.bytes_tx_unvalidated +| len <= conn.bytes_rx_unvalidated *| 3;
 }
 
 fn sendHandshakeClose(ctx: *HandshakeContext, code: u64) !void {
@@ -327,13 +378,21 @@ fn onHandshakeMetadata(
 /// Finished proves only that the peer took part in this key exchange. A server
 /// (always, because this stack never offers a PSK) and a client asked for a
 /// certificate must also have sent Certificate and a CertificateVerify that
-/// TLS verified (RFC 8446 §4.4.2, §4.4.3). TLS keeps the signature only when
-/// that verification succeeded.
-fn requireAuthenticatedPeer(ctx: *const tls13.Context) error{PeerNotAuthenticated}!void {
+/// TLS verified (RFC 8446 §4.4.2, §4.4.3). A session that TLS accepted on
+/// other grounds, such as a pre-shared key, has no such proof. Two independent
+/// signs of it are required: the one TLS reports, and the chain with the
+/// signature, which TLS keeps only when the verification succeeded.
+pub fn requireAuthenticatedPeer(ctx: *const tls13.Context) error{PeerNotAuthenticated}!void {
     const required = ctx.config.role == .Client or ctx.config.request_client_cert;
     if (!required) return;
     const chain = ctx.peer_cert_chain orelse return error.PeerNotAuthenticated;
     if (chain.len == 0 or ctx.peer_cert_verify_sig == null) return error.PeerNotAuthenticated;
+    switch (ctx.peer_authentication) {
+        .certificate => {},
+        // Test mode, which TLS permits only in a build made for it.
+        .unverified_testing => if (ctx.config.allow_insecure == .secure) return error.PeerNotAuthenticated,
+        .none, .psk, .declined => return error.PeerNotAuthenticated,
+    }
 }
 
 /// Callback invoked when peer's Finished message is verified.
@@ -359,7 +418,7 @@ fn onPeerFinished(ctx: *tls13.Context) !void {
     // that could not be applied yet, must not go unnoticed (RFC 9000 §7.4).
     if (ctx.peer_quic_transport_parameters) |encoded| try conn.acceptPeerTransportParameters(encoded);
     // Test mode accepts any certificate, so there is nothing proven to report.
-    if (ctx.config.allow_insecure == .secure) {
+    if (ctx.config.allow_insecure == .secure and ctx.peer_authentication == .certificate) {
         const chain = ctx.peer_cert_chain orelse &.{};
         if (chain.len > 0 and ctx.peer_cert_verify_sig != null) try conn.storePeerLeafCertificate(chain[0]);
     }
@@ -438,7 +497,7 @@ pub fn createTlsContext(
     server_cert_der: ?[]const u8,
     server_key_der: ?[]const u8,
     allow_insecure: bool,
-    request_client_cert: bool,
+    require_client_cert: bool,
     client_cert_der: ?[]const u8,
     client_key_der: ?[]const u8,
     // Client trust anchors (DER CA chain). Added to the trust store and used to
@@ -476,7 +535,9 @@ pub fn createTlsContext(
         // requires `-Dtls-insecure-testing=true` at the tls-dep build level
         // (wired in our build.zig), otherwise it panics at runtime.
         .allow_insecure = if (allow_insecure) .testing_only_i_know_what_i_am_doing else .secure,
-        .request_client_cert = request_client_cert,
+        // Asking alone would let a client answer with an empty Certificate.
+        .request_client_cert = require_client_cert,
+        .require_client_cert = require_client_cert,
         .client_cert_der = client_cert_der,
         .client_key_der = client_key_der,
         // GAP-0838: per-connection trust anchors. tls13 completes a leaf-only

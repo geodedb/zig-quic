@@ -243,7 +243,9 @@ test "context parses ClientHello and stores handshake view" {
     try std.testing.expectEqualSlices(u8, expected_hash[0..], stored_ch_hash.slice());
     try std.testing.expect(ctx.secrets.handshake.send.valid);
 
-    try std.testing.expectError(tls13.HandshakeError.DuplicateClientHello, ctx.processCrypto(.Initial, ch));
+    // A second ClientHello is out of order, and ends the session.
+    try std.testing.expectError(tls13.HandshakeError.UnexpectedMessage, ctx.processCrypto(.Initial, ch));
+    try std.testing.expectEqual(tls13.HandshakePhase.terminated, ctx.phase);
 }
 
 test "context captures ClientHello ALPN list" {

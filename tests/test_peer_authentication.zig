@@ -121,7 +121,8 @@ test "server requiring a client certificate refuses a client that sends none" {
     try skipUnsupported();
     const id = try Identity.create();
     defer id.deinit();
-    try expectRefused(try runMtls(id, id.ca, null), error.PeerNotAuthenticated);
+    // TLS refuses the empty Certificate itself, before Finished.
+    try expectRefused(try runMtls(id, id.ca, null), error.ClientCertificateRequired);
 }
 
 test "server requiring a client certificate refuses one from another CA" {

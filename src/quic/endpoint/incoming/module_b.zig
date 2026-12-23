@@ -63,12 +63,13 @@ fn sendHandshakeDatagramFull(send_fn: SendFn, peer: conn_mod.SockAddr, data: []c
 
 /// Close code for a failed handshake: a transport error where RFC 9000 names
 /// one, otherwise CRYPTO_ERROR with the TLS alert (RFC 9001 §4.8).
-fn cryptoErrorCode(role: conn_mod.Role, err: anyerror) u64 {
+pub fn cryptoErrorCode(role: conn_mod.Role, err: anyerror) u64 {
     const description: alert.AlertDescription = switch (err) {
         error.BufferFull => return 0x0d, // CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5)
         error.InvalidCryptoOffset => return 0x07, // FRAME_ENCODING_ERROR
         error.MalformedTransportParams,
         error.InvalidTransportParams,
+        error.InvalidTransportParameters, // from TLS
         error.TransportParameterCidMismatch,
         => return 0x08, // TRANSPORT_PARAMETER_ERROR (RFC 9000 §7.4)
         // These two come from QUIC, so the TLS library does not know them.
@@ -316,7 +317,8 @@ fn processHandshakeResolvedWithHeader(
                 conn.*.pto_handshake_count = 0;
                 // Note: Actual timer cancellation requires endpoint access - handled by caller
             },
-            .connection_close => {
+            .connection_close => |close| {
+                conn.*.peer_close_code = close.error_code;
                 conn.*.markClosed();
                 return;
             },
