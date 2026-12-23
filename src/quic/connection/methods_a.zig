@@ -1207,6 +1207,21 @@ pub fn bind(comptime Connection: type) type {
             self.path_validation_attempts += 1;
         }
 
+        /// Send one PATH_CHALLENGE to the validated address in use, which the
+        /// connection is about to leave. Its data is not recorded: the answer
+        /// counts as a packet from there and must not validate the new path.
+        pub fn probePathBeingLeft(self: *Connection) void {
+            if (!self.hasConfirmedAppTxKeys()) return;
+            var data: [8]u8 = undefined;
+            compat.secureRandomBytes(&data) catch |err| {
+                logger.warn("PATH_CHALLENGE not sent: {s}", .{@errorName(err)});
+                return;
+            };
+            sendPathChallengeFrame(self, data) catch |err| {
+                logger.debugPrint("PATH_CHALLENGE not sent: {s}\n", .{@errorName(err)});
+            };
+        }
+
         fn sendPathChallengeFrame(self: *Connection, data: [8]u8) !void {
             const tx = self.app_tx_keys.?;
             var frames: std.ArrayList(u8) = .empty;

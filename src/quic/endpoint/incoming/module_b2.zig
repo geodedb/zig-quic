@@ -169,6 +169,9 @@ pub fn sendPathResponse(
     var frame_buf: [16]u8 = undefined;
     var writer = compat.fixedBufWriter(&frame_buf);
     _ = try (frame.Frame{ .path_response = data }).write(writer.writer());
+    // The peer asks whether this endpoint still uses the path. Only a
+    // non-probing packet says so (§9.3.3).
+    if (on_current_path) _ = try (frame.Frame{ .ping = {} }).write(writer.writer());
     const packet_storage = try conn.packet_pool.checkout();
     defer conn.packet_pool.release(packet_storage);
     const pkt_len = try packet.encodeShortProtectedInto(

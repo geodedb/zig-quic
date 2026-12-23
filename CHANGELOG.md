@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A packet gets one PATH_RESPONSE, for its last PATH_CHALLENGE, and the response counts for the anti-amplification limit (RFC 9000 §8.1, §8.2.2). Frames behind a CONNECTION_CLOSE are no longer processed.
 - After a change of the peer's address a lost PATH_CHALLENGE is sent again, and validation ends after three PTOs. Before, one lost packet left the connection at the anti-amplification limit for good. When validation fails, the connection returns to the last validated address (RFC 9000 §8.2.4, §9.3.2).
 - A validated address with another IP starts with the initial congestion window and RTT (§9.4). A new port alone keeps them.
+- When a connection leaves a validated address, that address gets a PATH_CHALLENGE too, and a PATH_CHALLENGE on the path in use is answered with a non-probing packet. A peer that is still there thus gets its connection back (§9.3.3).
 
 ## [0.1.60] - 2026-12-21
 

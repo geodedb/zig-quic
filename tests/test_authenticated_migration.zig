@@ -17,8 +17,9 @@ const frame = @import("quic_frame");
 const packet = @import("quic_packet");
 
 const a = testing.allocator;
-const Endpoint = support.api.QuicEndpoint;
-const Connection = support.api.Connection;
+const api = support.api;
+const Endpoint = api.QuicEndpoint;
+const Connection = api.Connection;
 const SockAddr = @FieldType(Connection, "peer");
 
 const ping = [_]u8{0x01};
@@ -555,7 +556,6 @@ test "a client whose port changes keeps its connection" {
     nat.install(s.server, s.home, address(4001));
     defer nat.remove();
 
-    const api = support.api;
     const stream = try api.openStream(s.pair.conn, true);
     try testing.expectEqual(@as(usize, 5), try api.writeStream(s.pair.conn, stream, "hello", true));
     var buf: [16]u8 = undefined;
@@ -796,4 +796,93 @@ test "a validated address with another IP starts with new congestion and RTT sta
     _ = rec.onAckReceived(.Application, &.{old_pn + 1}, 0, now + std.time.ns_per_ms);
     try testing.expectEqual(usual_cwnd + 1000, rec.cc.cwnd);
     try testing.expect(rec.rtt.have_sample);
+}
+
+// Packets that are copies, and the path that the connection leaves.
+
+test "a client that connects to an IPv4-mapped address hears the server" {
+    try support.skipUnsupported();
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const anchors = [1][]const u8{id.ca};
+    var pair = support.Pair{
+        .server_cfg = .{ .alpn = &support.alpn, .inline_server_cert_der = id.cert, .inline_server_priv_p256 = id.key },
+        .client_cfg = .{ .alpn = &support.alpn, .inline_ca_chain_der = &anchors },
+    };
+    pair.server = try Endpoint.init(a, "127.0.0.1:0", &pair.server_cfg);
+    defer pair.server.deinit();
+    pair.client = try Endpoint.init(a, "[::]:0", &pair.client_cfg);
+    defer pair.client.deinit();
+    var buf: [48]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&buf, "[::ffff:127.0.0.1]:{d}", .{api.getPort(&pair.server)});
+    pair.conn = try api.connect(&pair.client, addr, support.server_name);
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    // HANDSHAKE_DONE comes in a 1-RTT packet.
+    while (!pair.conn.handshake_done_seen) {
+        if (support.nowMs() > deadline) return error.HandshakeTimeout;
+        try pair.poll();
+    }
+}
+
+test "the path that the connection leaves is probed too, and the peer can take it back" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    var probes: std.ArrayList([8]u8) = .empty;
+    defer probes.deinit(a);
+    s.server.captureClear();
+    // A copy of the client's packet arrives first, from elsewhere.
+    const pkt = try s.clientPacket(&ping);
+    defer a.free(pkt);
+    s.server.testInject(address(4001), pkt);
+    s.server.testInject(s.home, pkt);
+    try testing.expect(s.at(address(4001)));
+
+    // RFC 9000 §9.3.3: a challenge for the old path, with its own data.
+    for (s.server.captures.items) |item| {
+        if (!SockAddr.eq(&item.peer, &s.home)) continue;
+        const opened = try packet.decodeShortProtected(a, item.bytes, s.conn.shortHeaderDcid().len, s.conn.app_tx_keys.?, s.conn.pn_app_tx - 1);
+        defer a.free(opened.payload);
+        const first = try frame.decodeOne(opened.payload);
+        if (first.f == .path_challenge) try probes.append(a, first.f.path_challenge);
+    }
+    try testing.expectEqual(@as(usize, 1), probes.items.len);
+    const probe = probes.items[0];
+    try testing.expect(!std.mem.eql(u8, &probe, &s.conn.path_challenge_data));
+    // Its answer says nothing about the new path.
+    _ = try s.deliver(address(4001), &pathResponse(probe));
+    try testing.expect(!s.conn.address_validated);
+    // With another frame it says that the client still is there.
+    _ = try s.deliver(s.home, &(pathResponse(probe) ++ ping));
+    try testing.expect(s.at(s.home));
+    try testing.expect(s.conn.address_validated);
+    try testing.expect(!s.conn.path_validation_pending);
+}
+
+test "a PATH_CHALLENGE on the path in use gets a non-probing answer" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const client = &s.pair.client;
+    client.test_capture_enabled = true;
+    defer client.captureClear();
+    const pn = s.conn.pn_app_tx;
+    s.conn.pn_app_tx += 1;
+    const pkt = try packet.encodeShortProtected(a, s.conn.shortHeaderDcid(), pn, 2, &(.{0x1a} ++ "pathdata".*), s.conn.app_tx_keys.?, s.conn.tx_key_phase);
+    defer a.free(pkt);
+    client.captureClear();
+    client.testInject(s.pair.conn.peer, pkt);
+    const c = s.pair.conn;
+    for (client.captures.items) |item| {
+        const opened = try packet.decodeShortProtected(a, item.bytes, c.shortHeaderDcid().len, c.app_tx_keys.?, c.pn_app_tx - 1);
+        defer a.free(opened.payload);
+        const first = try frame.decodeOne(opened.payload);
+        if (first.f != .path_response) continue;
+        const next = try frame.decodeOne(opened.payload[first.n..]);
+        return testing.expect(next.f == .ping);
+    }
+    return error.NoPathResponse;
 }

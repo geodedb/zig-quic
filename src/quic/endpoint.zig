@@ -653,6 +653,8 @@ pub const Endpoint = struct {
     //       pto_lifetime_mu -> mu -> timer_mu -> connection.mu
     //       mu -> {closed_conn_mu, pto_dirty_mu, pending_hs_send_mu,
     //              short-header route-cache slot mu}   (leaf locks)
+    //       connection.endpoint_rx_serial_mu -> mu   (onAuthenticatedPeerMoved);
+    //       under mu only tryLock it, as the timers do
     //
     //     Connection.endpoint_rx_refs (the poll-worker RX pin) behaves like a
     //     lock that is taken BEFORE mu: a worker pins a connection, drops mu,
@@ -1816,7 +1818,10 @@ pub const Endpoint = struct {
     /// Create client-side connection object referencing remote host:port.
     /// Thread-safe: acquires endpoint mutex to protect connection map mutation.
     pub fn connectClient(self: *Endpoint, hostport: []const u8) !*conn_mod.Connection {
-        const peer = try utils.resolveAny(hostport, .udp);
+        const resolved = try utils.resolveAny(hostport, .udp);
+        // As received addresses are: the client tells by comparison whether a
+        // packet comes from the server's address.
+        const peer = normalizeAddr(&resolved.storage, resolved.len);
         const ph = hashSockaddr(&peer.storage, peer.len);
         const version = if (self.cfg.version == .v2) packet.QUIC_V2 else packet.QUIC_V1;
 
@@ -3110,6 +3115,10 @@ pub const Endpoint = struct {
             logger.warn("path: address change refused: {s}", .{@errorName(err)});
             return;
         };
+        // The packet may be a copy that someone sent on. Probe the path in use
+        // too: if the peer still is there, its answer moves the connection
+        // back (RFC 9000 §9.3.3).
+        if (c.address_validated) c.probePathBeingLeft();
         const left = conn_mod.PeerPath{ .peer = c.peer, .dcid_hash = c.peer_dcid_hash };
         const returning = if (c.last_validated_path) |last| conn_mod.SockAddr.eq(&last.peer, &new_peer) else false;
         if (!c.address_validated) self.removePathEntries(c, left);

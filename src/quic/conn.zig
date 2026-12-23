@@ -2398,6 +2398,7 @@ pub const Connection = struct {
     pub const onPathValidationTimeout = methods_a.onPathValidationTimeout;
     pub const onPathResponse = methods_a.onPathResponse;
     pub const resetPathValidation = methods_a.resetPathValidation;
+    pub const probePathBeingLeft = methods_a.probePathBeingLeft;
     pub const sendControlFrames = methods_a.sendControlFrames;
     pub const enable0RTT = methods_a.enable0RTT;
     pub const accept0RTT = methods_a.accept0RTT;
