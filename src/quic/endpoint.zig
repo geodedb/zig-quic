@@ -1835,7 +1835,7 @@ pub const Endpoint = struct {
             switch (conn_mod.Connection.sendRetry(err)) {
                 .next_poll => return self.markPendingHandshakeSend(c),
                 .timer => {
-                    c.pending_hs_send = false;
+                    c.pending_hs_send.store(false, .release);
                     return c.deferHandshakeSend();
                 },
                 .never => {},
@@ -1844,21 +1844,21 @@ pub const Endpoint = struct {
             // for a handshake that never completes.
             const internal_error = 0x01; // RFC 9000 §20.1
             handshake_integration.failHandshake(hs_ctx, err, internal_error);
-            c.pending_hs_send = false;
+            c.pending_hs_send.store(false, .release);
             return;
         };
         if (c.role == .Client) {
             // WouldBlock leaves the flag set.
-            if (c.pending_hs_send) self.markPendingHandshakeSend(c);
+            if (c.pending_hs_send.load(.acquire)) self.markPendingHandshakeSend(c);
             return;
         }
-        c.pending_hs_send = false;
+        c.pending_hs_send.store(false, .release);
         c.noteHandshakeSent();
         c.dropHandshakeKeysAfterDone();
     }
 
     pub fn markPendingHandshakeSend(self: *Endpoint, c: *conn_mod.Connection) void {
-        c.pending_hs_send = true;
+        c.pending_hs_send.store(true, .release);
         self.pending_hs_send_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         const already_pending = self.pending_hs_send_set.contains(c);
         self.pending_hs_send_set.put(c, {}) catch |err| {
@@ -2404,7 +2404,7 @@ pub const Endpoint = struct {
                     break :wrap it.next() orelse break;
                 };
                 const c = entry.key_ptr.*;
-                if (!c.closed and c.pending_hs_send) {
+                if (!c.closed and c.pending_hs_send.load(.acquire)) {
                     // Pin while membership still proves the connection is
                     // alive; released after its retry below. Refused once
                     // a destroy has started: drop it from the set instead.
@@ -2478,7 +2478,7 @@ pub const Endpoint = struct {
                 }
                 // Still no keys, or the send failed again: next tick.
                 handshake_integration.flushServerFlight(&hs_ctx);
-                if (c.pending_hs_send) self.markPendingHandshakeSend(c);
+                if (c.pending_hs_send.load(.acquire)) self.markPendingHandshakeSend(c);
             }
         }
     }

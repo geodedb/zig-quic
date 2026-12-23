@@ -116,7 +116,7 @@ pub fn flushServerFlight(ctx: *HandshakeContext) void {
     // The client has the whole flight. pending_hs_send now stands for
     // HANDSHAKE_DONE, see Endpoint.retryHandshakeCompletion.
     if (conn.peer_finished_verified) return;
-    conn.pending_hs_send = false;
+    conn.pending_hs_send.store(false, .release);
     sendServerFlight(ctx) catch |err| {
         if (err == error.AmplificationLimited) {
             conn.noteHandshakeSent();
@@ -129,7 +129,7 @@ pub fn flushServerFlight(ctx: *HandshakeContext) void {
         // not have fired yet on this tick. Under concurrent fan-out this left
         // connections behind until the QUIC idle timeout expired.
         if (retry == .next_poll) {
-            conn.pending_hs_send = true;
+            conn.pending_hs_send.store(true, .release);
             logger.debugPrint("server flight deferred: {s} (conn={*})\n", .{ @errorName(err), conn });
             return;
         }

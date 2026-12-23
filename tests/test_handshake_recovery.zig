@@ -95,7 +95,7 @@ test "a server that cannot send HANDSHAKE_DONE keeps the connection and sends it
     try f.expectCompletes();
     // The connection IDs that went with the refused packet arrive too.
     try expectKnowsConnectionIds(f.pair.conn, s);
-    try testing.expect(!s.pending_hs_send);
+    try testing.expect(!s.pending_hs_send.load(.acquire));
     try testing.expect(s.hs_rx_keys == null and s.hs_tx_keys == null);
 }
 

@@ -475,16 +475,16 @@ pub fn bind(comptime Connection: type) type {
         fn flushClientHandshakeCryptoLocked(self: *Connection) !void {
             if (self.role != .Client) return error.NotClient;
             const outgoing = self.pending_hs_messages orelse {
-                self.pending_hs_send = false;
+                self.pending_hs_send.store(false, .release);
                 return;
             };
-            self.pending_hs_send = true;
+            self.pending_hs_send.store(true, .release);
             const tls_ctx = self.tls_context orelse return error.NoTlsContext;
             self.sendHandshakeCrypto(outgoing) catch |err| {
                 switch (sendRetry(err)) {
                     .next_poll => return,
                     .timer => {
-                        self.pending_hs_send = false;
+                        self.pending_hs_send.store(false, .release);
                         return deferHandshakeSend(self);
                     },
                     .never => return err,
@@ -492,7 +492,7 @@ pub fn bind(comptime Connection: type) type {
             };
             self.allocator.free(outgoing);
             self.pending_hs_messages = null;
-            self.pending_hs_send = false;
+            self.pending_hs_send.store(false, .release);
             noteHandshakeSent(self);
             try tls_ctx.markLocalFinished();
             self.maybeDeriveAppKeysAfterFlush();
@@ -567,7 +567,7 @@ pub fn bind(comptime Connection: type) type {
             self.sendHandshakeDoneControl() catch |err| {
                 logger.warn("HANDSHAKE_DONE deferred: {s}", .{@errorName(err)});
                 if (sendRetry(err) == .timer) return deferHandshakeSend(self);
-                self.pending_hs_send = true;
+                self.pending_hs_send.store(true, .release);
             };
         }
 

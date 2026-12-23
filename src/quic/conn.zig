@@ -430,7 +430,7 @@ test "connection init resets default-backed runtime fields from allocator fill b
     try std.testing.expect(c.zero_rtt_keys == null);
     try std.testing.expect(!c.zero_rtt_enabled);
     try std.testing.expect(!c.handshake_done_seen);
-    try std.testing.expect(!c.pending_hs_send);
+    try std.testing.expect(!c.pending_hs_send.load(.acquire));
     try std.testing.expect(!c.packet_pool.in_use[0]);
 }
 
@@ -610,7 +610,12 @@ pub const Connection = struct {
     /// a transient first-tick race strands the connection until the QUIC
     /// idle timeout expires (the production msft-graph --workers 16
     /// reproducer that surfaced this bug).
-    pending_hs_send: bool = false,
+    ///
+    /// Written under endpoint_rx_serial_mu, and set by an expired HandshakeSend
+    /// timer, which holds Connection.mu instead. An atomic is enough: the timer
+    /// can only lose its `true` to a flush that runs at the same moment, and
+    /// that flush sends the output or defers it again itself.
+    pending_hs_send: std.atomic.Value(bool) = .init(false),
     /// A lasting socket error held back handshake output, which waits for its
     /// timer. See `deferHandshakeSend`.
     hs_send_deferred: std.atomic.Value(bool) = .init(false),
@@ -1394,7 +1399,7 @@ pub const Connection = struct {
         self.handshake_done_sent = false;
         self.handshake_done_pn = null;
         self.handshake_done_seen = false;
-        self.pending_hs_send = false;
+        self.pending_hs_send.store(false, .release);
         self.hs_send_deferred = .init(false);
         self.hs_send_timeouts = .init(0);
         self.hs_send_timer_armed = false;

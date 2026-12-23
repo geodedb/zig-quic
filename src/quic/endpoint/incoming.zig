@@ -989,7 +989,7 @@ fn answerInitials(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Conn
         handshake_integration.resumeBlockedFlight(&hs_ctx);
     }
     // A failed send is tried again by the poll loop.
-    if (conn.pending_hs_send) {
+    if (conn.pending_hs_send.load(.acquire)) {
         if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
     }
     // A waiting ServerHello owns the next packet number, so the ACK could not

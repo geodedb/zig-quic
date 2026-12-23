@@ -295,7 +295,7 @@ fn processHandshakeResolvedWithHeader(
                     return;
                 };
 
-                if (conn.pending_hs_send) {
+                if (conn.pending_hs_send.load(.acquire)) {
                     if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
                 }
 
@@ -352,7 +352,7 @@ fn processHandshakeResolvedWithHeader(
             .cfg = ctx.cfg,
         };
         handshake_integration.resumeBlockedFlight(&hs_ctx);
-        if (conn.pending_hs_send) {
+        if (conn.pending_hs_send.load(.acquire)) {
             if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
         }
     }

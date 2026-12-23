@@ -247,7 +247,7 @@ test "pending_hs_send: poll drains the flag when hs_tx_keys are installed" {
 
     // The retry path called sendHandshakePackets, which succeeded because
     // hs_tx_keys is non-null, and cleared the flag.
-    try std.testing.expect(!conn.pending_hs_send);
+    try std.testing.expect(!conn.pending_hs_send.load(.acquire));
 
     testlog.print("Test passed: poll() drained pending_hs_send when keys are installed\n", .{});
 }
@@ -295,7 +295,7 @@ test "pending_hs_send: poll leaves flag set when keys are still missing" {
 
     // Retry attempted, got NoHandshakeKeys again, did NOT clear the flag.
     // (Did NOT crash, did NOT escalate to last_handshake_error either.)
-    try std.testing.expect(conn.pending_hs_send);
+    try std.testing.expect(conn.pending_hs_send.load(.acquire));
     try std.testing.expect(conn.last_handshake_error == null);
 
     testlog.print("Test passed: poll() preserved pending_hs_send when keys are missing\n", .{});
@@ -376,7 +376,7 @@ test "pending_hs_send: processInitial sets the flag on NoHandshakeKeys (no error
     // returns null on the retry, and the keys check returns
     // error.NoHandshakeKeys.
     conn.hs_tx_keys = null;
-    conn.pending_hs_send = false; // Make sure we observe the SET, not a leftover.
+    conn.pending_hs_send.store(false, .release); // Make sure we observe the SET, not a leftover.
 
     // Build a second Initial with a different packet number (server expects
     // monotonically-increasing PNs). We reuse the same CRYPTO payload so the
@@ -400,7 +400,7 @@ test "pending_hs_send: processInitial sets the flag on NoHandshakeKeys (no error
     // Pre-fix: the flag did not exist; processInitial logged
     // `processInitial: sendHandshakePackets failed: NoHandshakeKeys`
     // and the connection silently stalled.
-    try std.testing.expect(conn.pending_hs_send);
+    try std.testing.expect(conn.pending_hs_send.load(.acquire));
     // Importantly, the NoHandshakeKeys path does NOT escalate to
     // last_handshake_error — only fatal errors do.
     try std.testing.expect(conn.last_handshake_error == null);
