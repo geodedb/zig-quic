@@ -330,6 +330,13 @@ has no effect. Load the certificates yourself and set these fields:
 Their memory must outlive the endpoint. An empty list of CAs is refused with
 `error.EmptyTrustAnchors`.
 
+**Known limit with tls v0.1.32: two CAs with the same name.** This concerns CA
+files and inline lists alike. Of several CAs that have the issuer's name, only
+the first is tried. If it is the wrong one, the connection is refused. During a
+CA key change, put the CA that issued the current certificates first. While
+peers have certificates from both CAs, no order works for all of them. tls
+v0.1.33 removes this limit.
+
 ### Insecure Connections (Testing Only)
 
 For testing, you can connect without certificate validation. The build has to

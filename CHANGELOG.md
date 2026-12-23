@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Known issues
+
+- With tls v0.1.32, of several trusted CAs with the same name only the first is tried, in a CA file and in `inline_ca_chain_der` and `inline_client_ca_der`. If it is the wrong one, the connection is refused. During a CA key change, the CA that issued the current certificates must come first. With peers from both CAs at the same time, no order works for all of them until tls v0.1.33.
+
 ### Added
 
 - `Connection.peer_close_code` holds the error code of the CONNECTION_CLOSE with which the peer ended the handshake.

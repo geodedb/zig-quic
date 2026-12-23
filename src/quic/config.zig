@@ -124,6 +124,11 @@ pub const QuicConfig = struct {
     // (geode's cluster TLS does); `ca_path` is not read. null leaves only the
     // process-wide trust store, which trusts nothing unless the application sets it.
     // An empty list is refused with error.EmptyTrustAnchors.
+    // Known limit with tls v0.1.32, here and in inline_client_ca_der: of several
+    // CAs with the issuer's name only the first is tried, and the connection is
+    // refused if it is the wrong one. During a CA key change, the CA that issued
+    // the current certificates must come first; with peers from both CAs, no
+    // order works for all of them until tls v0.1.33.
     // Backing memory must outlive every TLS context created from this config.
     inline_ca_chain_der: ?[]const []const u8 = null,
     // mTLS server: DER CA certificates trusted for CLIENT certificates (RFC 8446
