@@ -166,17 +166,16 @@ pub fn resumeBlockedFlight(ctx: *HandshakeContext) void {
 /// does not hold Connection.mu.
 pub fn failHandshake(ctx: *HandshakeContext, err: anyerror, code: u64) void {
     const conn = ctx.conn;
-    conn.last_handshake_error = err;
-    defer conn.markClosed();
     sendHandshakeClose(ctx, code) catch |send_err| {
         logger.warn("Handshake CONNECTION_CLOSE not sent: {s}", .{@errorName(send_err)});
     };
-    if (!conn.hasConfirmedAppTxKeys()) return;
     conn.lockForEndpoint();
     defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-    conn.sendConnectionClose(code, "") catch |send_err| {
+    conn.last_handshake_error = err;
+    if (conn.hasConfirmedAppTxKeys()) conn.sendConnectionClose(code, "") catch |send_err| {
         logger.warn("1-RTT CONNECTION_CLOSE not sent: {s}", .{@errorName(send_err)});
     };
+    conn.markClosed();
 }
 
 /// The Initial counterpart of failHandshake, for a connection whose peer may

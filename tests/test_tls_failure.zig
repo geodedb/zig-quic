@@ -726,3 +726,58 @@ test "only a verified certificate authenticates the peer" {
 }
 
 const Role = @FieldType(Connection, "role");
+
+/// Stands in front of the endpoint's close notifier and records whether
+/// Connection.mu was held when the connection closed.
+const CloseWitness = struct {
+    ctx: *anyopaque,
+    notify: NotifyFn,
+    calls: usize = 0,
+    locked: bool = true,
+
+    const NotifyFn = @typeInfo(@FieldType(Connection, "close_notify_fn")).optional.child;
+
+    fn install(self: *CloseWitness, conn: *Connection) void {
+        self.* = .{ .ctx = conn.close_notify_ctx.?, .notify = conn.close_notify_fn.? };
+        conn.setCloseNotifier(self, closing);
+    }
+
+    fn remove(self: *CloseWitness, conn: *Connection) void {
+        conn.setCloseNotifier(self.ctx, self.notify);
+    }
+
+    fn closing(context: *anyopaque, conn: *Connection) void {
+        const self: *CloseWitness = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        if (conn.mu.tryLock()) {
+            conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            self.locked = false;
+        }
+        self.notify(self.ctx, conn);
+    }
+};
+
+test "a failed handshake closes the connection under its lock" {
+    try support.skipUnsupported();
+    const certs = try Certs.create();
+    defer certs.deinit();
+    var pair = certs.pair();
+    try pair.start();
+    defer pair.stop();
+    var gate: support.SendGate = undefined;
+    try gate.install(pair.conn, .handshake, error.WouldBlock);
+    defer gate.remove();
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (support.nowMs() < deadline and pair.conn.pending_hs_messages == null) try pair.poll();
+    pair.conn.pending_hs_messages.?[10] ^= 1; // verify_data of Finished
+    const s = pair.accepted.?;
+    var witness: CloseWitness = undefined;
+    witness.install(s);
+    defer witness.remove(s);
+    gate.open = true;
+    while (support.nowMs() < deadline and !s.closed) try pair.poll();
+    try testing.expect(s.closed);
+    try testing.expect(witness.calls > 0);
+    try testing.expect(witness.locked);
+    try testing.expect(s.last_handshake_error != null);
+}
