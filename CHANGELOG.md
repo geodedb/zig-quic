@@ -17,13 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - With `defer_accept_until_stream`, a server connection that ended before the application saw it stayed in memory until the endpoint was destroyed. The endpoint now frees it.
 - With several poll workers, a worker could use a connection that another one had just freed. This concerned short header packets behind a long header packet in the same datagram, and Version Negotiation packets. Both now hold a reference to the connection.
-- A server connection moves to a new peer address only after a packet from there has authenticated, has the highest packet number so far, and carries more than path probes (RFC 9000 §9.3). The connection goes back to the last validated address when the peer does, the map entries of other superseded addresses are removed.
+- A server connection moves to a new peer address only after a packet from there has authenticated, has the highest packet number so far, and carries more than path probes (RFC 9000 §9.3). The connection goes back to the last validated address when the peer does, and the map entries of other superseded addresses are removed.
 - A packet gets one PATH_RESPONSE, for its last PATH_CHALLENGE, and the response counts for the anti-amplification limit (RFC 9000 §8.1, §8.2.2). Frames behind a CONNECTION_CLOSE are no longer processed.
 - After a change of the peer's address a lost PATH_CHALLENGE is sent again, and validation ends after three PTOs. Before, one lost packet left the connection at the anti-amplification limit for good. When validation fails, the connection returns to the last validated address (RFC 9000 §8.2.4, §9.3.2).
 - A validated address with another IP starts with the initial congestion window and RTT (§9.4). A new port alone keeps them.
 - When a connection leaves a validated address, that address gets a PATH_CHALLENGE too, and a PATH_CHALLENGE on the path in use is answered with a non-probing packet. A peer that is still there thus gets its connection back (§9.3.3).
 - ECN marks of Handshake and 1-RTT packets count only after decryption. A 1-RTT duplicate is discarded: it was processed again before, with its frames, and counted for ECN, the anti-amplification limit and `dead_conn_reap_ms` (RFC 9000 §12.3).
-- With `dead_conn_reap_ms`, a new connection closes older ones from its address only once that address is validated.
+- With `dead_conn_reap_ms`, a new connection closes older ones from its address only once that address is validated for both.
 
 ## [0.1.60] - 2026-12-21
 

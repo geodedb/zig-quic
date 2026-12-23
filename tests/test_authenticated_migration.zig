@@ -108,6 +108,20 @@ const Setup = struct {
         return pkt.len;
     }
 
+    /// Connect `client` too, and return the server's connection.
+    fn acceptFrom(self: *Setup, client: *Endpoint) !*Connection {
+        var buf: [32]u8 = undefined;
+        const addr = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{api.getPort(self.server)});
+        const c = try api.connect(client, addr, support.server_name);
+        const deadline = support.nowMs() + support.exchange_timeout_ms;
+        while (!c.handshake_done_seen) {
+            if (support.nowMs() > deadline) return error.HandshakeTimeout;
+            try self.pair.pollServer();
+            _ = try client.pollWithStats(1);
+        }
+        return self.server.popAccepted() orelse error.NotAccepted;
+    }
+
     fn at(self: *const Setup, addr: SockAddr) bool {
         return SockAddr.eq(&self.conn.peer, &addr);
     }
@@ -946,16 +960,7 @@ test "an address closes older connections only when it is validated" {
     // Another client, with an address of its own.
     var client = try Endpoint.init(a, "127.0.0.1:0", &s.pair.client_cfg);
     defer client.deinit();
-    var buf: [32]u8 = undefined;
-    const addr = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{api.getPort(s.server)});
-    const other = try api.connect(&client, addr, support.server_name);
-    const deadline = support.nowMs() + support.exchange_timeout_ms;
-    while (!other.handshake_done_seen) {
-        if (support.nowMs() > deadline) return error.HandshakeTimeout;
-        try s.pair.pollServer();
-        _ = try client.pollWithStats(1);
-    }
-    const older = s.server.popAccepted() orelse return error.NotAccepted;
+    const older = try s.acceptFrom(&client);
 
     // The other connection has had its sweep; this one's is to come.
     older.stale_swept = true;
@@ -1021,4 +1026,53 @@ test "a long RTT does not extend validation without bound" {
     // The deadline is one PTO after the start and the limit three.
     const two_ptos = s.conn.path_validation_limit_ns - s.conn.path_validation_deadline_ns;
     try testing.expectEqual(@as(u64, 2 * 6 * std.time.ns_per_s), two_ptos);
+}
+
+test "a connection that only claims an address is not closed for a new one there" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    var client = try Endpoint.init(a, "127.0.0.1:0", &s.pair.client_cfg);
+    defer client.deinit();
+    const newer = try s.acceptFrom(&client);
+    s.conn.stale_swept = true;
+    // A packet of this connection arrives from the address of the other one.
+    _ = try s.deliver(newer.peer, &ping);
+    try testing.expect(s.at(newer.peer));
+    try testing.expect(!s.conn.address_validated);
+    newer.stale_swept = false;
+    s.server.closeStaleConnectionsForPeer(newer);
+    try testing.expect(!s.conn.closed);
+    _ = try s.deliver(s.home, &ping);
+    try testing.expect(s.at(s.home));
+    try testing.expect(s.conn.address_validated);
+}
+
+test "a connection that a restarted client left behind is closed" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    var client = try Endpoint.init(a, "127.0.0.1:0", &s.pair.client_cfg);
+    const left = s.acceptFrom(&client) catch |err| {
+        client.deinit();
+        return err;
+    };
+    // It was established long enough ago to have had its own sweep.
+    left.stale_swept = true;
+    // The client is gone, without a word, and comes back with the same port.
+    const port = api.getPort(&client);
+    client.deinit();
+    var buf: [32]u8 = undefined;
+    client = try Endpoint.init(a, try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{port}), &s.pair.client_cfg);
+    defer client.deinit();
+    const newer = try s.acceptFrom(&client);
+    try testing.expect(newer != left);
+    try testing.expect(SockAddr.eq(&newer.peer, &left.peer));
+    s.server.last_reap_sweep_ms = 0;
+    try s.pair.pollServer();
+    try testing.expect(left.closed);
+    try testing.expect(!newer.closed);
+    try testing.expect(!s.conn.closed);
 }
