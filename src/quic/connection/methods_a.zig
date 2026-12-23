@@ -1250,9 +1250,23 @@ pub fn bind(comptime Connection: type) type {
             return if (ns <= 0) 0 else @intCast(ns);
         }
 
+        /// PTO of a path without RTT samples: three times the initial RTT of
+        /// 333 ms (RFC 9002 §6.2.2, Appendix A.2).
+        const initial_path_pto_ns: u64 = 3 * 333 * std.time.ns_per_ms;
+
+        /// Bound for the same, so that a peer that delays its ACKs, and with
+        /// them the RTT samples, cannot stretch validation at will: the PTO of
+        /// a path with an RTT of two seconds that varies by half of that.
+        const max_path_pto_ns: u64 = 6 * std.time.ns_per_s;
+
+        /// Time between two challenges, and a third of the time that
+        /// validation may take: the larger of the current PTO and the PTO of
+        /// a new path (RFC 9000 §8.2.4). It is not shorter than the time to
+        /// the first retransmission of an Initial packet (§8.2.1). Without
+        /// the PTO backoff, which describes the path that the peer left.
         fn pathValidationPtoNs(self: *const Connection) u64 {
-            const pto = self.rec.rtt.computePtoNsWithBackoff(self.rec.pto_count, self.rec.timer_granularity_ns);
-            return if (pto == 0) std.time.ns_per_s else pto;
+            const current = self.rec.rtt.computePtoNsWithBackoff(0, self.rec.timer_granularity_ns);
+            return std.math.clamp(current, initial_path_pto_ns, max_path_pto_ns);
         }
 
         fn addNsSaturating(a: u64, b: u64) u64 {
@@ -1260,55 +1274,70 @@ pub fn bind(comptime Connection: type) type {
             return if (a > max - b) max else a + b;
         }
 
-        /// Seed the 8-byte PATH_CHALLENGE payload from the OS CSPRNG, failing
-        /// closed (QC-04/QC-10). The previous implementation discarded the
-        /// getrandom return and, on failure, derived the challenge from
-        /// `pn_app_tx ^ path_validation_attempts` — both observable/guessable,
-        /// which would let an off-path attacker forge a matching PATH_RESPONSE.
-        fn seedPathChallengeData(self: *Connection) !void {
-            try @import("compat").secureRandomBytes(&self.path_challenge_data);
-        }
-
-        fn beginPathValidationProbe(self: *Connection, now_ns: u64) bool {
+        /// Start validation if none runs, and set the time of the next step.
+        fn schedulePathValidation(self: *Connection, now_ns: u64) void {
+            const pto = pathValidationPtoNs(self);
             if (!self.path_validation_pending or self.path_validation_failed) {
                 self.path_validation_attempts = 0;
                 self.path_validation_failed = false;
+                self.path_validation_pending = true;
+                self.path_validation_limit_ns = addNsSaturating(now_ns, 3 *| pto);
             }
-            if (self.path_validation_attempts >= self.path_validation_max_attempts) {
-                self.path_validation_pending = false;
-                self.path_validation_failed = true;
-                self.path_validation_deadline_ns = 0;
-                return false;
-            }
-            // Fail closed on entropy failure: abort this probe attempt rather
-            // than send a predictable PATH_CHALLENGE. The caller retries later.
-            seedPathChallengeData(self) catch return false;
-            self.path_validation_pending = true;
-            self.path_validation_attempts += 1;
-            self.path_validation_deadline_ns = addNsSaturating(now_ns, pathValidationPtoNs(self));
-            return true;
+            self.path_validation_deadline_ns = @min(addNsSaturating(now_ns, pto), self.path_validation_limit_ns);
         }
 
         /// Send a PATH_CHALLENGE on the 1-RTT path to validate current peer path.
         /// RFC 9000 §9.1/§9.3 require endpoints to probe a new path using
         /// PATH_CHALLENGE/RESPONSE pairs before migrating traffic; we keep retry
-        /// state until a matching PATH_RESPONSE arrives or retries are exhausted.
+        /// state until a matching PATH_RESPONSE arrives or the time limit passes.
+        /// Only a challenge that was sent is an attempt.
         pub fn sendPathChallengeAt(self: *Connection, now_ns: u64) void {
-            if (!beginPathValidationProbe(self, now_ns)) return;
-            if (!self.hasConfirmedAppTxKeys()) {
-                // No confirmed 1-RTT keys yet (e.g. test setup); still track validation
-                // state so the caller can retry after keys are confirmed.
+            schedulePathValidation(self, now_ns);
+            if (self.path_validation_attempts >= @min(self.path_validation_max_attempts, self.path_challenges.len)) return;
+            // Unpredictable data (§8.2.1), or no challenge at all (QC-04,
+            // QC-10): the next deadline tries again.
+            var data: [8]u8 = undefined;
+            compat.secureRandomBytes(&data) catch |err| {
+                logger.warn("PATH_CHALLENGE not sent: {s}", .{@errorName(err)});
                 return;
+            };
+            // Without confirmed 1-RTT keys yet (e.g. test setup), still track
+            // validation state.
+            if (self.hasConfirmedAppTxKeys()) {
+                sendPathChallengeFrame(self, data) catch |err| {
+                    logger.debugPrint("PATH_CHALLENGE not sent: {s}\n", .{@errorName(err)});
+                    return;
+                };
             }
+            self.path_challenge_data = data;
+            self.path_challenges[self.path_validation_attempts] = data;
+            self.path_validation_attempts += 1;
+        }
+
+        /// Send one PATH_CHALLENGE to the validated address in use, which the
+        /// connection is about to leave. Its data is not recorded: the answer
+        /// counts as a packet from there and must not validate the new path.
+        pub fn probePathBeingLeft(self: *Connection) void {
+            if (!self.hasConfirmedAppTxKeys()) return;
+            var data: [8]u8 = undefined;
+            compat.secureRandomBytes(&data) catch |err| {
+                logger.warn("PATH_CHALLENGE not sent: {s}", .{@errorName(err)});
+                return;
+            };
+            sendPathChallengeFrame(self, data) catch |err| {
+                logger.debugPrint("PATH_CHALLENGE not sent: {s}\n", .{@errorName(err)});
+            };
+        }
+
+        fn sendPathChallengeFrame(self: *Connection, data: [8]u8) !void {
             const tx = self.app_tx_keys.?;
             var frames: std.ArrayList(u8) = .empty;
             defer frames.deinit(self.allocator.*);
-            const w = compat.arrayListWriter(&frames, self.allocator.*);
-            _ = (frame.Frame{ .path_challenge = self.path_challenge_data }).write(w) catch 0;
+            _ = try (frame.Frame{ .path_challenge = data }).write(compat.arrayListWriter(&frames, self.allocator.*));
 
-            const packet_storage = self.packet_pool.checkout() catch return;
+            const packet_storage = try self.packet_pool.checkout();
             defer self.packet_pool.release(packet_storage);
-            const pkt_len = packet.encodeShortProtectedInto(
+            const pkt_len = try packet.encodeShortProtectedInto(
                 packet_storage,
                 self.shortHeaderDcid(),
                 self.pn_app_tx,
@@ -1316,56 +1345,65 @@ pub fn bind(comptime Connection: type) type {
                 frames.items,
                 .{ .key = tx.key, .iv = tx.iv, .hp = tx.hp },
                 self.tx_key_phase,
-            ) catch 0;
-            if (pkt_len != 0) {
-                const pkt = packet_storage[0..pkt_len];
-                // Path validation probes should be sent immediately on address change.
-                // Bypass pacing here so PATH_CHALLENGE is the first packet emitted
-                // on the new path.
-                const was_pacing_enabled = self.enable_pacing;
-                self.enable_pacing = false;
-                defer self.enable_pacing = was_pacing_enabled;
-                _ = self.send(pkt) catch |err| {
-                    logger.warn("PATH_CHALLENGE send failed: {s}", .{@errorName(err)});
-                };
-                self.onShortHeaderPacketSent(pkt.len, true);
-            }
+            );
+            const pkt = packet_storage[0..pkt_len];
+            // Path validation probes should be sent immediately on address change.
+            // Bypass pacing here so PATH_CHALLENGE is the first packet emitted
+            // on the new path.
+            const was_pacing_enabled = self.enable_pacing;
+            self.enable_pacing = false;
+            defer self.enable_pacing = was_pacing_enabled;
+            _ = try self.send(pkt);
+            self.onShortHeaderPacketSent(pkt.len, true);
         }
 
         pub fn sendPathChallenge(self: *Connection) void {
             sendPathChallengeAt(self, nowNs());
         }
 
-        /// Process a PATH_RESPONSE payload and clear path-validation state only
-        /// when it matches the outstanding challenge bytes.
-        pub fn onPathResponse(self: *Connection, response_data: [8]u8) bool {
-            if (!self.path_validation_pending) return false;
-            if (!std.mem.eql(u8, response_data[0..], self.path_challenge_data[0..])) return false;
+        /// Forget the challenge of the previous path: a response to it says
+        /// nothing about the next one.
+        pub fn resetPathValidation(self: *Connection) void {
             self.path_validation_pending = false;
             self.path_validation_failed = false;
             self.path_validation_attempts = 0;
             self.path_validation_deadline_ns = 0;
+            self.path_validation_limit_ns = 0;
             self.path_challenge_data = .{0} ** 8;
-            self.address_validated = true;
-            self.releaseUnvalidatedSlot();
             self.bytes_rx_unvalidated = 0;
             self.bytes_tx_unvalidated = 0;
+        }
+
+        /// Process a PATH_RESPONSE payload and clear path-validation state only
+        /// when it matches a challenge sent for the current path.
+        pub fn onPathResponse(self: *Connection, response_data: [8]u8) bool {
+            if (!self.path_validation_pending) return false;
+            var matches = false;
+            for (self.path_challenges[0..self.path_validation_attempts]) |sent| {
+                // fips-exempt: non-security — constant-time compare, not a FIPS algorithm.
+                if (std.crypto.timing_safe.eql([8]u8, response_data, sent)) matches = true;
+            }
+            if (!matches) return false;
+            resetPathValidation(self);
+            self.address_validated = true;
+            self.releaseUnvalidatedSlot();
             return true;
         }
 
         /// Advance path validation when the outstanding PATH_CHALLENGE deadline
-        /// expires. Returns true if a retry probe was sent or scheduled.
+        /// expires: try another challenge, or fail once the time limit has
+        /// passed. Returns true if validation goes on.
         pub fn onPathValidationTimeout(self: *Connection, now_ns: u64) bool {
             if (!self.path_validation_pending) return false;
             if (self.path_validation_deadline_ns != 0 and now_ns < self.path_validation_deadline_ns) return false;
-            if (self.path_validation_attempts >= self.path_validation_max_attempts) {
+            if (now_ns >= self.path_validation_limit_ns) {
                 self.path_validation_pending = false;
                 self.path_validation_failed = true;
                 self.path_validation_deadline_ns = 0;
                 return false;
             }
             sendPathChallengeAt(self, now_ns);
-            return self.path_validation_pending and !self.path_validation_failed;
+            return true;
         }
 
         pub fn sendControlFrames(self: *Connection, frames_bytes: []const u8) void {

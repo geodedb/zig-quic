@@ -175,9 +175,6 @@ fn processHandshakeResolvedWithHeader(
     // threads from writing to ANY stream on this connection for the duration of
     // handshake processing, causing stalls under multiplexed load.
 
-    // Record ECN marking if present
-    if (ecn_bits) |e| conn.*.onEcnMark(.Handshake, e);
-
     // Check if we have Handshake RX keys
     const rx_keys = conn.*.hs_rx_keys orelse {
         logger.debugPrint("processHandshake: No Handshake RX keys available for conn={*} role={s}\n", .{ conn, if (conn.*.role == .Client) "Client" else "Server" });
@@ -203,6 +200,7 @@ fn processHandshakeResolvedWithHeader(
         return;
     };
     defer ctx.allocator.free(decrypted.payload);
+    if (ecn_bits) |e| conn.*.onEcnMark(.Handshake, e);
 
     // RFC 9001 §4.9.1:
     // - Server discards Initial keys after successfully processing first Handshake packet.
@@ -236,8 +234,9 @@ fn processHandshakeResolvedWithHeader(
 
     // RFC 9000 §8.1: Successfully authenticating a packet at the Handshake level
     // proves the client received the server's Initial (which provided handshake keys).
-    // This validates the client's address for anti-amplification purposes.
-    if (conn.*.role == .Server and !conn.*.address_validated) {
+    // This validates the client's address for anti-amplification purposes, if
+    // the packet came from there: a client can have moved since (§9.3).
+    if (conn.*.role == .Server and !conn.*.address_validated and conn_mod.SockAddr.eq(&conn.peer, &peer)) {
         logger.debugPrint("processHandshake: Validating client address after Handshake packet\n", .{});
         conn.*.address_validated = true;
         conn.*.releaseUnvalidatedSlot();

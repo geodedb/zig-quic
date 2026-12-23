@@ -3221,6 +3221,18 @@ pub fn build(b: *std.Build) void {
     b.step("test-connection-teardown", "Verify that nothing uses a connection any more when the endpoint frees it").dependOn(&run_teardown.step);
     if (filter == null) test_step.dependOn(&run_teardown.step);
 
+    const migration_tests = addTst(b, testlog_mod, compat_mod, "tests/test_authenticated_migration.zig", target, optimize);
+    migration_tests.root_module.addImport("quic_api", quic_api_mod);
+    migration_tests.root_module.addImport("quic_config", quic_config_mod);
+    migration_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    migration_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    migration_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    migration_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    migration_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_migration = b.addRunArtifact(migration_tests);
+    b.step("test-authenticated-migration", "Verify that a connection moves only to an address that sent an authenticated packet").dependOn(&run_migration.step);
+    if (filter == null) test_step.dependOn(&run_migration.step);
+
     const insecure_gate_tests = addTst(b, testlog_mod, compat_mod, "tests/test_insecure_testing_gate.zig", target, optimize);
     insecure_gate_tests.root_module.addImport("quic_api", quic_api_mod);
     insecure_gate_tests.root_module.addImport("quic_config", quic_config_mod);

@@ -762,7 +762,10 @@ test "a PATH_RESPONSE gives the place of an unvalidated connection back" {
     try s.injectInitial(5000, .{});
     try testing.expectEqual(@as(u32, 1), s.ep.unvalidated_count.load(.acquire));
     const c = try s.connection();
-    c.path_validation_pending = true;
+    c.sendPathChallenge();
+    // Only the data of a challenge that was sent is an answer.
+    try testing.expect(!c.onPathResponse(@splat(0)));
+    try testing.expectEqual(@as(u32, 1), s.ep.unvalidated_count.load(.acquire));
     try testing.expect(c.onPathResponse(c.path_challenge_data));
     try testing.expect(c.address_validated);
     try testing.expectEqual(@as(u32, 0), s.ep.unvalidated_count.load(.acquire));

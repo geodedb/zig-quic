@@ -42,7 +42,7 @@ pub const Timer = struct {
 /// a lasting socket error held back.
 ///
 /// PTO timers correspond to RFC 9002 §6.2, while PMTUD follows RFC 9000 §14.2.
-pub const TimerKind = enum { Generic, AppAckDelay, PtoInitial, PtoHandshake, PtoApp, Pmtud, LossTime, HandshakeSend };
+pub const TimerKind = enum { Generic, AppAckDelay, PtoInitial, PtoHandshake, PtoApp, Pmtud, LossTime, HandshakeSend, PathValidation };
 
 /// Hash key combining peer address + destination CID for connection lookup.
 ///

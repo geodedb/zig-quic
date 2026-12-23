@@ -118,6 +118,10 @@ pub const FrameResult = struct {
     saw_handshake_done: bool = false,
     /// Whether CONNECTION_CLOSE was received (terminates processing)
     saw_close: bool = false,
+    /// Whether a PATH_RESPONSE validated the peer's address
+    path_validated: bool = false,
+    /// The data of a PATH_CHALLENGE to answer
+    path_challenge: ?frame.PathChallenge = null,
 };
 
 // =============================================================================
@@ -289,7 +293,7 @@ pub fn handleDatagram(
 
             if (pkt_len != 0) {
                 const pkt = packet_storage[0..pkt_len];
-                _ = ctx.conn.sendDirect(ctx.send_fn, ctx.peer, pkt) catch |err| {
+                _ = ctx.conn.sendDirect(ctx.send_fn, ctx.conn.peer, pkt) catch |err| {
                     logger.warn("DATAGRAM echo send failed: {s}", .{@errorName(err)});
                 };
                 ctx.conn.onShortHeaderPacketSent(pkt.len, true);
@@ -571,52 +575,13 @@ pub fn handleStreamDataBlocked(ctx: *FrameContext, sdb: frame.StreamDataBlocked)
 }
 
 /// Handle PATH_CHALLENGE frame (RFC 9000 §19.17).
-/// Responds with PATH_RESPONSE for path validation.
-///
-/// RFC 9000 §8.2: "An endpoint responds to a PATH_CHALLENGE frame by echoing
-/// the data contained in the frame in a PATH_RESPONSE frame."
+/// The caller answers once per packet, after its last frame.
 pub fn handlePathChallenge(
     ctx: *FrameContext,
     pcv: frame.PathChallenge,
 ) !FrameResult {
-    // PATH_RESPONSE is a 1-RTT packet: send it under Connection.mu like
-    // every other, or it can share a packet number (and AEAD nonce) with a
-    // packet an application thread sends (SONNY-4379).
-    ctx.conn.lockForEndpoint();
-    defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-    if (ctx.conn.app_tx_keys) |txk| {
-        var fb: std.ArrayList(u8) = .empty;
-        defer fb.deinit(ctx.allocator.*);
-        const w = @import("compat").arrayListWriter(&fb, ctx.allocator.*);
-        _ = (frame.Frame{ .path_response = pcv }).write(w) catch 0;
-
-        const dcid_sh2 = if (ctx.conn.peer_initial_scid.len > 0)
-            ctx.conn.peer_initial_scid.bytes[0..ctx.conn.peer_initial_scid.len]
-        else
-            &[_]u8{};
-
-        const packet_storage = try ctx.conn.packet_pool.checkout();
-        defer ctx.conn.packet_pool.release(packet_storage);
-        const pkt_len = packet.encodeShortProtectedInto(
-            packet_storage,
-            dcid_sh2,
-            ctx.conn.pn_app_tx,
-            ctx.conn.appPacketNumberLen(ctx.conn.pn_app_tx),
-            fb.items,
-            txk,
-            ctx.conn.tx_key_phase,
-        ) catch 0;
-
-        if (pkt_len != 0) {
-            const pkt = packet_storage[0..pkt_len];
-            _ = ctx.conn.sendDirect(ctx.send_fn, ctx.peer, pkt) catch |err| {
-                logger.warn("PATH_RESPONSE send failed: {s}", .{@errorName(err)});
-            };
-            ctx.conn.onShortHeaderPacketSent(pkt.len, true);
-        }
-    }
-
-    return .{ .saw_ack_eliciting = true };
+    _ = ctx;
+    return .{ .saw_ack_eliciting = true, .path_challenge = pcv };
 }
 
 /// Handle PATH_RESPONSE frame (RFC 9000 §19.18).
@@ -625,13 +590,15 @@ pub fn handlePathChallenge(
 /// RFC 9000 §8.2: "On receiving a PATH_RESPONSE frame, an endpoint can
 /// consider the path validated."
 ///
-/// NOTE: Requires endpoint.onPathValidated() callback - must be called by caller.
+/// The endpoint drops the previous address when `path_validated` is set.
 pub fn handlePathResponse(
     ctx: *FrameContext,
     prv: frame.PathResponse,
 ) FrameResult {
-    _ = ctx.conn.onPathResponse(prv);
-    return .{ .saw_ack_eliciting = true };
+    // Senders read the validation state under Connection.mu.
+    ctx.conn.lockForEndpoint();
+    defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    return .{ .saw_ack_eliciting = true, .path_validated = ctx.conn.onPathResponse(prv) };
 }
 
 /// Handle NEW_TOKEN frame (RFC 9000 §19.7).

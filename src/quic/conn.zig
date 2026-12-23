@@ -39,6 +39,14 @@ pub const AckError = @import("connection/methods_b.zig").AckError;
 pub const ackErrorCloseCode = @import("connection/methods_b.zig").ackErrorCloseCode;
 pub const PmtudState = pmtud_mod.PmtudState;
 
+/// PATH_CHALLENGE frames for one path: one per PTO within the time limit of
+/// three PTOs (RFC 9000 §8.2.4).
+pub const max_path_challenges = 3;
+
+/// An address of the peer, and the hash of the connection ID in the map entry
+/// that a change to it added.
+pub const PeerPath = struct { peer: SockAddr, dcid_hash: ?u64 };
+
 pub const ResetTokenEntry = struct {
     sequence: u64,
     token: [16]u8,
@@ -197,6 +205,16 @@ const PnWindow = struct {
         if (offset >= span) return;
         const idx: u8 = @intCast(offset);
         this.win.set(idx);
+    }
+
+    /// Whether `pn` was not received before. A number below the window counts
+    /// as received (RFC 9000 §12.3).
+    fn isNew(this: *const PnWindow, pn: u64) bool {
+        const span: u64 = 256;
+        if (!this.have_any or pn > this.max) return true;
+        if (this.max - pn >= span) return false;
+        const base: u64 = if (this.max + 1 >= span) this.max + 1 - span else 0;
+        return !this.win.isSet(@intCast(pn - base));
     }
 
     fn buildAckRanges(this: *const PnWindow, out_buf: []frame.AckRange) struct { first_range: u64, ranges_len: usize } {
@@ -876,9 +894,6 @@ pub const Connection = struct {
     address_validated: bool = false,
     bytes_rx_unvalidated: u64 = 0,
     bytes_tx_unvalidated: u64 = 0,
-    /// Bytes of the packet that changed the peer's address, credited before
-    /// that packet is authenticated so that PATH_CHALLENGE can go out.
-    rx_credited_early: u64 = 0,
     /// The anti-amplification limit held back a datagram. The next datagram
     /// from the client sends what is missing. Atomic: a sender may hold
     /// Connection.mu or endpoint_rx_serial_mu.
@@ -911,14 +926,29 @@ pub const Connection = struct {
     peer_disable_active_migration: bool = false,
     /// Last PATH_CHALLENGE payload issued (8 bytes, §19.17).
     path_challenge_data: [8]u8 = .{0} ** 8,
+    /// All challenges sent for the current path. A response to any of them
+    /// validates it (RFC 9000 §8.2.3); the first path_validation_attempts
+    /// entries are in use.
+    path_challenges: [max_path_challenges][8]u8 = .{.{0} ** 8} ** max_path_challenges,
     /// Number of PATH_CHALLENGE probes sent for the current validation attempt.
     path_validation_attempts: u8 = 0,
-    /// Maximum PATH_CHALLENGE probes before marking validation failed.
-    path_validation_max_attempts: u8 = 3,
+    /// Maximum PATH_CHALLENGE probes, at most max_path_challenges.
+    path_validation_max_attempts: u8 = max_path_challenges,
     /// Absolute retry/failure deadline in nanoseconds for the outstanding challenge.
     path_validation_deadline_ns: u64 = 0,
+    /// When validation of the current path fails, whatever was sent.
+    path_validation_limit_ns: u64 = 0,
+    /// The endpoint's timer for path_validation_deadline_ns, or 0.
+    path_validation_timer_id: u64 = 0,
     /// True after retries are exhausted without a matching PATH_RESPONSE.
     path_validation_failed: bool = false,
+    /// Hash of the connection ID in the map entry that the last address
+    /// change added for `peer`; null while `peer` is the first address.
+    peer_dcid_hash: ?u64 = null,
+    /// The address to return to while `peer` is not validated (RFC 9000
+    /// §9.3.2). Written like `peer`: under endpoint_rx_serial_mu, Endpoint.mu
+    /// and `mu`.
+    last_validated_path: ?PeerPath = null,
     /// Track NEW_TOKEN issuance per RFC 9000 §19.7 (servers advertise address validation tokens).
     new_token_pending: bool = false,
     new_token_sent: bool = false,
@@ -1151,6 +1181,10 @@ pub const Connection = struct {
     pub fn trackRecvPnHandshake(self: *Connection, pn_full: u64) void {
         self.pn_handshake.track(pn_full);
     }
+    /// Whether this 1-RTT packet number is received for the first time.
+    pub fn isNewPnApp(self: *const Connection, pn_full: u64) bool {
+        return self.pn_app.isNew(pn_full);
+    }
     /// Track a received PN in App space for ACK generation. RFC 9000 §13.2
     /// requires independent ACK state for the Application packet number space.
     pub fn trackRecvPnApp(self: *Connection, pn_full: u64) void {
@@ -1373,9 +1407,13 @@ pub const Connection = struct {
         self.peer_disable_active_migration = false;
         self.path_challenge_data = .{0} ** 8;
         self.path_validation_attempts = 0;
-        self.path_validation_max_attempts = 3;
+        self.path_validation_max_attempts = max_path_challenges;
         self.path_validation_deadline_ns = 0;
+        self.path_validation_limit_ns = 0;
+        self.path_validation_timer_id = 0;
         self.path_validation_failed = false;
+        self.peer_dcid_hash = null;
+        self.last_validated_path = null;
         self.new_token_pending = false;
         self.new_token_sent = false;
         self.reset_tokens = .empty;
@@ -1493,7 +1531,6 @@ pub const Connection = struct {
         self.address_validated = (role == .Client); // Clients don't need address validation
         self.bytes_rx_unvalidated = 0;
         self.bytes_tx_unvalidated = 0;
-        self.rx_credited_early = 0;
         self.amplification_blocked = .init(false);
         self.initial_ack_owed = false;
         self.initial_flight_owed = false;
@@ -2440,6 +2477,8 @@ pub const Connection = struct {
     pub const sendPathChallengeAt = methods_a.sendPathChallengeAt;
     pub const onPathValidationTimeout = methods_a.onPathValidationTimeout;
     pub const onPathResponse = methods_a.onPathResponse;
+    pub const resetPathValidation = methods_a.resetPathValidation;
+    pub const probePathBeingLeft = methods_a.probePathBeingLeft;
     pub const sendControlFrames = methods_a.sendControlFrames;
     pub const enable0RTT = methods_a.enable0RTT;
     pub const accept0RTT = methods_a.accept0RTT;

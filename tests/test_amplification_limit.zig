@@ -40,6 +40,8 @@ const Meter = struct {
     validated: bool = false,
     /// Lose the datagram with this number.
     drop: ?usize = null,
+    /// Count only what goes to this address.
+    only: ?SockAddr = null,
 
     fn install(self: *Meter, ep: *Endpoint) void {
         self.* = .{ .ep = ep, .inner = ep.transport, .drop = self.drop };
@@ -76,6 +78,7 @@ const Meter = struct {
 
     fn send(raw: *anyopaque, peer: SockAddr, data: []const u8) anyerror!usize {
         const self = from(raw);
+        if (self.only) |only| if (!SockAddr.eq(&only, &peer)) return self.inner.send(peer, data);
         const index = self.datagrams;
         self.datagrams += 1;
         self.sent += data.len;
@@ -471,7 +474,8 @@ test "a client ignores Version Negotiation after any other packet" {
 }
 
 /// A client address that the server does not know, after the handshake. The
-/// meter counts from the change on.
+/// meter counts what passes between the server and this address: when the
+/// connection moves, the validated address that it leaves is probed too.
 const Moved = struct {
     r: Run = undefined,
     s: *Connection = undefined,
@@ -487,6 +491,7 @@ const Moved = struct {
         self.s = self.r.pair.accepted.?;
         self.peer = SockAddr.ipv4(127, 0, 0, 2, 9);
         self.pn = self.r.pair.conn.pn_app_tx + 100;
+        self.r.server.only = self.peer;
         self.r.server.sent = 0;
         self.r.server.received = 0;
         self.r.server.excess = 0;
@@ -552,19 +557,26 @@ test "the limit applies again after the client's address changes" {
     try m.expectCounted();
 }
 
-test "a damaged packet from a new address takes no credit from the next one" {
+test "a damaged packet from a new address changes nothing and gives no credit" {
     try support.skipUnsupported();
     const id = try support.Identity.create();
     defer id.deinit();
     var m: Moved = .{};
     try m.start(&id);
     defer m.r.stop();
+    const old = m.s.peer;
     const damaged = try m.ping(60);
     defer a.free(damaged);
     damaged[damaged.len - 1] ^= 1;
     m.inject(damaged);
-    try m.expectCounted();
+    // Only an authenticated packet moves the connection (RFC 9000 §9.3).
+    try testing.expect(SockAddr.eq(&old, &m.s.peer));
+    try testing.expect(m.s.address_validated);
+    try testing.expectEqual(@as(usize, 0), m.r.server.sent);
+    // The damaged packet counts for no address.
+    m.r.server.received = 0;
     try m.injectPing(60);
+    try testing.expect(m.r.server.sent > 0);
     try m.expectCounted();
 }
 

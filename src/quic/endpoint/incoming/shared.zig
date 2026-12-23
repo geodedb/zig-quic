@@ -19,6 +19,14 @@ pub const ShortHeaderTimingStats = struct {
     ack_send_ns: u64 = 0,
 };
 
+/// Moves a connection to the address that an authenticated packet came from.
+/// `dcid` is the packet's connection ID and `packet_len` its length. Called
+/// with endpoint_rx_serial_mu and an RX reference, without Connection.mu.
+pub const PeerMovedFn = *const fn (endpoint_ctx: *anyopaque, conn: *conn_mod.Connection, peer: conn_mod.SockAddr, dcid: []const u8, packet_len: usize) void;
+
+/// Tells the endpoint that the peer's address is validated. Same rules.
+pub const PathValidatedFn = *const fn (endpoint_ctx: *anyopaque, conn: *conn_mod.Connection) void;
+
 pub const RxContext = struct {
     allocator: *std.mem.Allocator,
     conns: *std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection),
@@ -45,6 +53,9 @@ pub const RxContext = struct {
     stateless_reply_sent: bool = false,
     /// Protects `conns`. Set when the caller does not hold it.
     endpoint_mu: ?*std.Io.Mutex = null,
+    /// Without these (and endpoint_ctx) the peer's address never changes.
+    peer_moved_fn: ?PeerMovedFn = null,
+    path_validated_fn: ?PathValidatedFn = null,
     generated_token_secret: *const [32]u8 = undefined,
     max_connections: usize = 10000,
     /// Endpoint.unvalidated_count, for admission.

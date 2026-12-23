@@ -165,6 +165,8 @@ pub fn shouldReapIdleConnection(last_rx_ns: i128, now_ns: i128, reap_ms: u64) bo
 pub fn closeStaleConnectionsForPeer(ctx: *LifecycleContext, new_conn: *conn_mod.Connection) void {
     // Only run after handshake complete to avoid premature closure
     if (new_conn.app_rx_keys == null) return;
+    // Until it is validated, anyone can claim the address (RFC 9000 §8).
+    if (!new_conn.address_validated) return;
 
     const peer_hash = hashSockaddr(&new_conn.peer.storage, new_conn.peer.len);
 
@@ -180,6 +182,10 @@ pub fn closeStaleConnectionsForPeer(ctx: *LifecycleContext, new_conn: *conn_mod.
 
         const c_peer_hash = hashSockaddr(&c.peer.storage, c.peer.len);
         if (c_peer_hash != peer_hash) continue;
+        // A copied packet can bring a connection here whose peer is elsewhere.
+        // It returns when validation fails (RFC 9000 §9.3.2). One that is still
+        // in its handshake is not spared: its client restarted.
+        if (c.path_validation_pending) continue;
 
         // Mark for closure
         to_close.append(ctx.allocator, c) catch continue;

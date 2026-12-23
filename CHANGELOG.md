@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `popAccepted` and `waitForAccepted` return connections in the order of their arrival.
 - A Retry token no longer works between this version and v0.1.60 or older. Upgrade servers that share `token_secret` together.
 - Several servers behind one address need the same `token_secret`, or a load balancer that chooses by the client's address and port. Otherwise the connection fails if the Initial packet that answers a Retry reaches another server. This can now happen with `enable_retry = false` too.
+- A client discards 1-RTT packets from another address than the one it connected to (RFC 9000 §9). A server on a host with several addresses must answer from the address that was contacted; if it did not, the handshake already failed before. An endpoint of this library that is bound to a wildcard address leaves the source address to the operating system, so on such a host bind it to the address that clients use.
 
 ### Fixed
 
@@ -48,6 +49,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server creates a connection only for an Initial packet that it can decrypt and whose destination connection ID has at least 8 bytes.
 - A client takes the server's connection ID only from a packet that it can decrypt.
 - A server takes at most 16 KiB of CRYPTO data from a client in Initial packets, and holds at most 256 pieces of it that arrive out of order.
+- A server connection moves to a new peer address only after a packet from there has authenticated, has the highest packet number so far, and carries more than path probes (RFC 9000 §9.3). The connection goes back to the last validated address when the peer does, and the map entries of other superseded addresses are removed.
+- A packet gets one PATH_RESPONSE, for its last PATH_CHALLENGE, and the response counts for the anti-amplification limit (RFC 9000 §8.1, §8.2.2). Frames behind a CONNECTION_CLOSE are no longer processed.
+- After a change of the peer's address a lost PATH_CHALLENGE is sent again, and validation ends after three PTOs. Before, one lost packet left the connection at the anti-amplification limit for good. When validation fails, the connection returns to the last validated address (RFC 9000 §8.2.4, §9.3.2).
+- A validated address with another IP starts with the initial congestion window and RTT (§9.4). A new port alone keeps them.
+- When a connection leaves a validated address, that address gets a PATH_CHALLENGE too, and a PATH_CHALLENGE on the path in use is answered with a non-probing packet. A peer that is still there thus gets its connection back (§9.3.3).
+- ECN marks of Handshake and 1-RTT packets count only after decryption. A 1-RTT duplicate is discarded: it was processed again before, with its frames, and counted for ECN, the anti-amplification limit and `dead_conn_reap_ms` (RFC 9000 §12.3).
+- With `dead_conn_reap_ms`, a new connection closes older ones from its address only once that address is validated, and spares a connection that has moved there and is not validated yet.
 
 ## [0.1.60] - 2026-12-21
 
