@@ -3520,7 +3520,11 @@ pub const Endpoint = struct {
         var it = self.conns.iterator();
         while (it.next()) |e| {
             const c = e.value_ptr.*;
-            if (c.closed) continue;
+            if (c.closed) {
+                // Usually noted already; not if memory ran out meanwhile.
+                notifyConnectionClosed(self, c);
+                continue;
+            }
             // Fast same-peer recovery: a freshly-established SERVER connection
             // closes older connections from the same peer address exactly once
             // (stale_swept latch), but not before the peer's Finished is
@@ -3584,6 +3588,17 @@ pub const Endpoint = struct {
         }
     }
 
+    fn reserveForPrune(
+        self: *Endpoint,
+        snapshot: *std.ArrayList(*conn_mod.Connection),
+        set: *std.AutoHashMap(*conn_mod.Connection, void),
+        count: usize,
+    ) !void {
+        try snapshot.ensureTotalCapacity(self.allocator, count);
+        try set.ensureTotalCapacity(@intCast(count));
+        try self.retired.ensureUnusedCapacity(self.allocator, count);
+    }
+
     /// Remove all map entries / timers referencing connections that have transitioned to closed state.
     /// Caller must hold mu. Acquires timer_mu internally for timer cleanup.
     fn pruneClosed(self: *Endpoint) void {
@@ -3591,11 +3606,15 @@ pub const Endpoint = struct {
 
         var closed_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
         defer closed_snapshot.deinit(self.allocator);
+        var closed_set = std.AutoHashMap(*conn_mod.Connection, void).init(self.allocator);
+        defer closed_set.deinit();
 
+        // Reserve everything first. A connection that left closed_conn_set but
+        // did not reach `retired` would never be freed.
         self.closed_conn_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        closed_snapshot.ensureTotalCapacity(self.allocator, self.closed_conn_set.count()) catch |err| {
+        self.reserveForPrune(&closed_snapshot, &closed_set, self.closed_conn_set.count()) catch |err| {
             self.closed_conn_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            logger.debugPrint("[ENDPOINT] closed snapshot allocation failed: {s}\n", .{@errorName(err)});
+            logger.warn("closed connections stay until the next poll: {s}", .{@errorName(err)});
             return;
         };
         var cit = self.closed_conn_set.iterator();
@@ -3608,12 +3627,6 @@ pub const Endpoint = struct {
 
         if (closed_snapshot.items.len == 0) return;
 
-        var closed_set = std.AutoHashMap(*conn_mod.Connection, void).init(self.allocator);
-        defer closed_set.deinit();
-        closed_set.ensureTotalCapacity(@intCast(closed_snapshot.items.len)) catch |err| {
-            logger.debugPrint("[ENDPOINT] closed set allocation failed: {s}\n", .{@errorName(err)});
-            return;
-        };
         for (closed_snapshot.items) |conn| {
             if (conn.closed) closed_set.putAssumeCapacity(conn, {});
         }
@@ -3625,7 +3638,7 @@ pub const Endpoint = struct {
         while (map_it.next()) |entry| {
             if (closed_set.contains(entry.value_ptr.*)) {
                 keys_to_remove.append(self.allocator, entry.key_ptr.*) catch |err| {
-                    logger.err("closed prune keys.append failed (OOM): {s}", .{@errorName(err)});
+                    logger.warn("closed connection stays in the table until the next sweep: {s}", .{@errorName(err)});
                 };
             }
         }
@@ -3666,10 +3679,7 @@ pub const Endpoint = struct {
             const conn = entry.key_ptr.*;
             if (use_retired_seen) {
                 if (retired_seen.contains(conn)) continue;
-                self.retired.append(self.allocator, conn) catch |err| {
-                    logger.err("retired.append failed (OOM): {s}", .{@errorName(err)});
-                    continue;
-                };
+                self.retired.appendAssumeCapacity(conn);
                 self.noteRetired(conn);
                 retired_seen.putAssumeCapacity(conn, {});
             } else {
@@ -3681,10 +3691,7 @@ pub const Endpoint = struct {
                     }
                 }
                 if (!already_retired) {
-                    self.retired.append(self.allocator, conn) catch |err| {
-                        logger.err("retired.append failed (OOM): {s}", .{@errorName(err)});
-                        continue;
-                    };
+                    self.retired.appendAssumeCapacity(conn);
                     self.noteRetired(conn);
                 }
             }

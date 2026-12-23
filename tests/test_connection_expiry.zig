@@ -440,6 +440,34 @@ test "freeing many connections searches the route cache once per batch" {
     }
 }
 
+test "running out of memory while closed connections are removed loses none" {
+    try support.skipUnsupported();
+    var cfg = serverConfig();
+    cfg.defer_accept_until_stream = true;
+    const peer = @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 9);
+    var failures: usize = 0;
+    for (0..40) |nth| {
+        errdefer std.debug.print("allocation {d} failed\n", .{nth});
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var server = try Endpoint.init(failing.allocator(), "127.0.0.1:0", &cfg);
+        defer server.deinit();
+        for (0..3) |i| {
+            const initial = try malformedInitial(i);
+            defer testing.allocator.free(initial);
+            server.testInject(peer, initial);
+        }
+        try testing.expectEqual(@as(u32, 3), server.half_open_count.load(.acquire));
+        failing.fail_index = failing.alloc_index + nth;
+        _ = server.pollWithStats(0) catch |err| try testing.expectEqual(error.OutOfMemory, err);
+        failures += @intFromBool(failing.has_induced_failure);
+        failing.fail_index = std.math.maxInt(usize);
+        // The sweep finds what the failed poll left in the table.
+        for (0..2) |_| try sweepAfter(&server, 0);
+        try expectEmpty(&server);
+    }
+    try testing.expect(failures > 0);
+}
+
 test "10,000 failed connections leave no memory behind" {
     try support.skipUnsupported();
     const cycles = 2500; // for each of the four combinations
