@@ -431,6 +431,39 @@ fn needsRetry(ctx: *const RxContext) bool {
     return count.load(.acquire) >= unvalidatedLimit(ctx.max_connections);
 }
 
+/// What a Retry token is bound to. The token module authenticates it as the
+/// client's address. A NEW_TOKEN token, which this server does not issue, is
+/// for later connections and must not be bound to a port or connection ID.
+const RetryBinding = struct {
+    bytes: [1 + 16 + 2 + 20]u8,
+    len: usize,
+
+    /// `server_cid` is the source connection ID of the Retry, which the client
+    /// uses as destination from then on (RFC 9000 §7.2). null if no token can
+    /// be bound to these values.
+    fn init(peer: *const conn_mod.SockAddr, server_cid: []const u8) ?RetryBinding {
+        const ip = peer.getIpBytes();
+        if (ip.len == 0 or server_cid.len > 20) return null;
+        var self: RetryBinding = .{ .bytes = undefined, .len = 0 };
+        // The length keeps an IPv4 binding apart from an IPv6 one.
+        self.append(&.{@intCast(ip.len)});
+        self.append(ip);
+        // The port follows the family in both socket address types.
+        self.append(std.mem.asBytes(&peer.storage)[2..4]);
+        self.append(server_cid);
+        return self;
+    }
+
+    fn append(self: *RetryBinding, data: []const u8) void {
+        @memcpy(self.bytes[self.len..][0..data.len], data);
+        self.len += data.len;
+    }
+
+    fn slice(self: *const RetryBinding) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 // CANARY: REQ=REQ-QUIC-HC-082; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ConnectionLimitMapEntryBudget; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
 //
 // Server connections are registered in the endpoint map under both the
@@ -513,29 +546,28 @@ pub fn prepareInitialConnection(
         if (header.dcid.len < min_initial_dcid_len) return .consumed;
 
         const token_mod = @import("token");
-        const client_ip_bytes = peer.getIpBytes();
         const secret = ctx.cfg.token_secret orelse ctx.generated_token_secret;
         const now_ns: i128 = compat.nanoTimestamp();
         const now_ms: u64 = @intCast(if (now_ns > 0) @as(u128, @intCast(now_ns)) / std.time.ns_per_ms else 0);
         var retry_odcid_buf: [20]u8 = undefined;
         // Also without enable_retry: a Retry may have gone out at the limit.
-        const retry_odcid = if (token_bytes.len > 0)
-            token_mod.verifyAndExtractDcid(token_bytes, client_ip_bytes, secret, now_ms, &retry_odcid_buf)
-        else
-            null;
+        const retry_odcid = odcid: {
+            if (token_bytes.len == 0) break :odcid null;
+            const binding = RetryBinding.init(&peer, header.dcid) orelse break :odcid null;
+            break :odcid token_mod.verifyAndExtractDcid(token_bytes, binding.slice(), secret, now_ms, &retry_odcid_buf);
+        };
 
         if (retry_odcid == null and needsRetry(ctx)) {
-            if (client_ip_bytes.len == 0) return .consumed;
-
             var retry_scid: [8]u8 = undefined;
             // Fail closed (QC-04): on entropy failure, drop rather than send a
             // Retry with a predictable SCID. The client will retransmit its
             // Initial and the Retry can be issued once entropy is available.
             @import("compat").secureRandomBytes(&retry_scid) catch return .consumed;
 
+            const binding = RetryBinding.init(&peer, &retry_scid) orelse return .consumed;
             const retry_tok = token_mod.encode(
                 ctx.allocator.*,
-                client_ip_bytes,
+                binding.slice(),
                 header.dcid,
                 secret,
                 ctx.cfg.token_expiry_ms,
@@ -742,14 +774,15 @@ pub fn processInitialResolved(
     var token_valid = false;
     if (conn.role == .Server and !conn.address_validated and token_bytes.len > 0) {
         const token_mod = @import("token");
-        const client_ip_bytes = peer.getIpBytes();
         // Use user-provided secret if available, otherwise use the cryptographically
         // random secret generated at endpoint init (never use a hardcoded fallback)
         const secret = ctx.cfg.token_secret orelse ctx.generated_token_secret;
         const now_ns: i128 = compat.nanoTimestamp();
         const now_ms: u64 = @intCast(if (now_ns > 0) @as(u128, @intCast(now_ns)) / std.time.ns_per_ms else 0);
 
-        token_valid = token_mod.verify(token_bytes, client_ip_bytes, secret, now_ms);
+        if (RetryBinding.init(&peer, header.dcid)) |binding| {
+            token_valid = token_mod.verify(token_bytes, binding.slice(), secret, now_ms);
+        }
     }
 
     // PHASE 42 PART 7 FIX: Auto-validate localhost addresses to avoid unnecessary amplification limits
@@ -775,15 +808,14 @@ pub fn processInitialResolved(
     // If address still not validated, consider issuing Retry (RFC 9000 §8.1.1)
     if (conn.role == .Server and !conn.address_validated and !token_valid and ctx.cfg.enable_retry) {
         const token_mod = @import("token");
-        const client_ip_bytes = peer.getIpBytes();
         // Use user-provided secret if available, otherwise use the cryptographically
         // random secret generated at endpoint init (never use a hardcoded fallback)
         const secret = ctx.cfg.token_secret orelse ctx.generated_token_secret;
 
-        // Generate Retry token bound to client IP and ODCID
+        const binding = RetryBinding.init(&peer, conn.our_scid.bytes[0..conn.our_scid.len]) orelse return;
         const retry_tok = token_mod.encode(
             ctx.allocator.*,
-            client_ip_bytes,
+            binding.slice(),
             header.dcid,
             secret,
             ctx.cfg.token_expiry_ms,

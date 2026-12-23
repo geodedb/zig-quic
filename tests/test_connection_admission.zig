@@ -561,3 +561,53 @@ test "a packet that does not authenticate leaves no connection ID for the Client
         try testing.expectEqualSlices(u8, c.our_scid.bytes[0..c.our_scid.len], s.peer_initial_scid.bytes[0..s.peer_initial_scid.len]);
     }
 }
+
+test "a Retry token is valid only for its port and connection ID" {
+    var s: Server = undefined;
+    try s.start(.{ .alpn = &.{}, .enable_retry = true });
+    defer s.stop();
+    try s.injectInitial(5000, .{});
+    const retry = try s.takeRetry();
+    defer a.free(retry.bytes);
+    const other_id = [_]u8{ 7, 7, 7, 7, 7, 7, 7, 7 };
+
+    // It counts as no token anywhere else, which draws another Retry.
+    try s.injectInitial(5001, .{ .dcid = retry.scid, .token = retry.token });
+    a.free((try s.takeRetry()).bytes);
+    try s.injectInitial(5000, .{ .dcid = &other_id, .token = retry.token });
+    a.free((try s.takeRetry()).bytes);
+    try s.expectConnections(0);
+
+    // The client may send several packets with it, also in one datagram.
+    try s.injectInitial(5000, .{ .dcid = retry.scid, .token = retry.token, .pn = 1 });
+    try s.expectConnections(1);
+    var datagram: std.ArrayList(u8) = .empty;
+    defer datagram.deinit(a);
+    for (2..4) |pn| try (Initial{ .dcid = retry.scid, .token = retry.token, .pn = @intCast(pn), .size = 600 }).append(&datagram);
+    s.inject(5000, datagram.items);
+    try s.expectConnections(1);
+    try testing.expectEqual(@as(u64, 3), (try s.connection()).pn_initial.max);
+
+    // No second connection with another ID.
+    s.ep.captureClear();
+    try s.injectInitial(5000, .{ .dcid = &other_id, .token = retry.token });
+    a.free((try s.takeRetry()).bytes);
+    try s.expectConnections(1);
+}
+
+test "a Retry token does not validate the address for another connection" {
+    var s: Server = undefined;
+    // One unvalidated connection is the limit, so the second draws a Retry.
+    try s.start(.{ .alpn = &.{}, .enable_retry = false, .max_connections = 2 });
+    defer s.stop();
+    try s.injectInitial(5000, .{});
+    try s.expectConnections(1);
+    s.ep.captureClear();
+    try s.injectInitial(5000, .{ .dcid = &.{ 7, 7, 7, 7, 7, 7, 7, 7 } });
+    const retry = try s.takeRetry();
+    defer a.free(retry.bytes);
+    try s.injectInitial(5000, .{ .token = retry.token, .pn = 1 });
+    const c = try s.connection();
+    try testing.expectEqual(@as(u64, 1), c.pn_initial.max);
+    try testing.expect(!c.address_validated);
+}
