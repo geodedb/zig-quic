@@ -46,21 +46,47 @@ fn buildServerTransportParams(alloc: std.mem.Allocator) ![]u8 {
     return try params.encode(alloc);
 }
 
-fn buildClientHelloWithKeyShare(
-    alloc: std.mem.Allocator,
-    alpn: ?[]const []const u8,
-    signature_schemes: []const u16,
-    psk_identity: ?[]const u8,
-    key_share_group: u16,
+/// What a client sends. It has an empty connection ID, which it must still
+/// name (RFC 9000 §7.3).
+fn buildClientTransportParams(alloc: std.mem.Allocator) ![]u8 {
+    var params = transport_params.TransportParams{
+        .max_idle_timeout = 30,
+        .initial_max_data = 65536,
+        .initial_max_stream_data_bidi_local = 32768,
+        .initial_max_streams_bidi = 4,
+        .initial_source_connection_id = &.{},
+    };
+    return try params.encode(alloc);
+}
+
+const ClientHelloOptions = struct {
+    alpn: ?[]const []const u8 = null,
+    signature_schemes: []const u16 = default_signature_schemes[0..],
+    psk_identity: ?[]const u8 = null,
+    key_share_group: u16 = 0x001d,
     key_share_bytes: []const u8,
-) ![]u8 {
+    /// Null picks one. The second ClientHello repeats the first one's.
+    random: ?[32]u8 = null,
+    /// Echo of the cookie in a HelloRetryRequest.
+    cookie: ?[]const u8 = null,
+    /// RFC 9001 §8.2 makes the extension mandatory.
+    with_transport_params: bool = true,
+};
+
+fn buildClientHello(alloc: std.mem.Allocator, options: ClientHelloOptions) ![]u8 {
+    const alpn = options.alpn;
+    const signature_schemes = options.signature_schemes;
+    const psk_identity = options.psk_identity;
+    const key_share_group = options.key_share_group;
+    const key_share_bytes = options.key_share_bytes;
+
     var body = try std.ArrayList(u8).initCapacity(alloc, 0);
     defer body.deinit(alloc);
 
     try body.appendSlice(alloc, &.{ 0x03, 0x03 });
 
     var rnd: [32]u8 = undefined;
-    compat.randomBytes(&rnd);
+    if (options.random) |random| rnd = random else compat.randomBytes(&rnd);
     try body.appendSlice(alloc, &rnd);
 
     try body.append(alloc, 0);
@@ -148,6 +174,21 @@ fn buildClientHelloWithKeyShare(
         }
     }
 
+    if (options.with_transport_params) {
+        const client_tp = try buildClientTransportParams(alloc);
+        defer alloc.free(client_tp);
+        try appendExtension(&ext_buf, alloc, 0x0039, client_tp);
+    }
+
+    if (options.cookie) |cookie| {
+        var data = try std.ArrayList(u8).initCapacity(alloc, 2 + cookie.len);
+        defer data.deinit(alloc);
+        data.appendSliceAssumeCapacity(&.{ @intCast(cookie.len >> 8), @intCast(cookie.len & 0xff) });
+        data.appendSliceAssumeCapacity(cookie);
+        try appendExtension(&ext_buf, alloc, 0x002c, data.items);
+    }
+
+    // pre_shared_key has to be the last extension (RFC 8446 §4.2.11).
     if (psk_identity) |identity| {
         // psk_key_exchange_modes (0x002d) offering psk_dhe_ke (0x01)
         try ext_buf.appendSlice(alloc, &.{ 0x00, 0x2d, 0x00, 0x02, 0x01, 0x01 });
@@ -183,23 +224,33 @@ fn buildClientHelloWithKeyShare(
     return result;
 }
 
+fn appendExtension(out: *std.ArrayList(u8), alloc: std.mem.Allocator, extension_type: u16, data: []const u8) !void {
+    var header: [4]u8 = undefined;
+    std.mem.writeInt(u16, header[0..2], extension_type, .big);
+    std.mem.writeInt(u16, header[2..4], @intCast(data.len), .big);
+    try out.appendSlice(alloc, &header);
+    try out.appendSlice(alloc, data);
+}
+
+fn x25519PublicKey() ![32]u8 {
+    var sk: [32]u8 = undefined;
+    compat.randomBytes(&sk);
+    return std.crypto.dh.X25519.recoverPublicKey(sk);
+}
+
 fn buildStandardClientHello(
     alloc: std.mem.Allocator,
     alpn: ?[]const []const u8,
     signature_schemes: []const u16,
     psk_identity: ?[]const u8,
 ) ![]u8 {
-    var sk: [32]u8 = undefined;
-    compat.randomBytes(&sk);
-    const pk = try std.crypto.dh.X25519.recoverPublicKey(sk);
-    return buildClientHelloWithKeyShare(
-        alloc,
-        alpn,
-        signature_schemes,
-        psk_identity,
-        0x001d,
-        pk[0..],
-    );
+    const pk = try x25519PublicKey();
+    return buildClientHello(alloc, .{
+        .alpn = alpn,
+        .signature_schemes = signature_schemes,
+        .psk_identity = psk_identity,
+        .key_share_bytes = &pk,
+    });
 }
 
 fn computeTranscriptHash(data: []const u8) [ks.H.digest_length]u8 {
@@ -278,11 +329,62 @@ test "context captures ClientHello ALPN list" {
 }
 
 test "context accepts second ClientHello after HelloRetryRequest" {
-    // TODO: TLS library HRR state machine needs key_share group validation
-    // after state reset. The server's CH parser rejects the second CH because
-    // it doesn't find the x25519 key_share in the parsed extensions after HRR
-    // state transition. Fix requires TLS library changes to processServerFlight.
-    return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+
+    const server_tp = try buildServerTransportParams(alloc);
+    defer alloc.free(server_tp);
+
+    const config = tls13.Config{ .allocator = alloc, .role = .Server, .quic_transport_parameters = server_tp, .server_cert_der = test_certs.server_cert_der, .server_key_der = test_certs.server_key_der, .allow_insecure = .testing_only_i_know_what_i_am_doing };
+    var ctx = try tls13.Context.init(config, .{});
+    defer ctx.deinit();
+
+    // The first ClientHello has a P-256 share only, but also names x25519.
+    var random: [32]u8 = undefined;
+    compat.randomBytes(&random);
+    const p256_share = [_]u8{0x04} ++ [_]u8{0x55} ** 64;
+    const first = try buildClientHello(alloc, .{ .key_share_group = 0x0017, .key_share_bytes = &p256_share, .random = random });
+    defer alloc.free(first);
+    try ctx.processCrypto(.Initial, first);
+
+    const retry_bytes = try ctx.pollCrypto(alloc, .Initial);
+    defer alloc.free(retry_bytes);
+    const retry_msg = (try tls13.parseHandshakeOne(retry_bytes)).?;
+    const retry = try tls13.parseHelloRetryRequest(retry_msg.body);
+    try std.testing.expectEqual(@as(u16, 0x001d), @intFromEnum(retry.selected_group));
+    try std.testing.expect(!ctx.secrets.slot(.Handshake, .send).valid);
+
+    const pk = try x25519PublicKey();
+    const second = try buildClientHello(alloc, .{ .key_share_bytes = &pk, .random = random, .cookie = retry.cookie.? });
+    defer alloc.free(second);
+    try ctx.processCrypto(.Initial, second);
+
+    try std.testing.expectEqual(tls13.HandshakePhase.keys_installed, ctx.phase);
+    try std.testing.expectEqualSlices(u8, &pk, ctx.clientHello().?.key_share.key);
+    const hello_bytes = try ctx.pollCrypto(alloc, .Initial);
+    defer alloc.free(hello_bytes);
+    const hello_msg = (try tls13.parseHandshakeOne(hello_bytes)).?;
+    try std.testing.expectEqual(tls13.HsType.server_hello, hello_msg.typ);
+    // A ServerHello this time: a HelloRetryRequest repeats a fixed random.
+    try std.testing.expect(!std.mem.eql(u8, retry_msg.body[2..34], hello_msg.body[2..34]));
+}
+
+// RFC 9001 §8.2: without the extension the handshake must not go on.
+test "server refuses a ClientHello without QUIC transport parameters" {
+    const alloc = std.testing.allocator;
+
+    const server_tp = try buildServerTransportParams(alloc);
+    defer alloc.free(server_tp);
+
+    const config = tls13.Config{ .allocator = alloc, .role = .Server, .quic_transport_parameters = server_tp, .server_cert_der = test_certs.server_cert_der, .server_key_der = test_certs.server_key_der, .allow_insecure = .testing_only_i_know_what_i_am_doing };
+    var ctx = try tls13.Context.init(config, .{});
+    defer ctx.deinit();
+
+    const pk = try x25519PublicKey();
+    const ch = try buildClientHello(alloc, .{ .key_share_bytes = &pk, .with_transport_params = false });
+    defer alloc.free(ch);
+
+    try std.testing.expectError(tls13.HandshakeError.MissingTransportParameters, ctx.processCrypto(.Initial, ch));
+    try std.testing.expectEqual(tls13.HandshakePhase.terminated, ctx.phase);
 }
 
 test "context captures pre_shared_key offer" {
@@ -369,14 +471,16 @@ test "server emits ServerHello flight with Finished" {
 
     // With real certs the server sends Certificate + CertificateVerify before Finished.
     // Skip any non-Finished messages until we reach Finished.
-    while (remaining.len > 0) {
+    var finished_seen = false;
+    while (remaining.len > 0 and !finished_seen) {
         const msg = (try tls13.parseHandshakeOne(remaining)).?;
         remaining = remaining[msg.n..];
         if (msg.typ == tls13.HsType.finished) {
             try std.testing.expectEqual(@as(usize, ks.H.digest_length), msg.body.len);
-            break;
+            finished_seen = true;
         }
     }
+    try std.testing.expect(finished_seen);
 
     try std.testing.expectEqual(@as(usize, 0), remaining.len);
 
@@ -454,10 +558,34 @@ test "server verifies client Finished and derives application secrets" {
     try std.testing.expect(meta.local_transport_parameters != null);
 }
 
+/// Bring `ctx`, a server, to the point where it waits for the client's
+/// Finished, and deliver one. `flip` is XORed into its first byte.
+fn deliverClientFinished(alloc: std.mem.Allocator, ctx: *tls13.Context, alpn: []const []const u8, flip: u8) !void {
+    const ch = try buildStandardClientHello(alloc, alpn, default_signature_schemes[0..], null);
+    defer alloc.free(ch);
+    try ctx.processCrypto(.Initial, ch);
+
+    const initial_bytes = try ctx.pollCrypto(alloc, .Initial);
+    defer alloc.free(initial_bytes);
+    const handshake_bytes = try ctx.pollCrypto(alloc, .Handshake);
+    defer alloc.free(handshake_bytes);
+
+    const recv_slot = ctx.secrets.slot(.Handshake, .recv);
+    try std.testing.expect(recv_slot.valid);
+    try std.testing.expectEqual(tls13.HandshakePhase.keys_installed, ctx.phase);
+
+    var transcript_snapshot = ctx.transcripts.handshake;
+    const transcript_hash = transcript_snapshot.finalize(.sha256);
+    var verify_data = tls13.deriveFinishedVerifyData(.sha256, &recv_slot.value, transcript_hash);
+    verify_data.sliceMut()[0] ^= flip;
+
+    const client_finished = try tls13.encodeHandshake(alloc, .finished, verify_data.slice());
+    defer alloc.free(client_finished);
+    try ctx.processCrypto(.Handshake, client_finished);
+}
+
 test "server rejects tampered client Finished" {
-    var gpa = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const alloc = gpa.allocator();
+    const alloc = std.testing.allocator;
 
     const server_tp = try buildServerTransportParams(alloc);
     defer alloc.free(server_tp);
@@ -472,38 +600,37 @@ test "server rejects tampered client Finished" {
         .server_key_der = test_certs.server_key_der,
         .allow_insecure = .testing_only_i_know_what_i_am_doing,
     };
-    var ctx = try tls13.Context.init(config, .{});
+    const callbacks = tls13.Callbacks{
+        .on_peer_finished = testOnPeerFinished,
+        .on_handshake_complete = testOnHandshakeComplete,
+    };
+
+    // Control: the same steps with the Finished as it should be.
+    peer_finished_callback_count = 0;
+    handshake_complete_callback_count = 0;
+    {
+        var ctx = try tls13.Context.init(config, callbacks);
+        defer ctx.deinit();
+        try deliverClientFinished(alloc, &ctx, server_alpn[0..], 0);
+        try std.testing.expect(ctx.handshakeComplete());
+        try std.testing.expectEqual(@as(usize, 1), peer_finished_callback_count);
+        try std.testing.expectEqual(@as(usize, 1), handshake_complete_callback_count);
+    }
+
+    peer_finished_callback_count = 0;
+    handshake_complete_callback_count = 0;
+    var ctx = try tls13.Context.init(config, callbacks);
     defer ctx.deinit();
+    try std.testing.expectError(tls13.HandshakeError.FinishedVerifyFailed, deliverClientFinished(alloc, &ctx, server_alpn[0..], 0x01));
 
-    const ch = try buildStandardClientHello(alloc, server_alpn[0..], default_signature_schemes[0..], null);
-    defer alloc.free(ch);
-
-    try ctx.processCrypto(.Initial, ch);
-
-    const initial_bytes = try ctx.pollCrypto(alloc, .Initial);
-    defer alloc.free(initial_bytes);
-
-    const handshake_bytes = try ctx.pollCrypto(alloc, .Handshake);
-    defer alloc.free(handshake_bytes);
-
-    const recv_slot = ctx.secrets.slot(.Handshake, .recv);
-    try std.testing.expect(recv_slot.valid);
-
-    var transcript_snapshot = ctx.transcripts.handshake;
-    const transcript_hash = transcript_snapshot.finalize(.sha256);
-    var verify_data = tls13.deriveFinishedVerifyData(.sha256, &recv_slot.value, transcript_hash);
-    // Corrupt the verify data by flipping a bit (verify_data is Secret, need to get mutable slice)
-    var verify_data_bytes = verify_data.sliceMut();
-    verify_data_bytes[0] ^= 0x01;
-
-    const client_finished = try tls13.encodeHandshake(alloc, .finished, verify_data.slice());
-    defer alloc.free(client_finished);
-
-    try std.testing.expectError(tls13.HandshakeError.FinishedVerifyFailed, ctx.processCrypto(.Handshake, client_finished));
+    // Every TLS error is final: the session ends and its secrets are wiped.
     try std.testing.expect(!ctx.handshakeComplete());
-    try std.testing.expectEqual(tls13.HandshakePhase.keys_installed, ctx.phase);
+    try std.testing.expectEqual(tls13.HandshakePhase.terminated, ctx.phase);
+    try std.testing.expect(!ctx.secrets.slot(.Handshake, .recv).valid);
     try std.testing.expect(!ctx.secrets.slot(.Application, .send).valid);
     try std.testing.expect(!ctx.secrets.slot(.Application, .recv).valid);
+    try std.testing.expectEqual(@as(usize, 0), peer_finished_callback_count);
+    try std.testing.expectEqual(@as(usize, 0), handshake_complete_callback_count);
 }
 
 test "server records negotiated signature algorithm" {
@@ -632,14 +759,16 @@ test "server negotiates ALPN when offered" {
 
     // With real certs the server sends Certificate + CertificateVerify before Finished.
     // Skip any non-Finished messages until we reach Finished.
-    while (remaining.len > 0) {
+    var finished_seen = false;
+    while (remaining.len > 0 and !finished_seen) {
         const msg = (try tls13.parseHandshakeOne(remaining)).?;
         remaining = remaining[msg.n..];
         if (msg.typ == tls13.HsType.finished) {
             try std.testing.expectEqual(@as(usize, ks.H.digest_length), msg.body.len);
-            break;
+            finished_seen = true;
         }
     }
+    try std.testing.expect(finished_seen);
     try std.testing.expectEqual(@as(usize, 0), remaining.len);
 }
 
