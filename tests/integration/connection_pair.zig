@@ -185,6 +185,8 @@ pub const ConnectionPair = struct {
         // 1. Create client connection (doesn't send Initial packet yet)
         testlog.print("[ConnectionPair] Creating client connection...\n", .{});
         const client_conn = try self.client.endpoint.connectClient("127.0.0.1:443");
+        // The client checks that the certificate belongs to this server.
+        try client_conn.setServerName(endpoint_loopback_helpers.server_name);
         testlog.print("[ConnectionPair] Client connection created\n", .{});
 
         // 2. Send Initial packet with ClientHello to start handshake
