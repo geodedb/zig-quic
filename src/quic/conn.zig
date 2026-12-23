@@ -278,6 +278,7 @@ const AckDesc = struct { largest: u64, first_range: u64, ranges: []const frame.A
 const stream_mod = @import("connection/stream.zig");
 const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
 const recv_credit_mod = @import("connection/recv_credit.zig");
+const stream_end_mod = @import("connection/stream_end.zig");
 pub const crypto_retx = @import("connection/crypto_retx.zig");
 const stream_retire = @import("connection/stream_retire.zig");
 const stream_discard = @import("connection/stream_discard.zig");
@@ -868,6 +869,9 @@ pub const Connection = struct {
     conn_consumed_total: u64 = 0,
     /// Torn down streams on which the peer may still send.
     aborted_recv: std.AutoHashMapUnmanaged(u64, recv_credit_mod.AbortedRecv) = .empty,
+    /// Ends of streams that the peer could not be told yet
+    /// (connection/stream_end.zig).
+    pending_stream_ends: std.ArrayList(stream_end_mod.StreamEnd) = .empty,
     /// When DATA_BLOCKED was last answered.
     data_blocked_answered_ns: i128 = 0,
     // Address validation / anti-amplification
@@ -1464,6 +1468,7 @@ pub const Connection = struct {
         self.conn_recv_highest_total = 0;
         self.conn_consumed_total = 0;
         self.aborted_recv = .empty;
+        self.pending_stream_ends = .empty;
         self.data_blocked_answered_ns = 0;
         self.address_validated = (role == .Client); // Clients don't need address validation
         self.bytes_rx_unvalidated = 0;
@@ -1682,6 +1687,7 @@ pub const Connection = struct {
         self.peer_stream_gaps.deinit(self.allocator.*);
         self.aborted_recv.deinit(self.allocator.*);
         self.stream_ends.deinit(self.allocator.*);
+        self.pending_stream_ends.deinit(self.allocator.*);
         self.deinitControlTracking();
         self.retx_diag.deinit(self.allocator.*);
         if (self.app_stream_retx_init) {
@@ -2349,6 +2355,7 @@ pub const Connection = struct {
     const methods_discard = stream_discard.bind(@This());
     const methods_writable = @import("connection/writable.zig").bind(@This());
     const methods_credit = recv_credit_mod.bind(@This());
+    const methods_stream_end = stream_end_mod.bind(@This());
     const methods_ctrl = ctrl_retx_mod.bind(@This());
     const methods_crypto = crypto_retx.bind(@This());
 
@@ -2500,6 +2507,7 @@ pub const Connection = struct {
     pub const acquireLocalCid = methods_c.acquireLocalCid;
     pub const issueNewConnectionIdRotating = methods_c.issueNewConnectionIdRotating;
 
+    pub const hasStreamState = methods_retire.hasStreamState;
     pub const isStreamRetired = methods_retire.isStreamRetired;
     pub const admitStream = methods_retire.admitStream;
     pub const maybeRetireStream = methods_retire.maybeRetireStream;
@@ -2518,6 +2526,9 @@ pub const Connection = struct {
     pub const noteStreamAborted = methods_credit.noteStreamAborted;
     pub const tooManyAbortedStreams = methods_credit.tooManyAbortedStreams;
     pub const dropRetiredData = methods_credit.dropRetiredData;
+    pub const unendedSendSize = methods_stream_end.unendedSendSize;
+    pub const endStreamAtPeer = methods_stream_end.endStreamAtPeer;
+    pub const flushStreamEnds = methods_stream_end.flushStreamEnds;
     pub const requirePeerStreamCredit = methods_writable.requirePeerStreamCredit;
     pub const waitForCredit = methods_writable.waitForCredit;
     pub const wakeStream = methods_writable.wakeStream;

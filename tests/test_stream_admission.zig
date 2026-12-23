@@ -378,7 +378,10 @@ test "a torn-down stream occupies its slot until the peer ends it" {
     const server = pair.accepted.?;
     const id = try pair.conn.openStream(true);
     try deliver(&pair, pair.conn, server, &.{stream(id, 0, "a", false)});
+    // A peer that does not answer STOP_SENDING.
+    pair.conn.stream_send_state = .DataSent;
     teardown(server, id);
+    for (0..20) |_| try pair.poll();
     try testing.expect(server.aborted_recv.contains(id));
     // Else the peer could leave such streams behind without end.
     try testing.expectEqual(stream_limit, server.local_max_streams_bidi);
@@ -397,6 +400,9 @@ test "our own torn-down streams are limited while the peer leaves them open" {
     try startPair(&pair);
     defer pair.stop();
     const server = pair.accepted.?;
+    // The client does not hear of these streams, which it would refuse.
+    var gate = LostPackets{};
+    gate.install(server);
     server.peer_max_streams_bidi = 1 << 20;
     for (0..Connection.max_aborted_local_streams) |_| teardown(server, try server.openStream(true));
     try testing.expectError(error.OutOfStreams, server.openStream(true));
@@ -406,6 +412,149 @@ test "our own torn-down streams are limited while the peer leaves them open" {
     try deliver(&pair, pair.conn, server, &.{reset(1)});
     try testing.expect(!server.closed);
     _ = try server.openStream(true);
+}
+
+/// Poll until `done` holds for the server.
+fn pollUntil(pair: *Pair, ctx: anytype, done: *const fn (*Pair, @TypeOf(ctx)) bool) !void {
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (!done(pair, ctx)) {
+        if (nowMs() >= deadline) return error.ConditionNotReached;
+        try pair.poll();
+    }
+}
+
+fn noneAborted(pair: *Pair, _: void) bool {
+    return pair.accepted.?.aborted_recv.count() == 0;
+}
+
+fn retiredByClient(pair: *Pair, id: u64) bool {
+    return pair.conn.isStreamRetired(id);
+}
+
+fn slots(c: *const Connection, uni: bool) u64 {
+    return if (uni) c.local_max_streams_uni else c.local_max_streams_bidi;
+}
+
+/// Write to `id` until the peer's credit is used up.
+fn writeUntilBlocked(pair: *Pair, id: u64) !void {
+    const data = [_]u8{0x61} ** 500;
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (nowMs() < deadline) {
+        _ = pair.conn.writeStream(id, &data, false) catch |err| switch (err) {
+            error.FlowControlBlocked => return,
+            else => return err,
+        };
+        try pair.poll();
+    }
+    return error.NeverBlocked;
+}
+
+test "tearing a stream down makes the peer end it" {
+    try skipUnsupported();
+    for ([_]bool{ false, true }) |uni| {
+        errdefer std.debug.print("unidirectional: {}\n", .{uni});
+        var pair = limits.newPair(false, false);
+        pair.server_cfg.max_stream_data = 4000;
+        try pair.start();
+        defer pair.stop();
+        try limits.finishHandshake(&pair);
+        const server = pair.accepted.?;
+        // Stream 0 has its own send state; the second one is like all others.
+        for (0..2) |i| {
+            const id = try pair.conn.openStream(!uni);
+            // More than a window: the peer cannot reach its FIN any more.
+            try writeUntilBlocked(&pair, id);
+            const before = slots(server, uni);
+            teardown(server, id);
+            try pollUntil(&pair, {}, noneAborted);
+            try testing.expectEqual(before + 1, slots(server, uni));
+            try testing.expectEqual(4000 * (i + 1), server.conn_recv_highest_total);
+            try testing.expectEqual(server.conn_recv_highest_total, server.conn_consumed_total);
+            // Neither side keeps the stream.
+            try pollUntil(&pair, id, retiredByClient);
+            try testing.expectError(error.StreamStopped, pair.conn.writeStream(id, "x", false));
+        }
+        try testing.expect(!server.closed and !pair.conn.closed);
+    }
+}
+
+test "the end of a torn-down stream is sent again after a loss" {
+    try skipUnsupported();
+    var pair: Pair = undefined;
+    try startPair(&pair);
+    defer pair.stop();
+    const server = pair.accepted.?;
+    const other = try pair.conn.openStream(true);
+    const id = try pair.conn.openStream(true);
+    try deliver(&pair, pair.conn, server, &.{stream(other, 0, "", false)});
+    _ = try pair.conn.writeStream(id, "abc", false);
+    try pollUntil(&pair, id, receivedByServer);
+    var gate = LostPackets{};
+    gate.install(server);
+    teardown(server, id);
+    gate.remove(server);
+    try testing.expect(gate.lost > 0);
+    try testing.expect(server.aborted_recv.contains(id));
+    // Later packets are acknowledged, which shows the loss.
+    const deadline = nowMs() + support.exchange_timeout_ms;
+    while (server.aborted_recv.count() > 0 or !pair.conn.isStreamRetired(id)) {
+        if (nowMs() >= deadline) return error.StreamNotEnded;
+        _ = try server.writeStream(other, "x", false);
+        for (0..3) |_| try pair.poll();
+    }
+    try testing.expectEqual(stream_limit + 1, server.local_max_streams_bidi);
+    try testing.expectEqual(@as(u64, 3), server.conn_consumed_total);
+}
+
+fn receivedByServer(pair: *Pair, id: u64) bool {
+    return pair.accepted.?.streams_rx.contains(id);
+}
+
+test "a side that has ended is not ended again by a teardown" {
+    try skipUnsupported();
+    var pair: Pair = undefined;
+    try startPair(&pair);
+    defer pair.stop();
+    const server = pair.accepted.?;
+    const both = try pair.conn.openStream(true);
+    const fin = try pair.conn.openStream(true);
+    const answered = try pair.conn.openStream(true);
+    for ([_]u64{ both, fin }) |id| _ = try pair.conn.writeStream(id, "abc", true);
+    _ = try pair.conn.writeStream(answered, "abc", false);
+    for ([_]u64{ both, fin, answered }) |id| try pollUntil(&pair, id, receivedByServer);
+    for ([_]u64{ both, answered }) |id| _ = try server.writeStream(id, "x", true);
+    pair.server.test_capture_enabled = true;
+    for ([_]u64{ both, fin, answered }) |id| teardown(server, id);
+    // A second teardown finds nothing to end.
+    for ([_]u64{ both, fin, answered }) |id| teardown(server, id);
+    var sent: std.ArrayList(limits.Sent) = .empty;
+    defer sent.deinit(testing.allocator);
+    try limits.takeSent(&pair.server, server, &sent);
+    var count: usize = 0;
+    for (sent.items) |item| count += @intFromBool(item.kind == .stop_sending or item.kind == .reset_stream);
+    try testing.expectEqual(@as(usize, 2), count);
+    try testing.expect(limits.findSent(sent.items, .reset_stream, fin) != null);
+    try testing.expect(limits.findSent(sent.items, .stop_sending, answered) != null);
+}
+
+test "a stream that the peer does not allow yet is ended once it does" {
+    try skipUnsupported();
+    var pair: Pair = undefined;
+    try startPair(&pair);
+    defer pair.stop();
+    const server = pair.accepted.?;
+    const allowed = server.peer_max_streams_bidi;
+    try openHeld(server);
+    pair.server.test_capture_enabled = true;
+    teardown(server, 1);
+    var sent: std.ArrayList(limits.Sent) = .empty;
+    defer sent.deinit(testing.allocator);
+    try limits.takeSent(&pair.server, server, &sent);
+    try limits.expectUnnamed(sent.items, &.{1});
+    try testing.expect(server.aborted_recv.contains(1));
+    try deliver(&pair, pair.conn, server, &.{.{ .max_streams_bidi = .{ .max = allowed } }});
+    try pollUntil(&pair, {}, noneAborted);
+    try testing.expect(!server.closed and !pair.conn.closed);
 }
 
 /// Deliver `frames` to a server whose `fail_index`th allocation and all later

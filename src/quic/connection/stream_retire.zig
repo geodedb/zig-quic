@@ -115,7 +115,8 @@ pub fn bind(comptime Connection: type) type {
             return if (isUni(id)) 1 else 0;
         }
 
-        fn hasStreamState(self: *const Connection, id: u64) bool {
+        /// Whether anything is kept for `id`.
+        pub fn hasStreamState(self: *const Connection, id: u64) bool {
             if (self.streams_rx_init and self.streams_rx.contains(id)) return true;
             if (self.stream_txs_init and self.stream_txs.contains(id)) return true;
             return false;

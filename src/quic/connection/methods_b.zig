@@ -9,6 +9,7 @@ const logger = @import("quic_logger");
 const builtin = @import("builtin");
 const crypto_utils = @import("crypto_utils.zig");
 const stream_mod = @import("stream.zig");
+const stream_end_mod = @import("stream_end.zig");
 const max_limit = @import("recv_credit.zig").max_limit;
 const key_update = @import("quic_key_update");
 
@@ -1353,24 +1354,41 @@ pub fn bind(comptime Connection: type) type {
             self.flushMaxData();
         }
 
-        /// Explicitly tear down stream RX state and clear flags for the given stream.
-        /// Safe to call multiple times; no-op if stream not present.
-        /// Tear down local bookkeeping for a stream (called after FIN/RESET & application consumption).
+        /// Give up stream `stream_id` and release its state at once. No-op for
+        /// a stream without state, so it can be repeated.
         ///
         /// Not needed for streams that finish normally: those are retired
-        /// automatically once both directions are done (SONNY-6478). This
-        /// releases the state at once, retires the id (later frames for it are
-        /// ignored) and, for a peer-initiated stream, returns its stream-count
-        /// credit. Unread data and what the peer still sends on the stream
-        /// return to the connection window. Later writes return StreamStopped.
+        /// automatically once both directions are done (SONNY-6478). Later
+        /// writes return StreamStopped.
+        ///
+        /// The peer is told to end what is still open: STOP_SENDING for our
+        /// receive side, RESET_STREAM for our send side (stream_end.zig).
+        /// Unread data and data that still arrives return to the connection
+        /// window, each byte once.
+        ///
+        /// A stream of the peer keeps its slot of the stream limit until its
+        /// final size is known, which is what the answer to STOP_SENDING
+        /// brings. Nothing forces a peer to answer. What bounds one that does
+        /// not: its slots, so it leaves at most as many such streams behind as
+        /// we let it open, and then opens no more; and the last limit it got
+        /// for each stream, which no longer rises. What it sends up to there
+        /// is counted and dropped, not stored. Our own streams are bounded by
+        /// `max_aborted_local_streams`.
         ///
         /// The caller must hold `Connection.mu`, unlike for readStream,
         /// closeStream and resetStream, which take it. This changes the credit
-        /// counters and may send MAX_DATA and MAX_STREAMS; without the lock a
-        /// packet number, and so an AEAD nonce, could be used twice.
+        /// counters and sends packets; without the lock a packet number, and
+        /// so an AEAD nonce, could be used twice.
         pub fn teardownStream(self: *Connection, stream_id: u64) void {
-            self.noteStreamAborted(stream_id);
-            self.releaseStreamState(stream_id);
+            if (self.hasStreamState(stream_id)) {
+                const end = stream_end_mod.StreamEnd{
+                    .id = stream_id,
+                    .final_size = self.unendedSendSize(stream_id),
+                    .stop = self.noteStreamAborted(stream_id),
+                };
+                self.releaseStreamState(stream_id);
+                self.endStreamAtPeer(end);
+            }
             if (stream_id == 0) {
                 self.stream_opened = false;
                 self.stream_send_aborted = false;

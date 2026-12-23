@@ -461,6 +461,7 @@ fn raiseStreamLimit(conn: *conn_mod.Connection, limit: *u64, opened: *const u64,
     limit.* = max;
     if (!held) return;
     conn.wakeStreams();
+    conn.flushStreamEnds();
     conn.advertiseInitialFlowControl();
 }
 

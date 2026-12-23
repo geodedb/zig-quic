@@ -114,21 +114,23 @@ pub fn bind(comptime Connection: type) type {
 
         /// Stream `id` is about to be torn down. If the peer can still send
         /// on it, remember what it sent, so that the rest is counted too.
-        pub fn noteStreamAborted(self: *Connection, id: u64) void {
+        /// Returns whether it can.
+        pub fn noteStreamAborted(self: *Connection, id: u64) bool {
             var entry = AbortedRecv{ .highest_off = 0, .limit = self.local_max_stream_data };
             if (if (self.streams_rx_init) self.streams_rx.getPtr(id) else null) |rx| {
-                if (rx.fin_off != null) return;
+                if (rx.fin_off != null) return false;
                 entry = .{
                     .highest_off = rx.highest_off,
                     .limit = @max(rx.local_max_stream_data, rx.last_sent_max_stream_data, rx.initial_window_size),
                 };
             } else {
                 const receives = self.isPeerInitiatedStream(id) or (id & 0x2) == 0;
-                if (!receives or !self.stream_txs_init or !self.stream_txs.contains(id)) return;
+                if (!receives or !self.stream_txs_init or !self.stream_txs.contains(id)) return false;
             }
             self.aborted_recv.put(self.allocator.*, id, entry) catch |err| {
                 logger.err("aborted_recv.put failed for stream {d}, its later data will not be credited: {s}", .{ id, @errorName(err) });
             };
+            return true;
         }
 
         /// Data up to `end`, or with `final` the final size, arrived for the
