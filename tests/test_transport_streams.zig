@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 CodePros
+//
+//! The stream helpers of `transport.zig` over real endpoints on loopback UDP:
+//! they move every byte once although data arrives in pieces or flow control
+//! blocks, they say how far they got when they give up, and closing a stream
+//! or a connection tells the peer.
+
+const std = @import("std");
+const testing = std.testing;
+const transport = @import("transport");
+const support = @import("peer_auth_support.zig");
+const frame = @import("quic_frame");
+const packet = @import("quic_packet");
+
+const api = support.api;
+const nowMs = support.nowMs;
+const alloc = testing.allocator;
+
+/// Only a hang reaches this: the host may be very busy.
+const patience_ms: u32 = 300_000;
+/// For the tests in which a helper has to give up.
+const short_ms: u32 = 20;
+/// Client stream 0, the first one that a test opens.
+const small_window: usize = 4096;
+
+fn failAfter(deadline: i64) !void {
+    if (nowMs() > deadline) return error.TestTimeout;
+}
+
+fn expiry() i64 {
+    return nowMs() + patience_ms;
+}
+
+/// Content that shows a lost, repeated or moved byte.
+fn pattern(comptime len: usize) [len]u8 {
+    var out: [len]u8 = undefined;
+    for (&out, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
+    return out;
+}
+
+/// A server and a client whose handshake is confirmed on both sides.
+const Net = struct {
+    tmp: testing.TmpDir = undefined,
+    cert: []u8 = undefined,
+    key: []u8 = undefined,
+    server: transport.QuicTransport = undefined,
+    client: transport.QuicClient = undefined,
+    client_open: bool = false,
+    conn: *transport.QuicConnection = undefined,
+
+    fn start(self: *Net) !void {
+        try support.skipUnsupported();
+        self.* = .{};
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.cert = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/cert.pem", .{self.tmp.sub_path});
+        errdefer alloc.free(self.cert);
+        self.key = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/key.pem", .{self.tmp.sub_path});
+        errdefer alloc.free(self.key);
+        // listen() does not release its configuration yet (Q3-04), so only
+        // what is allocated after it is checked for leaks.
+        self.server = try .init(std.heap.page_allocator, .{
+            .address = "127.0.0.1",
+            .port = 0,
+            .cert_path = self.cert,
+            .key_path = self.key,
+            .auto_generate_certs = true,
+            .allow_insecure = true,
+        });
+        errdefer self.server.deinit();
+        try self.server.listen();
+        self.server.allocator = alloc;
+        self.client = .init(alloc);
+        errdefer self.client.deinit();
+        try self.client.connectInsecure("127.0.0.1", api.getPort(self.server.endpoint.?), true);
+        self.client_open = true;
+        try self.confirm();
+    }
+
+    fn confirm(self: *Net) !void {
+        const deadline = expiry();
+        var accepted: ?*transport.QuicConnection = null;
+        while (true) {
+            try self.poll();
+            if (accepted == null) accepted = self.server.tryAccept();
+            const conn = accepted orelse {
+                try failAfter(deadline);
+                continue;
+            };
+            if (conn.isHandshakeConfirmed() and self.client.quic_connection.?.handshake_done_seen) {
+                self.conn = conn;
+                return;
+            }
+            try failAfter(deadline);
+        }
+    }
+
+    fn poll(self: *Net) !void {
+        try self.server.poll(1);
+        if (self.client_open) try self.client.poll(1);
+    }
+
+    fn closeClient(self: *Net) void {
+        if (self.client_open) self.client.deinit();
+        self.client_open = false;
+    }
+
+    fn stop(self: *Net) void {
+        self.closeClient();
+        self.server.deinit();
+        alloc.free(self.cert);
+        alloc.free(self.key);
+        self.tmp.cleanup();
+    }
+
+    const Streams = struct { client: *transport.QuicClientStream, server: *transport.QuicStream };
+
+    /// A bidirectional stream on which the client has sent `first`.
+    fn open(self: *Net, first: []const u8) !Streams {
+        const c = try self.client.openStream(true);
+        try testing.expectEqual(first.len, try c.write(first));
+        const deadline = expiry();
+        while (!self.conn.hasIncomingStreams()) {
+            try self.poll();
+            try failAfter(deadline);
+        }
+        const s = try self.conn.acceptStream();
+        c.io_timeout_ms = patience_ms;
+        s.io_timeout_ms = patience_ms;
+        return .{ .client = c, .server = s };
+    }
+};
+
+/// Let `conn` send at most `limit` bytes on stream `id` until the peer reads
+/// and gives more credit.
+fn limitStream(conn: *api.Connection, id: u64, limit: u64) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
+    if (id == 0) conn.peer_max_stream_data = limit;
+    if (conn.stream_txs.getPtr(id)) |tx| tx.peer_max_stream_data = limit;
+}
+
+/// The other end of an exchange, on its own thread, which also drives its
+/// endpoint. It sends `send`, then reads until `recv` is full, then keeps the
+/// endpoint alive until `stop`, so that lost packets are repeated.
+fn Remote(comptime Owner: type, comptime Stream: type) type {
+    return struct {
+        const Self = @This();
+        owner: *Owner,
+        stream: *Stream,
+        send: []const u8 = &.{},
+        recv: []u8 = &.{},
+        fin: bool = false,
+        received: std.atomic.Value(usize) = .init(0),
+        stopping: std.atomic.Value(bool) = .init(false),
+        result: anyerror!void = {},
+        thread: std.Thread = undefined,
+
+        fn start(self: *Self) !void {
+            self.thread = try std.Thread.spawn(.{}, main, .{self});
+        }
+
+        fn stop(self: *Self) !void {
+            self.stopping.store(true, .release);
+            self.thread.join();
+            return self.result;
+        }
+
+        fn main(self: *Self) void {
+            self.result = self.exchange();
+        }
+
+        fn exchange(self: *Self) anyerror!void {
+            const deadline = expiry();
+            // Give the helper under test a chance to find nothing first.
+            for (0..3) |_| try self.owner.poll(1);
+            var sent: usize = 0;
+            while (sent < self.send.len) {
+                sent += try self.stream.write(self.send[sent..]);
+                try self.owner.poll(1);
+                try failAfter(deadline);
+            }
+            if (self.fin) try self.stream.finish();
+            var got: usize = 0;
+            while (got < self.recv.len) {
+                try self.owner.poll(1);
+                try failAfter(deadline);
+                const n = self.stream.read(self.recv[got..]) catch |err| switch (err) {
+                    error.WouldBlock => continue,
+                    else => return err,
+                };
+                if (n == 0) return error.UnexpectedEnd;
+                got += n;
+                self.received.store(got, .release);
+            }
+            while (!self.stopping.load(.acquire)) try self.owner.poll(1);
+        }
+
+        fn waitReceived(self: *Self, own: anytype, count: usize) !void {
+            const deadline = expiry();
+            while (self.received.load(.acquire) < count) {
+                try own.poll(1);
+                try failAfter(deadline);
+            }
+        }
+    };
+}
+const RemoteClient = Remote(transport.QuicClient, transport.QuicClientStream);
+const RemoteServer = Remote(transport.QuicTransport, transport.QuicStream);
+
+test "server readAll and readLine wait for data that arrives in pieces" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("01234");
+    var remote = RemoteClient{ .owner = &net.client, .stream = s.client, .send = "56789first li" };
+    try remote.start();
+    var buf: [10]u8 = undefined;
+    const got = s.server.readAll(&buf);
+    try remote.stop();
+    try testing.expectEqual(@as(usize, 10), try got);
+    try testing.expectEqualStrings("0123456789", &buf);
+
+    remote = .{ .owner = &net.client, .stream = s.client, .send = "ne\nrest" };
+    try remote.start();
+    const line = s.server.readLine(64);
+    try remote.stop();
+    defer if (line) |l| alloc.free(l) else |_| {};
+    try testing.expectEqualStrings("first line\n", try line);
+}
+
+test "client readAll and readLine wait for data that arrives in pieces" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("x");
+    try testing.expectEqual(@as(usize, 5), try s.server.write("01234"));
+    var remote = RemoteServer{ .owner = &net.server, .stream = s.server, .send = "56789first li" };
+    try remote.start();
+    var buf: [10]u8 = undefined;
+    const got = s.client.readAll(&buf);
+    try remote.stop();
+    try testing.expectEqual(@as(usize, 10), try got);
+    try testing.expectEqualStrings("0123456789", &buf);
+
+    remote = .{ .owner = &net.server, .stream = s.server, .send = "ne\nrest" };
+    try remote.start();
+    const line = s.client.readLine(64);
+    try remote.stop();
+    defer if (line) |l| alloc.free(l) else |_| {};
+    try testing.expectEqualStrings("first line\n", try line);
+}
+
+test "client writeAll completes across a small stream window" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const data = pattern(100_000);
+    const s = try net.open(data[0..1]);
+    limitStream(net.client.quic_connection.?, s.client.quic_stream_id.?, small_window);
+    const received = try alloc.alloc(u8, data.len);
+    defer alloc.free(received);
+    var remote = RemoteServer{ .owner = &net.server, .stream = s.server, .recv = received };
+    try remote.start();
+    const written = s.client.writeAll(data[1..]);
+    const complete = if (written) |_| remote.waitReceived(&net.client, data.len) else |err| err;
+    const peer = remote.stop();
+    try written;
+    try complete;
+    try peer;
+    try testing.expectEqual(data.len - 1, s.client.transferred);
+    try testing.expectEqualSlices(u8, &data, received);
+}
+
+test "server writeAll completes across a small stream window" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const data = pattern(100_000);
+    const s = try net.open("x");
+    limitStream(net.conn.inner, s.server.quic_stream_id.?, small_window);
+    const received = try alloc.alloc(u8, data.len);
+    defer alloc.free(received);
+    var remote = RemoteClient{ .owner = &net.client, .stream = s.client, .recv = received };
+    try remote.start();
+    // No other thread polls the server: writeAll has to.
+    const written = s.server.writeAll(&data);
+    const complete = if (written) |_| remote.waitReceived(&net.server, data.len) else |err| err;
+    const peer = remote.stop();
+    try written;
+    try complete;
+    try peer;
+    try testing.expectEqual(data.len, s.server.transferred);
+    try testing.expectEqualSlices(u8, &data, received);
+}
+
+test "writeAll says how much it sent when it gives up, and can go on from there" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const data = pattern(3 * small_window);
+    const s = try net.open(data[0..1]);
+    limitStream(net.client.quic_connection.?, s.client.quic_stream_id.?, small_window);
+    s.client.io_timeout_ms = short_ms;
+    try testing.expectError(error.Timeout, s.client.writeAll(data[1..]));
+    const sent = s.client.transferred;
+    try testing.expectEqual(small_window - 1, sent);
+
+    var received: [data.len]u8 = undefined;
+    var remote = RemoteServer{ .owner = &net.server, .stream = s.server, .recv = &received };
+    try remote.start();
+    s.client.io_timeout_ms = patience_ms;
+    const written = s.client.writeAll(data[1 + sent ..]);
+    const complete = if (written) |_| remote.waitReceived(&net.client, data.len) else |err| err;
+    const peer = remote.stop();
+    try written;
+    try complete;
+    try peer;
+    try testing.expectEqualSlices(u8, &data, &received);
+}
+
+/// `reader` has `first` to read. Give up waiting for more, then go on.
+fn expectResumedRead(net: *Net, reader: anytype, writer: anytype) !void {
+    var buf: [10]u8 = undefined;
+    reader.io_timeout_ms = short_ms;
+    try testing.expectError(error.Timeout, reader.readAll(&buf));
+    try testing.expectEqual(@as(usize, 5), reader.transferred);
+    try testing.expectEqual(@as(usize, 8), try writer.write("56789lin"));
+    for (0..20) |_| try net.poll();
+    reader.io_timeout_ms = patience_ms;
+    try testing.expectEqual(@as(usize, 5), try reader.readAll(buf[5..]));
+    try testing.expectEqualStrings("0123456789", &buf);
+
+    // A line that is not complete stays with the stream.
+    reader.io_timeout_ms = short_ms;
+    try testing.expectError(error.Timeout, reader.readLine(64));
+    try testing.expectEqual(@as(usize, 3), reader.transferred);
+    try testing.expectEqual(@as(usize, 7), try writer.write("e\nabcde"));
+    for (0..20) |_| try net.poll();
+    reader.io_timeout_ms = patience_ms;
+    const line = try reader.readLine(64);
+    defer alloc.free(line);
+    try testing.expectEqualStrings("line\n", line);
+
+    // Other reads see its bytes too.
+    reader.io_timeout_ms = short_ms;
+    try testing.expectError(error.Timeout, reader.readLine(64));
+    try testing.expectEqual(@as(usize, 3), try reader.read(buf[0..3]));
+    try testing.expectEqualStrings("abc", buf[0..3]);
+    // A smaller limit than the bytes that are kept.
+    const part = try reader.readLine(1);
+    defer alloc.free(part);
+    try testing.expectEqualStrings("d", part);
+    try testing.expectEqual(@as(usize, 1), try reader.readAll(buf[0..1]));
+    try testing.expectEqualStrings("e", buf[0..1]);
+}
+
+test "server reads keep what arrived when they give up" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("01234");
+    try expectResumedRead(&net, s.server, s.client);
+}
+
+test "client reads keep what arrived when they give up" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("x");
+    try testing.expectEqual(@as(usize, 5), try s.server.write("01234"));
+    for (0..20) |_| try net.poll();
+    try expectResumedRead(&net, s.client, s.server);
+}
+
+/// Poll until `reader` returns something else than WouldBlock.
+fn nextLine(net: *Net, reader: anytype) ![]u8 {
+    const deadline = expiry();
+    while (true) {
+        return reader.readLine(64) catch |err| {
+            if (err != error.WouldBlock) return err;
+            try net.poll();
+            try failAfter(deadline);
+            continue;
+        };
+    }
+}
+
+test "close sends FIN and readLine reports the end of the stream" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("ping\n");
+    s.client.close();
+    const ping = try nextLine(&net, s.server);
+    defer alloc.free(ping);
+    try testing.expectEqualStrings("ping\n", ping);
+    try testing.expectError(error.EndOfStream, nextLine(&net, s.server));
+
+    const back = try net.open("x");
+    try testing.expectEqual(@as(usize, 8), try back.server.write("pong\ncut"));
+    back.server.close();
+    const pong = try nextLine(&net, back.client);
+    defer alloc.free(pong);
+    try testing.expectEqualStrings("pong\n", pong);
+    try testing.expectError(error.UnexpectedEndOfStream, nextLine(&net, back.client));
+    // The incomplete last line is still there, and then the end.
+    var rest: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3), try back.client.readAll(&rest));
+    try testing.expectEqualStrings("cut", rest[0..3]);
+    try testing.expectError(error.EndOfStream, back.client.readLine(64));
+}
+
+test "finish sends FIN when flow control allows no more data" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("x");
+    limitStream(net.client.quic_connection.?, s.client.quic_stream_id.?, 1);
+    try s.client.finish();
+    var buf: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), try s.server.readAll(&buf));
+}
+
+test "closing a stream that only the peer writes is quiet" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const c = try net.client.openStream(false);
+    try testing.expectEqual(@as(usize, 1), try c.write("x"));
+    const deadline = expiry();
+    while (!net.conn.hasIncomingStreams()) {
+        try net.poll();
+        try failAfter(deadline);
+    }
+    const s = try net.conn.acceptStream();
+    s.close();
+    try testing.expectError(transport.QuicError.StreamFailed, s.write("x"));
+    try testing.expect(!net.conn.isDrained());
+}
+
+test "client deinit tells the server" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("last words");
+    net.closeClient();
+    const deadline = expiry();
+    while (!net.conn.isDrained()) {
+        try net.poll();
+        try failAfter(deadline);
+    }
+    // What arrived before the close can be read, and then no helper waits.
+    var buf: [32]u8 = undefined;
+    try testing.expectError(error.ConnectionClosed, s.server.readAll(&buf));
+    try testing.expectEqualStrings("last words", buf[0..s.server.transferred]);
+    try testing.expectError(error.ConnectionClosed, s.server.read(&buf));
+    try testing.expectError(error.ConnectionClosed, s.server.readLine(8));
+    try testing.expectError(error.ConnectionClosed, s.server.writeAll("x"));
+}
+
+test "a stream used after its connection closed returns an error" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("x");
+    const conn = net.conn;
+    conn.close();
+    conn.close();
+    var buf: [1]u8 = undefined;
+    try testing.expectError(transport.QuicError.StreamFailed, s.server.read(&buf));
+    try testing.expectError(transport.QuicError.StreamFailed, s.server.writeAll("x"));
+    try testing.expectError(transport.QuicError.StreamFailed, s.server.finish());
+    s.server.close();
+    try testing.expectError(transport.QuicError.StreamFailed, conn.acceptStream());
+    conn.destroyStream(s.server);
+    // The pointer is only compared: the connection does not own it any more.
+    conn.destroyStream(s.server);
+
+    s.client.close();
+    s.client.close();
+    try testing.expectError(transport.QuicError.StreamFailed, s.client.write("x"));
+    try testing.expectError(transport.QuicError.StreamFailed, s.client.readLine(8));
+    s.client.deinit();
+    // The client frees the streams that are left.
+    _ = net.client.openStream(true) catch |err| switch (err) {
+        error.OutOfStreams => {},
+        else => return err,
+    };
+}
+
+test "destroyConnection needs no memory" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const inner = net.conn.inner;
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    net.server.allocator = failing.allocator();
+    net.server.destroyConnection(net.conn);
+    // The pointer is only compared: the transport does not own it any more.
+    net.server.destroyConnection(net.conn);
+    net.server.allocator = alloc;
+    try testing.expectEqual(@as(usize, 1), net.server.pending_destroy.items.len);
+    net.server.drainPendingDestroy();
+    const ep = net.server.endpoint.?;
+    var it = ep.conns.valueIterator();
+    while (it.next()) |c| try testing.expect(c.* != inner);
+    for (ep.retired.items) |c| try testing.expect(c != inner);
+}
+
+test "setServerName keeps the old name when memory runs out" {
+    var failing = testing.FailingAllocator.init(alloc, .{});
+    var a = failing.allocator();
+    var conn: api.Connection = undefined;
+    conn.init(&a, .Client, -1, @FieldType(api.Connection, "peer").ipv4(127, 0, 0, 1, 4433));
+    defer conn.deinit();
+    try conn.setServerName("first.example");
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, conn.setServerName("second.example"));
+    try testing.expectEqualStrings("first.example", conn.server_name.?);
+    failing.fail_index = std.math.maxInt(usize);
+    try conn.setServerName("third.example");
+    try testing.expectEqualStrings("third.example", conn.server_name.?);
+}
+
+/// Endpoints that verify a certificate made for the test. Nothing is sent
+/// but the client's first packet.
+const Handshake = struct {
+    id: support.Identity = undefined,
+    anchors: [1][]const u8 = undefined,
+    pair: support.Pair = undefined,
+
+    fn start(self: *Handshake) !void {
+        try support.skipUnsupported();
+        self.id = try support.Identity.create();
+        errdefer self.id.deinit();
+        self.anchors = .{self.id.ca};
+        self.pair = .{
+            .server_cfg = .{
+                .alpn = &support.alpn,
+                .inline_server_cert_der = self.id.cert,
+                .inline_server_priv_p256 = self.id.key,
+                .enable_retry = false,
+            },
+            .client_cfg = .{ .alpn = &support.alpn, .inline_ca_chain_der = &self.anchors },
+        };
+        try self.pair.start();
+    }
+
+    fn stop(self: *Handshake) void {
+        self.pair.stop();
+        self.id.deinit();
+    }
+};
+
+/// Check that the last Initial packet from `conn` is a CONNECTION_CLOSE that
+/// says APPLICATION_ERROR and nothing else (RFC 9000 §10.2.3).
+fn expectInitialClose(ep: anytype, conn: *api.Connection) !void {
+    const key_schedule = @import("quic_tls");
+    const pair = key_schedule.deriveClientServerInitial(key_schedule.deriveInitialSecret(false, conn.peer_initial_dcid.bytes[0..conn.peer_initial_dcid.len]));
+    const k = key_schedule.deriveKeyIvHp(if (conn.role == .Client) pair.client else pair.server);
+    var payload: [1200]u8 = @splat(0);
+    var w: std.Io.Writer = .fixed(&payload);
+    _ = try (frame.Frame{ .connection_close = .{ .error_code = 0x0c } }).write(&w);
+    const dcid = if (conn.role == .Client) conn.peer_initial_dcid else conn.peer_initial_scid;
+    var found = false;
+    while (ep.capturePop()) |sent| {
+        defer alloc.free(sent.bytes);
+        if (sent.bytes[0] & 0xf0 != 0xc0) continue;
+        // The padding depends on the datagram size: try each length.
+        const overhead = 1 + 4 + 1 + dcid.len + 1 + conn.our_scid.len + 1 + 2 + 2 + 16;
+        if (sent.bytes.len <= overhead) continue;
+        const expected = try packet.encodeInitialProtected(
+            alloc,
+            conn.version,
+            dcid.bytes[0..dcid.len],
+            conn.our_scid.bytes[0..conn.our_scid.len],
+            &.{},
+            @intCast(conn.pn_initial_tx - 1),
+            2,
+            payload[0..@min(payload.len, sent.bytes.len - overhead)],
+            .{ .key = k.key, .iv = k.iv, .hp = k.hp },
+        );
+        defer alloc.free(expected);
+        if (std.mem.eql(u8, expected, sent.bytes)) {
+            found = true;
+            // RFC 9000 §14.1
+            if (conn.role == .Client) try testing.expect(sent.bytes.len >= 1200);
+        }
+    }
+    try testing.expect(found);
+}
+
+test "a client that closes at once says so in an Initial packet" {
+    var handshake = Handshake{};
+    try handshake.start();
+    defer handshake.stop();
+    const pair = &handshake.pair;
+    pair.client.test_capture_enabled = true;
+    try api.close(pair.conn, 7, "secret reason");
+    try testing.expect(pair.conn.closed);
+    try expectInitialClose(&pair.client, pair.conn);
+}
+
+/// Poll until the server has Handshake keys; the client has read nothing.
+fn halfHandshake(pair: *support.Pair) !*api.Connection {
+    const deadline = expiry();
+    try pair.pollClient();
+    while (true) {
+        try pair.pollServer();
+        if (pair.accepted) |s| if (s.hs_tx_keys != null) return s;
+        try failAfter(deadline);
+    }
+}
+
+fn expectClientCloses(pair: *support.Pair) !void {
+    const deadline = expiry();
+    while (!pair.conn.closed) {
+        try pair.pollClient();
+        try failAfter(deadline);
+    }
+    // It closed because it was told to, not because it refused the server.
+    try testing.expectEqual(@as(?anyerror, null), pair.conn.last_handshake_error);
+}
+
+test "a server that closes during the handshake says so in both kinds of packet" {
+    var handshake = Handshake{};
+    try handshake.start();
+    defer handshake.stop();
+    const pair = &handshake.pair;
+    const s = try halfHandshake(pair);
+    try testing.expect(!s.hasConfirmedAppTxKeys());
+    pair.server.test_capture_enabled = true;
+    try api.closeConnection(s, 7);
+    try testing.expect(s.closed);
+    try expectInitialClose(&pair.server, s);
+    try expectClientCloses(pair);
+}
+
+test "a server closes in a Handshake packet that carries APPLICATION_ERROR" {
+    var handshake = Handshake{};
+    try handshake.start();
+    defer handshake.stop();
+    const pair = &handshake.pair;
+    const s = try halfHandshake(pair);
+    pair.server.test_capture_enabled = true;
+    try api.close(s, 7, "secret reason");
+    try support.expectHandshakeClose(&pair.server, s, 0x0c);
+}
+
+test "a close during packet processing is sent when the processing ends" {
+    var handshake = Handshake{};
+    try handshake.start();
+    defer handshake.stop();
+    const pair = &handshake.pair;
+    const s = try halfHandshake(pair);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    s.endpoint_rx_serial_mu.lockUncancelable(io);
+    const pn = s.pn_handshake_tx;
+    // As from a callback: waiting for the lock would never end.
+    const result = api.close(s, 0, "");
+    const waited = s.pn_handshake_tx;
+    s.unlockRxSerial();
+    try result;
+    try testing.expect(s.closed);
+    try testing.expectEqual(pn, waited);
+    try testing.expectEqual(pn + 1, s.pn_handshake_tx);
+    try expectClientCloses(pair);
+}
+
+test "a client closes in a Handshake packet too until the handshake is confirmed" {
+    var handshake = Handshake{};
+    try handshake.start();
+    defer handshake.stop();
+    const pair = &handshake.pair;
+    const deadline = expiry();
+    _ = try halfHandshake(pair);
+    while (!pair.conn.hasConfirmedAppTxKeys()) {
+        try pair.pollClient();
+        if (pair.conn.last_handshake_error) |err| return err;
+        try failAfter(deadline);
+    }
+    try testing.expect(!pair.conn.handshake_done_seen);
+    pair.client.test_capture_enabled = true;
+    try api.close(pair.conn, 0, "");
+    try support.expectHandshakeClose(&pair.client, pair.conn, 0x0c);
+}
+
+test "closing a closed connection sends nothing" {
+    var handshake = Handshake{};
+    try handshake.start();
+    defer handshake.stop();
+    const pair = &handshake.pair;
+    try api.close(pair.conn, 0, "");
+    const pn = pair.conn.pn_initial_tx;
+    try api.close(pair.conn, 0, "");
+    try testing.expectEqual(pn, pair.conn.pn_initial_tx);
+}

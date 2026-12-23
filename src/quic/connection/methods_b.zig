@@ -1520,7 +1520,6 @@ pub fn bind(comptime Connection: type) type {
         /// receive path changes under endpoint_rx_serial_mu. Never wait for it
         /// here, where Connection.mu is held: try again on the next poll.
         fn handshakeDelayMs(self: *Connection, space: recovery.PacketNumberSpace) ?u32 {
-            const io = std.Io.Threaded.global_single_threaded.io();
             if (self.overAmplification()) return null; // see handshakePtoDeadlineNs
             if (self.rec.ptoDeadlineNs(space) == null) {
                 if (!self.canSendCrypto(space)) return null;
@@ -1528,7 +1527,7 @@ pub fn bind(comptime Connection: type) type {
                     self.markPtoDirty();
                     return null;
                 }
-                defer self.endpoint_rx_serial_mu.unlock(io);
+                defer self.unlockRxSerial();
                 return deadlineDelayMs(self.handshakePtoDeadlineNs(space, nowNs()) orelse return null);
             }
             return ptoDelayMs(self, space);
@@ -1875,6 +1874,37 @@ pub fn bind(comptime Connection: type) type {
             // The receive path may be resending the kept CRYPTO flights now,
             // under a lock that must not be awaited here: deinit frees them.
             self.markClosed();
+        }
+
+        /// Close the connection for the application and tell the peer. Takes
+        /// Connection.mu. A connection that is already closed stays silent
+        /// (RFC 9000 §10.2.2).
+        ///
+        /// Without 1-RTT keys the peer is told in Handshake and Initial
+        /// packets, and the connection is closed also when that fails. A
+        /// client whose handshake is not confirmed sends a Handshake packet
+        /// in addition: the server may still wait for the client's Finished
+        /// (RFC 9000 §10.2.3).
+        pub fn closeByApplication(self: *Connection, app_error_code: u64, reason: []const u8) !void {
+            const has_app_keys = blk: {
+                self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+                defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                if (self.closed) return;
+                if (self.hasConfirmedAppTxKeys()) {
+                    try self.sendConnectionClose(app_error_code, reason);
+                    if (self.role == .Server or self.handshake_done_seen) return;
+                    self.early_close_requested.store(true, .seq_cst);
+                    break :blk true;
+                }
+                self.early_close_requested.store(true, .seq_cst);
+                self.markClosed();
+                break :blk false;
+            };
+            self.flushEarlyClose() catch |err| {
+                if (!has_app_keys) return err;
+                // The peer was told in the 1-RTT packet.
+                logger.warn("Handshake CONNECTION_CLOSE not sent: {s}", .{@errorName(err)});
+            };
         }
 
         /// Derive handshake keys for QUIC from current TLS secrets.

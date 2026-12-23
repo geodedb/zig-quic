@@ -218,15 +218,19 @@ pub fn deriveInitialSecretsForConfig(dst_conn_id: []const u8, quic_version: u32,
     return crypto_mod.deriveInitialSecretsForConfig(dst_conn_id, quic_version, is_server);
 }
 
-/// Send an APPLICATION_CLOSE frame with an explanatory string.
+/// Close the connection and tell the peer in a CONNECTION_CLOSE frame.
 ///
-/// RFC 9000 §19.19 defines CONNECTION_CLOSE/Application. The connection helper
-/// exposes that behaviour verbatim so API users can surface application errors.
+/// During the handshake the peer gets it in Initial and Handshake packets,
+/// which say APPLICATION_ERROR instead of `app_error_code` and `reason`
+/// (RFC 9000 §10.2.3). The connection is then closed here also when an error
+/// says that the peer could not be told. After the handshake an error means
+/// that the connection is still open and the call can be repeated. Closing a
+/// closed connection does nothing.
+///
+/// The frame is sent once. Stream data that the peer has not acknowledged is
+/// not sent again.
 pub fn close(conn: *Connection, app_error_code: u64, reason: []const u8) !void {
-    // Every 1-RTT packet is sent under Connection.mu (SONNY-4379).
-    conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-    const result = conn.sendConnectionClose(app_error_code, reason);
-    conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    const result = conn.closeByApplication(app_error_code, reason);
     // Observability: end the connection span on graceful close. `ok`
     // is true iff the application supplied error_code 0 (clean close).
     // When `-Dwith_otel=false` this branch is comptime-eliminated.
@@ -241,14 +245,7 @@ pub fn close(conn: *Connection, app_error_code: u64, reason: []const u8) !void {
 ///
 /// Close a connection with an error code and empty reason phrase.
 pub fn closeConnection(conn: *Connection, app_error_code: u64) !void {
-    conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-    const result = conn.sendConnectionClose(app_error_code, "");
-    conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-    if (conn.obs_span_active) {
-        observability.endConnectionSpan(conn.obs_span, app_error_code == 0, "");
-        conn.obs_span_active = false;
-    }
-    return result;
+    return close(conn, app_error_code, "");
 }
 
 /// Check if a peer has acknowledged the handshake via HANDSHAKE_DONE.

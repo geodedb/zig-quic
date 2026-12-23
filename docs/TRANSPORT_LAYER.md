@@ -80,10 +80,47 @@ _ = written;
 // Write all data (handles fragmentation)
 try stream.writeAll(large_data);
 
+// Read until the buffer is full or the stream ends
+const total = try stream.readAll(&buf);
+_ = total;
+
 // Read a line (useful for text protocols)
 const line = try stream.readLine(1024);
 defer allocator.free(line);
+
+// End our direction of the stream; the peer then reads the end of it
+try stream.finish();
 ```
+
+`read` and `write` never wait. `readAll`, `writeAll`, `readLine` and `finish`
+wait for data, flow control and congestion control. Without any progress for
+`stream.io_timeout_ms` (default 30 s) they return `error.Timeout`:
+
+- After `readAll` or `writeAll`, `stream.transferred` says how many bytes were
+  moved, also on an error. Go on with the rest of the buffer.
+- After `readLine`, the stream keeps the incomplete line. The next read of any
+  kind returns it first. `readLine` returns `error.WouldBlock` at once if
+  nothing has arrived, and `error.EndOfStream` when the stream has ended.
+
+A server stream polls the transport while it waits, unless another thread does.
+
+### Closing and Ownership
+
+| Object | Owner | Freed by |
+|--------|-------|----------|
+| `QuicConnection` | `QuicTransport` | `destroyConnection` or `QuicTransport.deinit` |
+| `QuicStream` | `QuicConnection` | `destroyStream`, or with its connection |
+| `QuicClientStream` | `QuicClient` | `QuicClientStream.deinit` or `QuicClient.deinit` |
+| Line from `readLine` | Caller | The allocator of the transport or client |
+
+- `close()` never frees and can be repeated. On a stream it sends FIN. On a
+  connection it sends CONNECTION_CLOSE, and `QuicClient.deinit` does so too.
+- A closed stream, or a stream whose `QuicConnection` was closed, returns
+  `error.StreamFailed`. If the peer closed the connection, streams return what
+  has arrived and then `error.ConnectionClosed`.
+- `destroyStream` sends nothing: call `close` or `finish` first.
+- Closing a connection drops data that the peer has not acknowledged. If the
+  data matters, wait for an answer from the peer first.
 
 ### Client-Side API
 

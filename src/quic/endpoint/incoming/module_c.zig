@@ -155,7 +155,7 @@ pub fn processShortHeaderResolved(
         timing.rx_serial_wait_ns += elapsedTimingNsSince(rx_serial_wait_start_ns);
     }
     var rx_serial_locked = true;
-    defer if (rx_serial_locked) conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    defer if (rx_serial_locked) conn.unlockRxSerial();
 
     // RFC 9000 §10.2: Once a connection is closed, further packets MUST be
     // discarded. The connection will be removed from the tracking tables by
@@ -459,7 +459,7 @@ pub fn processShortHeaderResolved(
     // behind ACK generation. Control frames stay serialized because several
     // handlers still mutate connection state directly.
     if (can_process_frames_without_rx_serial) {
-        conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        conn.unlockRxSerial();
         rx_serial_locked = false;
     }
 

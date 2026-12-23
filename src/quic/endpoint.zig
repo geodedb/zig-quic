@@ -1337,7 +1337,7 @@ pub const Endpoint = struct {
         defer conn.releaseEndpointRxRef();
 
         conn.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer conn.unlockRxSerial();
 
         incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn);
     }
@@ -1425,7 +1425,7 @@ pub const Endpoint = struct {
         defer conn.releaseEndpointRxRef();
 
         conn.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer conn.unlockRxSerial();
 
         incoming.processHandshakeResolved(&rx_ctx, norm_peer, bytes, version, ecn_bits, rx_ctx.send_fn, conn);
     }
@@ -1914,7 +1914,7 @@ pub const Endpoint = struct {
     pub fn clientSendInitialProbe(self: *Endpoint, c: *conn_mod.Connection) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         c.endpoint_rx_serial_mu.lockUncancelable(io);
-        defer c.endpoint_rx_serial_mu.unlock(io);
+        defer c.unlockRxSerial();
         try self.clientSendInitialProbeSerialized(c);
     }
 
@@ -2341,7 +2341,7 @@ pub const Endpoint = struct {
                     // can drain pollCrypto while another worker is appending
                     // to the same TLS outbound CRYPTO ArrayList.
                     c.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-                    defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    defer c.unlockRxSerial();
 
                     if (c.closed) continue;
 
@@ -2673,7 +2673,7 @@ pub const Endpoint = struct {
         };
         defer c.releaseEndpointRxRef();
         c.endpoint_rx_serial_mu.lockUncancelable(io);
-        defer c.endpoint_rx_serial_mu.unlock(io);
+        defer c.unlockRxSerial();
         if (c.closed) return;
         self.applyRetry(c, bytes, version, scid, token_bytes);
     }
@@ -3290,7 +3290,7 @@ pub const Endpoint = struct {
                         }
                         continue;
                     }
-                    defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    defer c.unlockRxSerial();
                     if (!self.forcing_timer_expiry and !c.handshakePtoDue(.Initial, @intCast(@max(0, nowNsMonotonic())))) {
                         // Early wake-up (NEWGAP-10): re-arm for the real deadline.
                         if (c.pto_initial_active and c.pto_initial_id == t.id) {
@@ -3315,7 +3315,7 @@ pub const Endpoint = struct {
                         }
                         continue;
                     }
-                    defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    defer c.unlockRxSerial();
                     if (!self.forcing_timer_expiry and !c.handshakePtoDue(.Handshake, @intCast(@max(0, nowNsMonotonic())))) {
                         // Early wake-up (NEWGAP-10): re-arm for the real deadline.
                         if (c.pto_handshake_active and c.pto_handshake_id == t.id) {
@@ -3354,7 +3354,7 @@ pub const Endpoint = struct {
                         c.markPtoDirty();
                         continue;
                     }
-                    defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    defer c.unlockRxSerial();
                     c.onLossTimerExpired(@intCast(@max(nowNsMonotonic(), 0)));
                 },
                 .Pmtud => if (t.conn) |c| {

@@ -74,6 +74,7 @@ while (true) {
     defer qt.destroyConnection(conn);
     const stream = try conn.acceptStream();
     defer conn.destroyStream(stream);
+    defer stream.close(); // sends FIN; destroyStream alone sends nothing
 }
 ```
 
@@ -107,7 +108,7 @@ defer allocator.free(line);
 
 ## Behavioral Contracts
 
-1. `WouldBlock` is a normal control-flow signal for non-ready reads/accept paths.
+1. `WouldBlock` is a normal control-flow signal for non-ready reads/accept paths. `readAll`, `writeAll`, `readLine` within a line and `finish` wait instead, and return `Timeout` after `io_timeout_ms` without progress.
 2. `destroyConnection` removes wrapper tracking immediately and defers endpoint destruction safely.
 3. `drainPendingDestroy` must run on the thread that drives poll/accept.
 4. `waitForHandshake(timeout_secs)` is required before opening/using streams.

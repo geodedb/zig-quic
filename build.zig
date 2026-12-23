@@ -3170,6 +3170,19 @@ pub fn build(b: *std.Build) void {
     b.step("test-retry-token", "Verify what address validation tokens are bound to").dependOn(&run_retry_token.step);
     if (filter == null) test_step.dependOn(&run_retry_token.step);
 
+    const transport_stream_tests = addTst(b, testlog_mod, compat_mod, "tests/test_transport_streams.zig", target, optimize);
+    transport_stream_tests.root_module.addImport("transport", transport_public);
+    transport_stream_tests.root_module.addImport("quic_api", quic_api_mod);
+    transport_stream_tests.root_module.addImport("quic_config", quic_config_mod);
+    transport_stream_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    transport_stream_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    transport_stream_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    transport_stream_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    transport_stream_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_transport_streams = b.addRunArtifact(transport_stream_tests);
+    b.step("test-transport-streams", "Verify complete stream transfers and clean closes in the transport API").dependOn(&run_transport_streams.step);
+    if (filter == null) test_step.dependOn(&run_transport_streams.step);
+
     const peer_tp_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_transport_parameters.zig", target, optimize);
     peer_tp_tests.root_module.addImport("quic_api", quic_api_mod);
     peer_tp_tests.root_module.addImport("quic_config", quic_config_mod);

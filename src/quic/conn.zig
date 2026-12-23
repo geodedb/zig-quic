@@ -486,7 +486,12 @@ pub const Connection = struct {
     /// the endpoint-global map lock has been released. This keeps legacy
     /// connection-local frame handlers single-threaded without letting one
     /// active connection hold Endpoint.mu and block unrelated peers.
+    /// Release it with `unlockRxSerial`.
     endpoint_rx_serial_mu: std.Io.Mutex = std.Io.Mutex.init,
+    /// The application closed the connection and the peer may not be able to
+    /// read 1-RTT packets yet. Whoever holds `endpoint_rx_serial_mu` sends the
+    /// CONNECTION_CLOSE (see `flushEarlyClose`).
+    early_close_requested: std.atomic.Value(bool) = .init(false),
     // CANARY: REQ=REQ-QUIC-HC-137; FEATURE="High-Concurrency Handshake"; ASPECT=TlsContextSerialization; STATUS=TESTED; TEST=pending_hs_send_retry_waits_for_rx_serial_mutex; OWNER=transport; UPDATED=2026-05-28
     /// Serializes access to the vendor TLS Context. The TLS Context documents
     /// processCrypto/pollCrypto as single-threaded and its outbound CRYPTO
@@ -1212,6 +1217,7 @@ pub const Connection = struct {
         self.mu_endpoint_waiters = .init(0);
         self.sent_history_mu = std.Io.Mutex.init;
         self.endpoint_rx_serial_mu = std.Io.Mutex.init;
+        self.early_close_requested = .init(false);
         self.tls_context_mu = std.Io.Mutex.init;
         self.id = 0;
         self.role = role;
@@ -1517,14 +1523,14 @@ pub const Connection = struct {
     /// This updates the TLS context so ClientHello includes SNI and hostname checks run.
     pub fn setServerName(self: *Connection, server_name: []const u8) !void {
         if (server_name.len == 0) return;
-        if (self.server_name) |old| {
-            self.allocator.free(old);
-        }
+        // Without memory the previous name stays valid.
         const owned = try self.allocator.dupe(u8, server_name);
+        const old = self.server_name;
         self.server_name = owned;
         if (self.tls_context) |tls_ctx| {
             tls_ctx.config.server_name = owned;
         }
+        if (old) |name| self.allocator.free(name);
     }
 
     /// Release resources held by this Connection (payloads, maps, TLS state).
@@ -2422,6 +2428,8 @@ pub const Connection = struct {
     pub const sendPtoProbeInitial = methods_crypto.sendPtoProbeInitial;
     pub const sendPtoProbeHandshake = methods_crypto.sendPtoProbeHandshake;
     pub const canSendCrypto = methods_crypto.canSendCrypto;
+    pub const flushEarlyClose = methods_crypto.flushEarlyClose;
+    pub const unlockRxSerial = methods_crypto.unlockRxSerial;
     pub const handshakePtoDeadlineNs = methods_crypto.handshakePtoDeadlineNs;
     pub const noteCryptoSent = methods_crypto.noteCryptoSent;
     pub const notePendingInitialSent = methods_crypto.notePendingInitialSent;
@@ -2432,6 +2440,7 @@ pub const Connection = struct {
     pub const retainFlight = methods_crypto.retainFlight;
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;
     pub const sendConnectionClose = methods_b.sendConnectionClose;
+    pub const closeByApplication = methods_b.closeByApplication;
     pub const deriveHandshakeKeys = methods_b.deriveHandshakeKeys;
     pub const deriveAppKeys = methods_b.deriveAppKeys;
     pub const shortHeaderDcid = methods_b.shortHeaderDcid;
