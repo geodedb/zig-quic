@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A validated address with another IP starts with the initial congestion window and RTT (§9.4). A new port alone keeps them.
 - When a connection leaves a validated address, that address gets a PATH_CHALLENGE too, and a PATH_CHALLENGE on the path in use is answered with a non-probing packet. A peer that is still there thus gets its connection back (§9.3.3).
 - ECN marks of Handshake and 1-RTT packets count only after decryption. A 1-RTT duplicate counts neither for ECN, nor for the anti-amplification limit, nor for `dead_conn_reap_ms`.
+- With `dead_conn_reap_ms`, a new connection closes older ones from its address only once that address is validated.
 
 ## [0.1.60] - 2026-12-21
 

@@ -3594,7 +3594,9 @@ pub const Endpoint = struct {
             // closes older connections from the same peer address exactly once
             // (stale_swept latch). Collected here; applied after the iterator is
             // finished so the closeStale sub-iteration never nests a write.
-            if (c.role == .Server and c.app_rx_keys != null and !c.stale_swept) {
+            // It waits until the address is validated, or it could close
+            // connections of an address that the peer only claims.
+            if (c.role == .Server and c.app_rx_keys != null and c.address_validated and !c.stale_swept) {
                 c.stale_swept = true;
                 to_sweep_stale.append(self.allocator, c) catch {};
             }

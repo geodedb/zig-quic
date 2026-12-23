@@ -937,3 +937,39 @@ test "a Handshake packet that does not authenticate has no ECN count" {
     try testing.expectEqual(failures + 1, s.conn.aead_rx_invalid_count);
     try testing.expectEqual(@as(u64, 0), s.conn.ecn_handshake.ce);
 }
+
+test "an address closes older connections only when it is validated" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    // Another client, with an address of its own.
+    var client = try Endpoint.init(a, "127.0.0.1:0", &s.pair.client_cfg);
+    defer client.deinit();
+    var buf: [32]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{api.getPort(s.server)});
+    const other = try api.connect(&client, addr, support.server_name);
+    const deadline = support.nowMs() + support.exchange_timeout_ms;
+    while (!other.handshake_done_seen) {
+        if (support.nowMs() > deadline) return error.HandshakeTimeout;
+        try s.pair.pollServer();
+        _ = try client.pollWithStats(1);
+    }
+    const older = s.server.popAccepted() orelse return error.NotAccepted;
+
+    // The other connection has had its sweep; this one's is to come.
+    older.stale_swept = true;
+    s.conn.stale_swept = false;
+    _ = try s.deliver(older.peer, &ping);
+    try testing.expect(s.at(older.peer));
+    try testing.expect(!s.conn.address_validated);
+    s.server.last_reap_sweep_ms = 0;
+    try s.pair.pollServer();
+    try testing.expect(!older.closed);
+    // The sweep waits for the address.
+    try s.answerChallenge(older.peer);
+    try testing.expect(s.conn.address_validated);
+    s.server.last_reap_sweep_ms = 0;
+    try s.pair.pollServer();
+    try testing.expect(older.closed);
+}
