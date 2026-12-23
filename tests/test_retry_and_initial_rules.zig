@@ -770,8 +770,11 @@ test "a resend that an ACK causes stays within the congestion window" {
     const data = [_]u8{0x11} ** (packets * chunk);
     conn.adoptFlight(.Handshake, try a.dupe(u8, &data));
     conn.rec.setInitialCongestionWindowPackets(packets);
+    // All at the same time: a test that stalls between them would show
+    // persistent congestion, which leaves no room to resend.
+    const sent_ns: u64 = @intCast(@import("compat").nanoTimestamp());
     for (0..packets) |pn| {
-        conn.onPacketSent(.Handshake, pn, 1200, true);
+        try conn.rec.onPacketSent(.Handshake, pn, 1200, true, sent_ns);
         conn.noteCryptoSent(.Handshake, pn, pn * chunk, chunk);
     }
     conn.pn_handshake_tx = packets;
