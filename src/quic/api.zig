@@ -128,6 +128,10 @@ pub fn tryAccept(ep: *QuicEndpoint) ?*Connection {
 /// Block until a connection is available or timeout expires.
 /// Returns the accepted connection, or null on timeout.
 /// Caller must ensure poll() is driven on another thread so packets are processed.
+///
+/// The connection may still be in its handshake, unless
+/// `defer_accept_until_stream` is set. Every call must have returned before the
+/// endpoint is closed: closing it does not wake a waiting thread.
 pub fn waitForAccepted(ep: *QuicEndpoint, timeout_ms: u32) ?*Connection {
     const conn = ep.waitForAccepted(timeout_ms) orelse return null;
     startServerSpanIfNeeded(conn);
@@ -311,6 +315,9 @@ pub fn closeReason(conn: *const Connection) ?CloseReason {
 ///
 /// RFC 9001 §4.6 negotiates application protocols via TLS ALPN. QUIC exposes
 /// the negotiated value to applications for post-handshake dispatch decisions.
+///
+/// Call it only after `handshakeComplete` has returned true: before that, the
+/// handshake may still be storing the value.
 pub fn getNegotiatedAlpn(conn: *Connection) ?[]const u8 {
     return conn.getNegotiatedAlpn();
 }
@@ -319,6 +326,9 @@ pub fn getNegotiatedAlpn(conn: *Connection) ?[]const u8 {
 ///
 /// RFC 9000 §7.4.1 transports parameters in the handshake. We provide access to
 /// the encoded blob so advanced consumers can inspect extension values directly.
+///
+/// Call it only after `handshakeComplete` has returned true: before that, the
+/// handshake may still be storing the value.
 pub fn getPeerTransportParams(conn: *Connection) ?[]const u8 {
     return conn.getPeerTransportParams();
 }

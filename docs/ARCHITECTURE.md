@@ -105,19 +105,22 @@ paths and may diverge from the active `recovery/` implementations.
 
 ```text
 Tier 1: Endpoint.mu          (coarsest -- protects connection map, accepted queue)
-Tier 2: Endpoint.timer_mu    (protects timer queue and next_timer_id)
-Tier 3: Connection.mu        (per-connection -- protects streams, keys, flow control)
+Tier 2: Connection.mu        (per-connection -- protects streams, keys, flow control)
+Tier 3: Endpoint.timer_mu    (leaf -- protects timer queue and next_timer_id)
 ```
 
-**Lock ordering rule:** `Endpoint.mu` -> `Connection.mu`.  Never acquire
-`Endpoint.mu` while holding `Connection.mu`.  `timer_mu` is independent and
-must not be held across callbacks that may re-enter timer scheduling.
+**Lock ordering rule:** `Endpoint.mu` -> `Connection.mu` -> `timer_mu`.  Never
+acquire `Endpoint.mu` while holding `Connection.mu`.  `timer_mu` is a leaf: take
+no other lock while holding it, and release it before timer callbacks run.
 
 Public API methods (e.g., `writeStream`, `readStream`) acquire `Connection.mu`
 internally.  Endpoint methods that iterate the connection map hold
 `Endpoint.mu` and may then acquire `Connection.mu` on individual connections.
 Before the application destroys a connection, all its other calls on that
-connection must have returned.
+connection must have returned.  Before it closes the endpoint, all its calls on
+the endpoint must have returned; closing does not wake a thread that waits in
+`waitForAccepted`.  Unless `defer_accept_until_stream` is set, a connection that
+`waitForAccepted` returns may still be in its handshake.
 
 ## Key Data Flows
 

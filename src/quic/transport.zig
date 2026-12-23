@@ -588,6 +588,10 @@ pub const QuicTransport = struct {
     /// must ensure poll() is called on a separate thread so that incoming
     /// packets are processed and the handshake completes.  Uses a condition
     /// variable internally so idle CPU is near zero.
+    ///
+    /// The connection may still be in its handshake. Every call must have
+    /// returned before the transport is closed: closing it does not wake a
+    /// waiting thread.
     pub fn waitForAccepted(self: *QuicTransport, timeout_ms: u32) ?*QuicConnection {
         const ep = self.endpoint orelse return null;
         const qc = api.waitForAccepted(ep, timeout_ms) orelse return null;
