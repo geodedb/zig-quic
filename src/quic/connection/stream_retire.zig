@@ -141,26 +141,30 @@ pub fn bind(comptime Connection: type) type {
         /// (RFC 9000 §3.2); those are remembered until used. Returns false if
         /// `id` is retired, in which case no state must be created for it.
         /// Locally initiated ids are left to their own open/close paths.
-        pub fn admitStream(self: *Connection, id: u64) bool {
+        ///
+        /// Without memory for them nothing is recorded: an implicitly opened
+        /// id that is missing would count as retired and lose its data.
+        pub fn admitStream(self: *Connection, id: u64) error{OutOfMemory}!bool {
             if (!self.isPeerInitiatedStream(id)) return !isStreamRetired(self, id);
-            if (hasStreamState(self, id)) return true;
             const t = typeIdx(id);
             const num = id >> 2;
             const next = self.peer_stream_next[t];
             if (num >= next) {
                 // validatePeerStreamLimit() bounds `num` by our stream limit,
                 // so this records at most that many implicitly opened ids.
+                const implied = std.math.cast(u32, num - next) orelse return error.OutOfMemory;
+                try self.peer_stream_gaps.ensureUnusedCapacity(self.allocator.*, implied);
                 var n = next;
                 while (n < num) : (n += 1) {
-                    self.peer_stream_gaps.put(self.allocator.*, (n << 2) | (id & 0x3), {}) catch |err| {
-                        logger.err("peer_stream_gaps.put failed (OOM): {s}", .{@errorName(err)});
-                    };
+                    self.peer_stream_gaps.putAssumeCapacity((n << 2) | (id & 0x3), {});
                 }
                 self.peer_stream_next[t] = num + 1;
                 return true;
             }
-            if (self.peer_stream_gaps.remove(id)) return true;
-            return false;
+            // Also for a stream with state, which the application can create
+            // for an implicitly opened stream by writing to it.
+            if (self.peer_stream_gaps.count() > 0 and self.peer_stream_gaps.remove(id)) return true;
+            return hasStreamState(self, id);
         }
 
         /// How the peer ended a retired stream.
@@ -211,6 +215,7 @@ pub fn bind(comptime Connection: type) type {
                         // Torn down by the application before it ended.
                         else => {},
                     };
+                    if (rx.queued) self.unqueueIncomingStream(id);
                     rx.deinit(self.allocator);
                 }
             }
@@ -221,6 +226,13 @@ pub fn bind(comptime Connection: type) type {
             if (!had_state) return;
             self.flushMaxData();
             self.streams_retired +%= 1;
+            _ = self.peer_stream_gaps.remove(id);
+            // Torn down early: the slot returns with the final size.
+            if (!self.aborted_recv.contains(id)) returnStreamSlot(self, id);
+        }
+
+        /// The peer may open another stream in place of `id`, if it opened it.
+        pub fn returnStreamSlot(self: *Connection, id: u64) void {
             if (!self.isPeerInitiatedStream(id)) return;
             // RFC 9000 §4.6: a closed peer-initiated stream frees a slot.
             const t = typeIdx(id);

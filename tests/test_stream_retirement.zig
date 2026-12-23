@@ -551,6 +551,9 @@ fn uniId(n: u64) u64 {
 
 fn initServerConn(conn: *conn_mod.Connection, alloc: *std.mem.Allocator) void {
     conn.init(alloc, .Server, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
+    // Without keys the server cannot send MAX_STREAMS, so the first limit has
+    // to cover every stream of a test.
+    conn.local_max_streams_uni = 8 * max_ends;
 }
 
 /// The client opens and resets the streams `from`..`to`.
@@ -674,11 +677,12 @@ test "acceptStream reports more data, acceptNewStream returns each stream once" 
     initServerConn(&conn, &alloc);
     defer conn.deinit();
 
-    // One packet more before and after the stream is accepted.
+    // One packet more before and after the stream is accepted. The first two
+    // are one entry of the queue.
     try conn.pushStreamFrame(0, 0, "a", false);
     try conn.pushStreamFrame(0, 1, "b", false);
     try testing.expectEqual(@as(u64, 0), try conn.acceptStream());
-    try testing.expectEqual(@as(u64, 0), try conn.acceptStream());
+    try testing.expectError(error.WouldBlock, conn.acceptStream());
     try conn.pushStreamFrame(0, 2, "c", false);
     try testing.expectEqual(@as(u64, 0), try conn.acceptStream());
 

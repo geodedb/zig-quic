@@ -3227,6 +3227,20 @@ pub fn build(b: *std.Build) void {
     b.step("test-connection-flow-control", "Verify that receive credit follows the bytes consumed and never stalls a transfer").dependOn(&run_conn_credit.step);
     if (filter == null) test_step.dependOn(&run_conn_credit.step);
 
+    const admission_tests = addTst(b, testlog_mod, compat_mod, "tests/test_stream_admission.zig", target, optimize);
+    admission_tests.root_module.addImport("quic_api", quic_api_mod);
+    admission_tests.root_module.addImport("quic_config", quic_config_mod);
+    admission_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    admission_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    admission_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    admission_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    admission_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    admission_tests.root_module.addImport("test_certs", test_certs_mod);
+    admission_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_admission = b.addRunArtifact(admission_tests);
+    b.step("test-stream-admission", "Verify which streams a peer may name and that each waits for accept once").dependOn(&run_admission.step);
+    if (filter == null) test_step.dependOn(&run_admission.step);
+
     const reassembly_tests = addTst(b, testlog_mod, compat_mod, "tests/test_stream_reassembly.zig", target, optimize);
     reassembly_tests.root_module.addImport("quic_conn", quic_conn_mod);
     const run_reassembly = b.addRunArtifact(reassembly_tests);

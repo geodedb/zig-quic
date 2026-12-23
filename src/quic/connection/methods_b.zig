@@ -645,22 +645,27 @@ pub fn bind(comptime Connection: type) type {
                     self.sendControlFrames(fbs.getWritten());
                     return error.OutOfStreams;
                 }
+                if (self.tooManyAbortedStreams()) return error.OutOfStreams;
                 const stream_num: u64 = self.opened_bidi;
                 const initiator_bit: u64 = if (self.role == .Server) 1 else 0; // bit0
                 const dir_bit: u64 = 0; // bidi => bit1 = 0
                 const stream_id: u64 = (stream_num << 2) | initiator_bit | (dir_bit << 1);
-                self.opened_bidi += 1;
-                if (stream_id == 0) {
-                    if (self.stream_opened) return error.OutOfStreams;
-                    self.stream_opened = true;
+                if (stream_id == 0 and self.stream_opened) {
+                    self.opened_bidi += 1;
+                    return error.OutOfStreams;
                 }
-                _ = self.ensureStreamRx(stream_id);
+                // Without memory the stream is not opened, and nothing about
+                // it may stay behind: MAX_STREAM_DATA would name it.
+                _ = try self.ensureStreamRx(stream_id);
                 self.ensureStreamTxInit();
                 if (self.stream_txs.getPtr(stream_id) == null) {
                     // PHASE 42 PART 10: Initialize per-stream peer window
                     // Propagate OOM -- callers already handle errors from openStream.
+                    errdefer _ = self.streams_rx.remove(stream_id);
                     _ = try self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(stream_id) });
                 }
+                self.opened_bidi += 1;
+                if (stream_id == 0) self.stream_opened = true;
                 return stream_id;
             } else {
                 if (self.opened_uni >= self.peer_max_streams_uni) {
@@ -671,7 +676,6 @@ pub fn bind(comptime Connection: type) type {
                 const initiator_bit: u64 = if (self.role == .Server) 1 else 0; // bit0
                 const dir_bit: u64 = 1; // uni => bit1 = 1
                 const stream_id: u64 = (stream_num << 2) | initiator_bit | (dir_bit << 1);
-                self.opened_uni += 1;
                 // TX-only from our perspective, but install TX state for writeStream()
                 self.ensureStreamTxInit();
                 if (self.stream_txs.getPtr(stream_id) == null) {
@@ -679,6 +683,7 @@ pub fn bind(comptime Connection: type) type {
                     // Propagate OOM -- callers already handle errors from openStream.
                     _ = try self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(stream_id) });
                 }
+                self.opened_uni += 1;
                 return stream_id;
             }
         }
@@ -761,8 +766,8 @@ pub fn bind(comptime Connection: type) type {
                     const is_client_initiated = (id & 1) == 0;
                     if (self.role == .Server and is_client_initiated) {
                         // Server responding on client-initiated stream - just mark opened, don't call openStream
+                        _ = try self.ensureStreamRx(id);
                         self.stream_opened = true;
-                        _ = self.ensureStreamRx(id);
                         self.ensureStreamTxInit();
                         if (self.stream_txs.getPtr(id) == null) {
                             // Propagate OOM -- writeStream already returns errors.
@@ -787,7 +792,7 @@ pub fn bind(comptime Connection: type) type {
                     const is_uni = (id & 0x2) != 0; // receive-only when the client opened it
                     if (self.role == .Server and is_client_initiated and !is_uni) {
                         // Server responding on client-initiated stream - initialize TX state
-                        _ = self.ensureStreamRx(id);
+                        _ = try self.ensureStreamRx(id);
                         // Propagate OOM -- writeStream already returns errors.
                         _ = try self.stream_txs.put(id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(id) });
                     } else {
@@ -1264,7 +1269,7 @@ pub fn bind(comptime Connection: type) type {
         /// Handle a received RESET_STREAM for RX-side teardown. Marks RX aborted, caps final size,
         /// discards any buffered segments beyond final_size, and treats the stream as finished.
         /// Process incoming RESET_STREAM updating RX state and freeing buffers.
-        pub fn handleResetStream(self: *Connection, stream_id: u64, app_error_code: u64, final_size: u64) error{ FinalSizeError, FlowControlError, StreamLimitExceeded, StreamStateError }!void {
+        pub fn handleResetStream(self: *Connection, stream_id: u64, app_error_code: u64, final_size: u64) error{ FinalSizeError, FlowControlError, StreamLimitExceeded, StreamStateError, OutOfMemory }!void {
             _ = app_error_code; // surfaced to app layer out of scope here
             // Frame dispatch releases mu; take it like pushStreamFrame does.
             const io = std.Io.Threaded.global_single_threaded.io();
@@ -1275,15 +1280,11 @@ pub fn bind(comptime Connection: type) type {
             // a peer stream beyond our limit is STREAM_LIMIT_ERROR (§4.6).
             // The limit check also bounds the implicitly opened ids that
             // admitStream records (SONNY-6486).
-            if (!self.isPeerInitiatedStream(stream_id)) {
-                if ((stream_id & 0x2) != 0) return error.StreamStateError;
-                if ((stream_id >> 2) >= self.opened_bidi) return error.StreamStateError;
-            }
-            try self.validatePeerStreamLimit(stream_id);
+            try self.validateRecvStream(stream_id);
             // A retired stream already finished (SONNY-6478).
-            if (!self.admitStream(stream_id)) return self.dropRetiredData(stream_id, final_size, true);
+            if (!try self.admitStream(stream_id)) return self.dropRetiredData(stream_id, final_size, true);
             // Only stream 0 supported in this slice, but apply generically.
-            var s = self.ensureStreamRx(stream_id);
+            var s = try self.ensureStreamRx(stream_id);
             // Validate the final size BEFORE mutating receive state (RFC 9000
             // §4.5). A FINAL_SIZE_ERROR aborts the connection; the dispatcher
             // maps the returned error to CONNECTION_CLOSE 0x06.
@@ -1336,7 +1337,7 @@ pub fn bind(comptime Connection: type) type {
             }
             // If current contiguous received offset is behind final_size but contiguous data exists,
             // try to drain up to final_size to allow app to read buffered bytes.
-            s.tryDrain(self.allocator);
+            try s.tryDrain(self.allocator);
             if (s.recv_off < final_size) {
                 // We didn't have contiguous data up to final_size; treat the gap as discarded.
                 s.recv_off = final_size;
@@ -2062,6 +2063,7 @@ pub fn bind(comptime Connection: type) type {
                 self.sendControlFrames(fbs.getWritten());
                 // Nothing was sent: pushCrypto sends it, or defers it.
                 if (self.pn_app_tx == sent_pn) return;
+                self.last_sent_max_streams_bidi = @max(self.last_sent_max_streams_bidi, self.local_max_streams_bidi);
                 self.handshake_done_pn = sent_pn;
                 self.handshake_done_sent = true;
             }

@@ -58,8 +58,8 @@ test "stream rx explicit states cover FIN and RESET terminal transitions" {
     try std.testing.expectEqual(conn_mod.StreamReceiveState.Recv, rx.state);
     try rx.recordFin(5);
     try std.testing.expectEqual(conn_mod.StreamReceiveState.SizeKnown, rx.state);
-    rx.insert(&A, 0, "hello");
-    rx.tryDrain(&A);
+    try rx.insert(&A, 0, "hello");
+    try rx.tryDrain(&A);
     var out: [8]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 5), rx.readInto(&out));
     try std.testing.expectEqual(conn_mod.StreamReceiveState.DataRead, rx.state);
@@ -67,11 +67,11 @@ test "stream rx explicit states cover FIN and RESET terminal transitions" {
 
     var reset_rx = conn_mod.StreamRx.init();
     defer reset_rx.deinit(&A);
-    reset_rx.insert(&A, 0, "abc");
+    try reset_rx.insert(&A, 0, "abc");
     try reset_rx.recordReset(3);
     try std.testing.expectEqual(conn_mod.StreamReceiveState.ResetRead, reset_rx.state);
     const buffered_after_reset = reset_rx.bufs.items.len;
-    reset_rx.insert(&A, 3, "ignored");
+    try reset_rx.insert(&A, 3, "ignored");
     try std.testing.expectEqual(buffered_after_reset, reset_rx.bufs.items.len);
 }
 
@@ -92,8 +92,8 @@ test "recordReset rejects inconsistent final size (NEW-SEC-02)" {
     // A final size below data already received is also a FINAL_SIZE_ERROR.
     var rx2 = conn_mod.StreamRx.init();
     defer rx2.deinit(&A);
-    rx2.insert(&A, 0, "hello");
-    rx2.tryDrain(&A); // recv_off advances to 5
+    try rx2.insert(&A, 0, "hello");
+    try rx2.tryDrain(&A); // recv_off advances to 5
     try std.testing.expectError(error.FinalSizeError, rx2.recordReset(3));
 }
 
@@ -502,7 +502,7 @@ test "flow control control packet includes updated MAX_* values" {
     defer c.deinit();
     c.setSender(@ptrCast(&cap), captureSender);
 
-    const rx = c.ensureStreamRx(0);
+    const rx = try c.ensureStreamRx(0);
     rx.local_max_stream_data = c.local_max_stream_data + 64 * 1024;
     c.markStreamFlowControlDirty(0);
     c.local_max_data += 64 * 1024;
@@ -596,7 +596,7 @@ test "flow control control packet omits redundant MAX_* when values unchanged" {
     defer c.deinit();
     c.setSender(@ptrCast(&cap), captureSender);
 
-    const rx = c.ensureStreamRx(0);
+    const rx = try c.ensureStreamRx(0);
     rx.local_max_stream_data = c.local_max_stream_data + 64 * 1024;
     c.markStreamFlowControlDirty(0);
     c.local_max_data += 64 * 1024;

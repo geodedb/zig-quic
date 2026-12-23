@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Retry token is valid only for the address, port and connection ID it was issued for, and each server accepts it for one connection. A server answers any other use of its token with INVALID_TOKEN, so the client need not time out (SONNY-8294).
 - A token issued more than 5 seconds in the future, by a clock that was wrong, is refused (SONNY-8294).
+- Close with STREAM_STATE_ERROR when the peer names a stream of ours that we did not open, and with STREAM_LIMIT_ERROR for STREAM_DATA_BLOCKED and MAX_STREAM_DATA above the stream limit. The limit is the one we advertised, not credit that was not sent yet.
+- Queue each stream for `acceptStream` once. A stream is queued again only when new data can be read after it was accepted, and leaves the queue when it is released.
+- Close with INTERNAL_ERROR when there is no memory for received stream data or a new stream, instead of acknowledging data that was dropped.
+- A peer stream that the application tore down returns its stream credit when the peer ends it. `openStream` fails with `OutOfStreams` while the peer leaves 1024 of our torn-down streams open.
 
 ## [0.1.60] - 2026-12-21
 

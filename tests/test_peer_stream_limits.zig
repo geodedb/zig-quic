@@ -185,45 +185,51 @@ test "every one of many held streams gets its MAX_STREAM_DATA" {
 
 test "frames from the peer do not make the client name a held stream" {
     try skipUnsupported();
+    // The stream does not exist for the peer: STREAM_STATE_ERROR (RFC 9000
+    // §19.5, §19.8, §19.13), and no RESET_STREAM or MAX_STREAM_DATA as answer.
+    for ([_]frame.Frame{
+        .{ .stream_data_blocked = .{ .stream_id = held_bidi, .limit = 0 } },
+        .{ .stream = .{ .stream_id = held_bidi, .offset = 0, .fin = false, .data = "hi" } },
+        .{ .stop_sending = .{ .stream_id = held_bidi, .error_code = 1 } },
+    }) |f| {
+        errdefer std.debug.print("frame: {s}\n", .{@tagName(f)});
+        var held: Held = undefined;
+        try held.start(1 << 20);
+        defer held.stop();
+        const conn = held.pair.conn;
+        try sendFrames(held.pair.accepted.?, &.{f});
+        const deadline = nowMs() + support.exchange_timeout_ms;
+        while (nowMs() < deadline and !conn.closed) {
+            try held.pair.poll();
+            // Keep the CONNECTION_CLOSE packet for sentAppCloseCode.
+            if (!conn.closed) try held.collect();
+        }
+        try limits.expectUnnamed(held.sent.items, &.{ held_bidi, held_uni });
+        try testing.expect(conn.closed);
+        try testing.expectEqual(@as(?u64, 0x05), try support.sentAppCloseCode(&held.pair.client, conn));
+    }
+}
+
+test "due receive credit does not name a held stream" {
+    try skipUnsupported();
     var held: Held = undefined;
     try held.start(1 << 20);
     defer held.stop();
     const conn = held.pair.conn;
-    const server = held.pair.accepted.?;
-    // An answer to STREAM_DATA_BLOCKED, and the credit for data that was read,
-    // would be MAX_STREAM_DATA.
-    try sendFrames(server, &.{
-        .{ .stream_data_blocked = .{ .stream_id = held_bidi, .limit = 0 } },
-        .{ .stream = .{ .stream_id = held_bidi, .offset = 0, .fin = false, .data = "hi" } },
-    });
-    var buf: [8]u8 = undefined;
-    try testing.expectEqual(@as(usize, 2), try awaitData(&held.pair, conn, held_bidi, &buf));
-    // The credit can also ride on an ACK. Loopback packets carry ECN marks and
-    // get another ACK, so ask for these frames directly.
     {
         const io = std.Io.Threaded.global_single_threaded.io();
         var frames: [64]u8 = undefined;
         var w: std.Io.Writer = .fixed(&frames);
         conn.mu.lockUncancelable(io);
         defer conn.mu.unlock(io);
+        conn.streams_rx.getPtr(held_bidi).?.local_max_stream_data = 1 << 30;
+        conn.markStreamFlowControlDirty(held_bidi);
+        // This is what rides on an ACK.
         try testing.expectEqual(@as(u32, 0), conn.appendDirtyMaxStreamDataFrames(&w, 64));
         try testing.expectEqualSlices(u8, "", w.buffered());
+        conn.advertiseInitialFlowControl();
     }
     try held.expectNothingNamesHeld();
-
-    // The answer to STOP_SENDING would be RESET_STREAM. The stream does not
-    // exist for the peer: STREAM_STATE_ERROR (RFC 9000 §19.5).
-    try sendFrames(server, &.{.{ .stop_sending = .{ .stream_id = held_bidi, .error_code = 1 } }});
-    const deadline = nowMs() + support.exchange_timeout_ms;
-    while (nowMs() < deadline and !conn.closed) {
-        try held.pair.poll();
-        if (limits.findSent(held.sent.items, .reset_stream, held_bidi) != null) break;
-        // Keep the CONNECTION_CLOSE packet for sentAppCloseCode.
-        if (!conn.closed) try held.collect();
-    }
-    try limits.expectUnnamed(held.sent.items, &.{ held_bidi, held_uni });
-    try testing.expect(conn.closed);
-    try testing.expectEqual(@as(?u64, 0x05), try support.sentAppCloseCode(&held.pair.client, conn));
 }
 
 /// Poll until `conn` reports writable streams, then take them all.
@@ -264,7 +270,7 @@ test "MAX_DATA and MAX_STREAM_DATA wake the streams they unblock" {
     const second = try conn.openStream(true);
     const idle = try conn.openStream(true);
     // The server's own limits, or it answers STREAM_DATA_BLOCKED with more.
-    for ([_]u64{ first, second, idle }, [_]u64{ 150, 160, 150 }) |id, limit| limits.enforceStreamLimit(server, id, limit);
+    for ([_]u64{ first, second, idle }, [_]u64{ 150, 160, 150 }) |id, limit| try limits.enforceStreamLimit(server, id, limit);
     const data = [_]u8{0x61} ** 1000;
 
     // `first` was cut short, `second` was refused; both wait for MAX_DATA.
@@ -285,7 +291,7 @@ test "MAX_DATA and MAX_STREAM_DATA wake the streams they unblock" {
     try testing.expectEqual(@as(usize, 160), try conn.writeStream(second, &data, false));
     try grant(&pair, conn, .{ .max_data = .{ .max = 6000 } });
     try testing.expect(!api.hasWritableStreams(conn));
-    limits.enforceStreamLimit(server, first, 300);
+    try limits.enforceStreamLimit(server, first, 300);
     try grant(&pair, conn, .{ .max_stream_data = .{ .stream_id = first, .max = 300 } });
     try testing.expectEqualSlices(u64, &.{first}, try awaitWritable(&pair, conn, &ids));
     try testing.expectEqual(@as(usize, 150), try conn.writeStream(first, &data, false));
@@ -301,7 +307,7 @@ test "MAX_DATA and MAX_STREAM_DATA wake the streams they unblock" {
     const waiting = try conn.openStream(false);
     const reported = try conn.openStream(false);
     for ([_]u64{ waiting, reported }) |id| {
-        limits.enforceStreamLimit(server, id, 100_000);
+        try limits.enforceStreamLimit(server, id, 100_000);
         conn.stream_txs.getPtr(id).?.peer_max_stream_data = 10;
         try testing.expectEqual(@as(usize, 10), try conn.writeStream(id, &data, false));
     }

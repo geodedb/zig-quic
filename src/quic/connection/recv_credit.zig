@@ -36,6 +36,13 @@ const update_share = 8;
 /// repeats the frame far less often than this.
 const blocked_answer_interval_ns = 10 * std.time.ns_per_ms;
 
+/// Streams that we opened and tore down while the peer has not ended its side.
+/// The peer decides how long they stay in `aborted_recv`, so opening another
+/// one fails at this number (24 KiB of entries, more than the streams that a
+/// peer allows at once by default). Streams of the peer need no such number:
+/// they keep their slot of the stream limit.
+pub const max_aborted_local_streams: usize = 1024;
+
 /// A stream torn down before its final size was known.
 pub const AbortedRecv = struct {
     /// As in StreamRx.
@@ -138,7 +145,19 @@ pub fn bind(comptime Connection: type) type {
                 creditConnection(self, fresh);
                 flushMaxData(self);
             }
-            if (final) _ = self.aborted_recv.remove(id);
+            if (final) {
+                _ = self.aborted_recv.remove(id);
+                self.returnStreamSlot(id);
+            }
+        }
+
+        /// Whether `max_aborted_local_streams` is reached.
+        pub fn tooManyAbortedStreams(self: *const Connection) bool {
+            if (self.aborted_recv.count() < max_aborted_local_streams) return false;
+            var local: usize = 0;
+            var it = self.aborted_recv.keyIterator();
+            while (it.next()) |id| local += @intFromBool(!self.isPeerInitiatedStream(id.*));
+            return local >= max_aborted_local_streams;
         }
     };
 }

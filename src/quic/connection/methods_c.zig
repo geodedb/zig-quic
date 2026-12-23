@@ -207,7 +207,7 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
-        pub fn ensureStreamRx(self: *Connection, id: u64) *StreamRx {
+        pub fn ensureStreamRx(self: *Connection, id: u64) error{OutOfMemory}!*StreamRx {
             // Ensure hashmaps are initialized - they can't use .empty (tracked via _init flag)
             if (!self.streams_rx_init) {
                 self.streams_rx = std.AutoHashMap(u64, StreamRx).init(self.allocator.*);
@@ -221,9 +221,7 @@ pub fn bind(comptime Connection: type) type {
             sr.last_sent_max_stream_data = 0;
             // PHASE 46: Store initial window size for quinn-style threshold calculation
             sr.initial_window_size = self.local_max_stream_data;
-            self.streams_rx.put(id, sr) catch |err| {
-                logger.err("streams_rx.put failed for stream {d} (OOM): {s}", .{ id, @errorName(err) });
-            };
+            try self.streams_rx.put(id, sr);
             return self.streams_rx.getPtr(id).?;
         }
 
@@ -244,35 +242,57 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
+        /// Whether a frame about data that the peer sends (STREAM,
+        /// RESET_STREAM, STREAM_DATA_BLOCKED) may name `stream_id`. This has
+        /// to hold before any state is created for the stream.
+        pub fn validateRecvStream(self: *const Connection, stream_id: u64) error{ StreamStateError, StreamLimitExceeded }!void {
+            if (isPeerInitiatedStream(self, stream_id)) return validatePeerStreamLimit(self, stream_id);
+            // RFC 9000 §19.4, §19.8, §19.13: we only send on this stream.
+            if ((stream_id & 0x2) != 0) return error.StreamStateError;
+            return validateLocalStream(self, stream_id);
+        }
+
+        /// The same for a frame about data that we send (MAX_STREAM_DATA).
+        pub fn validateSendStream(self: *const Connection, stream_id: u64) error{ StreamStateError, StreamLimitExceeded }!void {
+            if (!isPeerInitiatedStream(self, stream_id)) return validateLocalStream(self, stream_id);
+            // RFC 9000 §19.10: we only receive on this stream.
+            if ((stream_id & 0x2) != 0) return error.StreamStateError;
+            return validatePeerStreamLimit(self, stream_id);
+        }
+
+        /// A peer may name our streams only once we opened them, and those it
+        /// does not allow yet it cannot have heard of.
+        fn validateLocalStream(self: *const Connection, stream_id: u64) error{StreamStateError}!void {
+            const opened = if ((stream_id & 0x2) != 0) self.opened_uni else self.opened_bidi;
+            if ((stream_id >> 2) >= opened or self.exceedsPeerStreamCount(stream_id)) return error.StreamStateError;
+        }
+
         /// CWE-400 mitigation: Validate peer-initiated stream against local limits.
         /// RFC 9000 §4.6: "An endpoint MUST NOT open more streams than the peer permits."
         /// Returns error.StreamLimitExceeded if the peer exceeds our advertised limits.
-        pub fn validatePeerStreamLimit(self: *const Connection, stream_id: u64) !void {
+        pub fn validatePeerStreamLimit(self: *const Connection, stream_id: u64) error{StreamLimitExceeded}!void {
             // Only check peer-initiated streams
             if (!isPeerInitiatedStream(self, stream_id)) return;
 
             // Already known stream - no limit check needed
-            if (self.streams_rx_init and self.streams_rx.get(stream_id) != null) return;
+            if (self.streams_rx_init and self.streams_rx.contains(stream_id)) return;
 
-            // Extract stream number and type from stream ID
-            // Stream ID format: [stream_num:62][dir:1][initiator:1]
-            const stream_num = stream_id >> 2;
-            const dir_bit = (stream_id >> 1) & 0x1;
-            const is_bidi = (dir_bit == 0);
-
-            if (is_bidi) {
-                // Check against local_max_streams_bidi (what we advertised to peer)
-                if (stream_num >= self.local_max_streams_bidi) {
-                    logger.debugPrint("validatePeerStreamLimit: Peer exceeded bidi stream limit (stream_num={}, limit={})\n", .{ stream_num, self.local_max_streams_bidi });
-                    return error.StreamLimitExceeded;
-                }
-            } else {
-                // Check against local_max_streams_uni
-                if (stream_num >= self.local_max_streams_uni) {
-                    logger.debugPrint("validatePeerStreamLimit: Peer exceeded uni stream limit (stream_num={}, limit={})\n", .{ stream_num, self.local_max_streams_uni });
-                    return error.StreamLimitExceeded;
-                }
+            const limit = if ((stream_id & 0x2) != 0)
+                advertisedLimit(self.local_max_streams_uni, self.last_sent_max_streams_uni, self.peer_streams_retired[1])
+            else
+                advertisedLimit(self.local_max_streams_bidi, self.last_sent_max_streams_bidi, self.peer_streams_retired[0]);
+            if ((stream_id >> 2) >= limit) {
+                logger.debugPrint("validatePeerStreamLimit: Peer exceeded stream limit (stream_id={}, limit={})\n", .{ stream_id, limit });
+                return error.StreamLimitExceeded;
             }
+        }
+
+        /// The highest stream limit that we sent: the transport parameter,
+        /// which is what remains of `local` without the credit of `retired`
+        /// streams, or the last MAX_STREAMS. The peer may not have received
+        /// that frame, and does not know of credit that was not sent yet.
+        fn advertisedLimit(local: u64, last_sent: u64, retired: u64) u64 {
+            return @min(local, @max(last_sent, local -| retired));
         }
 
         /// Check if we already know about this stream
@@ -290,21 +310,15 @@ pub fn bind(comptime Connection: type) type {
             return false;
         }
 
-        /// Queue a new incoming stream for acceptance
+        /// Queue a stream for acceptStream: a new one, or one with new data.
+        /// Applications use the second kind to learn that a stream they have
+        /// can be read again. A stream has one entry at most, so the queue
+        /// is never longer than `streams_rx`.
         pub fn queueIncomingStream(self: *Connection, stream_id: u64) !void {
-            // PHASE 42 PART 15: Remove duplicate check to allow re-queueing
-            // Streams need to be queued every time new data arrives. The application
-            // drains the queue via acceptStream() in a tight loop, so duplicates will
-            // be processed quickly. This is necessary because acceptStream() is the
-            // only mechanism to notify the application that a stream has more data.
-            //
-            // Old code (caused queue blocking):
-            // for (self.incoming_stream_queue.items) |id| {
-            //     if (id == stream_id) return;  // ← Prevented re-queueing
-            // }
-
-            // Add to queue (may create duplicates, but that's intentional)
+            const rx = self.streams_rx.getPtr(stream_id) orelse return;
+            if (rx.queued) return;
             try self.incoming_stream_queue.append(self.allocator.*, stream_id);
+            rx.queued = true;
 
             // Update highest seen stream ID
             const dir_bit = (stream_id >> 1) & 0x1;
@@ -319,6 +333,12 @@ pub fn bind(comptime Connection: type) type {
                     self.highest_peer_uni_stream = stream_id;
                 }
             }
+        }
+
+        /// Take a stream whose state goes away out of the accept queue.
+        pub fn unqueueIncomingStream(self: *Connection, stream_id: u64) void {
+            const i = std.mem.indexOfScalar(u64, self.incoming_stream_queue.items, stream_id) orelse return;
+            _ = self.incoming_stream_queue.swapRemove(i);
         }
 
         // RFC-9000 2.1.  Stream Types and Identifiers
@@ -367,7 +387,7 @@ pub fn bind(comptime Connection: type) type {
         // numbered stream IDs also being opened.
 
         /// Accept an incoming peer-initiated stream (non-blocking). Returns a
-        /// stream again each time more data has arrived on it.
+        /// stream again when data arrived on it after the last time.
         /// GAP-0200: Thread-safe - acquires connection mutex
         pub fn acceptStream(self: *Connection) !u64 {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -382,25 +402,9 @@ pub fn bind(comptime Connection: type) type {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
             defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
             const stream_id = try takeIncomingStream(self);
-            // The flag goes when the stream is retired, and a retired stream
-            // is not accepted.
-            ensureStreamRx(self, stream_id).accepted = true;
-            // Data that arrived before this call may have queued it repeatedly.
-            unqueueIncomingStream(self, stream_id);
+            // A queued stream has receive state. The flag goes with it.
+            if (self.streams_rx.getPtr(stream_id)) |rx| rx.accepted = true;
             return stream_id;
-        }
-
-        /// Remove every entry of `stream_id` from the accept queue. Caller
-        /// holds `mu`.
-        pub fn unqueueIncomingStream(self: *Connection, stream_id: u64) void {
-            const queue = &self.incoming_stream_queue;
-            var kept: usize = 0;
-            for (queue.items) |id| {
-                if (id == stream_id) continue;
-                queue.items[kept] = id;
-                kept += 1;
-            }
-            queue.shrinkRetainingCapacity(kept);
         }
 
         /// Caller holds `mu`.
@@ -411,16 +415,10 @@ pub fn bind(comptime Connection: type) type {
 
             // Remove and return a stream from the queue.
             // Uses swapRemove for O(1) dequeue — stream acceptance order is not guaranteed.
-            // Skip streams retired since they were queued (SONNY-6478): they
-            // were read to the end and must not get new state.
-            var stream_id = self.incoming_stream_queue.swapRemove(0);
-            while (self.isStreamRetired(stream_id)) {
-                if (self.incoming_stream_queue.items.len == 0) return error.WouldBlock;
-                stream_id = self.incoming_stream_queue.swapRemove(0);
-            }
-
-            // Ensure we have RX state for it
-            _ = ensureStreamRx(self, stream_id);
+            // A stream leaves the queue when its state is released, so a
+            // queued one has receive state.
+            const stream_id = self.incoming_stream_queue.swapRemove(0);
+            if (self.streams_rx.getPtr(stream_id)) |rx| rx.queued = false;
 
             // Also ensure TX state for bidirectional streams
             const dir_bit = (stream_id >> 1) & 0x1;

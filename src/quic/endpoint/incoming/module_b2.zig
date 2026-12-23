@@ -130,6 +130,8 @@ pub fn processFrames(
         result.saw_stream = result.saw_stream or frame_result.saw_stream;
         result.saw_handshake_done = result.saw_handshake_done or frame_result.saw_handshake_done;
         result.saw_close = result.saw_close or frame_result.saw_close;
+        // Closed: later frames must not change state or cause another close.
+        if (result.saw_close) break;
     }
 
     logger.debugPrint("[processFrames] Returning result: saw_ack_eliciting={}, saw_handshake_done={}, saw_close={}\n", .{

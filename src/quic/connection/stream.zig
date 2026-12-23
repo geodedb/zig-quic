@@ -141,6 +141,8 @@ pub const StreamRx = struct {
     /// follows `highest_off`, so everything that arrives counts as delivered
     /// and nothing is buffered.
     discarded: bool = false,
+    /// The stream is in `incoming_stream_queue`.
+    queued: bool = false,
 
     pub fn init() StreamRx {
         return .{
@@ -283,7 +285,9 @@ pub const StreamRx = struct {
     /// cost a full sort, the receiver fell behind, its socket overflowed, and
     /// a transfer beyond the initial window slowed to a crawl. Insertion is
     /// now a binary search and draining touches only the contiguous prefix.
-    pub fn insert(self: *StreamRx, alloc: *std.mem.Allocator, off: u64, data: []const u8) void {
+    ///
+    /// On an error the data is not stored: the packet must not be acknowledged.
+    pub fn insert(self: *StreamRx, alloc: *std.mem.Allocator, off: u64, data: []const u8) error{OutOfMemory}!void {
         if (self.state == .ResetRead or self.state == .DataRead) return;
         var seg_off = off;
         var bytes = data;
@@ -320,12 +324,12 @@ pub const StreamRx = struct {
         if (bytes.len == 0) return;
         // An exact retransmission.
         if (last == at + 1 and self.bufs.items[at].data.len == bytes.len) return;
-        self.store(alloc.*, seg_off, bytes, at, last);
+        try self.store(alloc.*, seg_off, bytes, at, last);
     }
 
     /// Put `bytes` into `bufs` in place of the segments [at, last), which lie
     /// within them and whose data is kept.
-    fn store(self: *StreamRx, alloc: std.mem.Allocator, off: u64, bytes: []const u8, at: usize, last: usize) void {
+    fn store(self: *StreamRx, alloc: std.mem.Allocator, off: u64, bytes: []const u8, at: usize, last: usize) error{OutOfMemory}!void {
         const inside = self.bufs.items[at..last];
         if (at > 0 and self.bufs.items[at - 1].end() == off) {
             const prev = &self.bufs.items[at - 1];
@@ -336,12 +340,12 @@ pub const StreamRx = struct {
             } else |_| {}
         }
         // store a copy of segment
-        const owned = alloc.dupe(u8, bytes) catch return;
+        const owned = try alloc.dupe(u8, bytes);
         const seg = Segment{ .off = off, .data = owned };
         if (inside.len == 0) {
-            self.bufs.insert(alloc, at, seg) catch {
+            self.bufs.insert(alloc, at, seg) catch |err| {
                 alloc.free(owned);
-                return;
+                return err;
             };
             self.buffered_bytes += bytes.len;
             return;
@@ -397,32 +401,34 @@ pub const StreamRx = struct {
 
     /// Try to drain contiguous segments into the inbox. Only the sorted
     /// prefix that starts at or before `recv_off` is examined; overlapping
-    /// segments contribute just their bytes past `recv_off`.
-    pub fn tryDrain(self: *StreamRx, alloc: *std.mem.Allocator) void {
+    /// segments contribute just their bytes past `recv_off`. On an error the
+    /// data that did not fit stays in `bufs`.
+    pub fn tryDrain(self: *StreamRx, alloc: *std.mem.Allocator) error{OutOfMemory}!void {
+        defer self.refreshState();
         var consumed: usize = 0;
+        defer self.dropDrained(alloc.*, consumed);
         for (self.bufs.items) |seg| {
             self.reassembly_steps +%= 1;
             if (seg.off > self.recv_off) break;
             const seg_end = seg.off + @as(u64, seg.data.len);
             if (seg_end > self.recv_off) {
                 const fresh = seg.data[@intCast(self.recv_off - seg.off)..];
-                self.inbox.appendSlice(alloc.*, fresh) catch |err| {
-                    logger.err("stream inbox appendSlice failed (OOM): {s}", .{@errorName(err)});
-                    break;
-                };
+                try self.inbox.appendSlice(alloc.*, fresh);
                 self.recv_off = seg_end;
             }
             self.buffered_bytes -|= seg.data.len;
             freeSegment(alloc.*, seg);
             consumed += 1;
         }
-        if (consumed > 0) {
-            const items = self.bufs.items;
-            std.mem.copyForwards(Segment, items[0 .. items.len - consumed], items[consumed..]);
-            self.bufs.items.len -= consumed;
-            releaseSpare(Segment, &self.bufs, alloc.*, idle_segment_capacity);
-        }
-        self.refreshState();
+    }
+
+    /// Remove the first `count` segments, which were freed.
+    fn dropDrained(self: *StreamRx, alloc: std.mem.Allocator, count: usize) void {
+        if (count == 0) return;
+        const items = self.bufs.items;
+        std.mem.copyForwards(Segment, items[0 .. items.len - count], items[count..]);
+        self.bufs.items.len -= count;
+        releaseSpare(Segment, &self.bufs, alloc, idle_segment_capacity);
     }
 
     /// Check if stream is finished (FIN received and all data delivered).

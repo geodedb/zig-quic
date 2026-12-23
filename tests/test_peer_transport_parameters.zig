@@ -101,17 +101,17 @@ fn checkUnequalLimits(role: enum { client, server }) !void {
     // Two of each: stream 0 keeps its state apart from the other streams.
     for (0..2) |_| {
         const own = try sender.openStream(true);
-        enforceStreamLimit(receiver, own, bidi_remote);
+        try enforceStreamLimit(receiver, own, bidi_remote);
         try expectStopsAt(&pair, sender, receiver, own, bidi_remote);
 
         const theirs = try receiver.openStream(true);
-        enforceStreamLimit(receiver, theirs, bidi_local);
+        try enforceStreamLimit(receiver, theirs, bidi_local);
         try testing.expectEqual(@as(usize, 1), try receiver.writeStream(theirs, "x", false));
         try awaitPeerStream(&pair, sender, theirs);
         try expectStopsAt(&pair, sender, receiver, theirs, bidi_local);
 
         const one_way = try sender.openStream(false);
-        enforceStreamLimit(receiver, one_way, uni);
+        try enforceStreamLimit(receiver, one_way, uni);
         try expectStopsAt(&pair, sender, receiver, one_way, uni);
     }
 }
@@ -143,7 +143,7 @@ test "streams opened before the handshake get the limits it brings" {
 
     const server = pair.accepted.?;
     for ([_]u64{ first, second, one_way }, [_]u64{ bidi_remote, bidi_remote, uni }) |id, limit| {
-        enforceStreamLimit(server, id, limit);
+        try enforceStreamLimit(server, id, limit);
         try expectStopsAt(&pair, pair.conn, server, id, limit);
     }
     // The server allows two bidirectional streams (RFC 9000 §4.6). Apply that
@@ -153,7 +153,7 @@ test "streams opened before the handshake get the limits it brings" {
     try testing.expectError(error.FlowControlBlocked, pair.conn.writeStream(beyond, "x", false));
     try testing.expectError(error.FlowControlBlocked, pair.conn.closeStream(beyond, 0));
     try testing.expectEqual(next_pn, pair.conn.pn_app_tx);
-    enforceStreamLimit(server, beyond, bidi_remote);
+    try enforceStreamLimit(server, beyond, bidi_remote);
     try sendFrames(server, &.{.{ .max_streams_bidi = .{ .max = 3 } }});
     const deadline = nowMs() + support.exchange_timeout_ms;
     while (nowMs() < deadline and pair.conn.peer_max_streams_bidi < 3) try pair.poll();
@@ -186,7 +186,7 @@ test "an omitted limit is zero until a MAX_ frame arrives" {
         while (nowMs() < deadline and sender.peer_max_streams_uni == 0) try pair.poll();
 
         for ([_]u64{ try sender.openStream(true), try sender.openStream(false) }) |id| {
-            enforceStreamLimit(receiver, id, credit);
+            try enforceStreamLimit(receiver, id, credit);
             const sent_before = sender.conn_send_off;
             try testing.expectError(error.FlowControlBlocked, sender.writeStream(id, "data", false));
             // Stream credit alone is not enough; the connection has none.
@@ -213,13 +213,13 @@ test "credit for stream 0 does not raise the limit of later streams" {
     try applyAsPeer(pair.conn, unequal, "");
     const first = try pair.conn.openStream(true);
     try testing.expectEqual(@as(u64, 0), first);
-    enforceStreamLimit(server, first, bidi_remote + 500);
+    try enforceStreamLimit(server, first, bidi_remote + 500);
     try sendFrames(server, &.{.{ .max_stream_data = .{ .stream_id = first, .max = bidi_remote + 500 } }});
     const deadline = nowMs() + support.exchange_timeout_ms;
     while (nowMs() < deadline and pair.conn.peer_max_stream_data == bidi_remote) try pair.poll();
     try expectStopsAt(&pair, pair.conn, server, first, bidi_remote + 500);
     const second = try pair.conn.openStream(true);
-    enforceStreamLimit(server, second, bidi_remote);
+    try enforceStreamLimit(server, second, bidi_remote);
     try expectStopsAt(&pair, pair.conn, server, second, bidi_remote);
 }
 

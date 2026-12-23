@@ -323,8 +323,8 @@ test "SONNY-6475 reassembly work per packet does not grow with the data buffered
     var data: [seg_len]u8 = undefined;
     for (&data, 0..) |*b, i| b.* = @truncate(i);
     for (1..segments + 1) |k| {
-        rx.insert(&alloc, k * seg_len, &data);
-        rx.tryDrain(&alloc);
+        try rx.insert(&alloc, k * seg_len, &data);
+        try rx.tryDrain(&alloc);
     }
     try testing.expectEqual(@as(u64, 0), rx.recv_off);
     // Contiguous data behind the hole is one segment (SONNY-6649).
@@ -332,8 +332,8 @@ test "SONNY-6475 reassembly work per packet does not grow with the data buffered
     try testing.expectEqual(@as(u64, segments * seg_len), rx.buffered_bytes);
 
     // The retransmission fills the hole and everything drains.
-    rx.insert(&alloc, 0, &data);
-    rx.tryDrain(&alloc);
+    try rx.insert(&alloc, 0, &data);
+    try rx.tryDrain(&alloc);
     try testing.expectEqual(@as(u64, (segments + 1) * seg_len), rx.recv_off);
     try testing.expectEqual(@as(usize, 0), rx.bufs.items.len);
     try testing.expectEqual(@as(u64, 0), rx.buffered_bytes);
@@ -353,26 +353,26 @@ test "SONNY-6475 retransmissions re-chunked across buffered segments reassemble 
     for (&src, 0..) |*b, i| b.* = @truncate(i *% 7 +% 1);
 
     // [100, 200) and [250, 300) arrive; [0, 100) and [200, 250) are lost.
-    rx.insert(&alloc, 100, src[100..200]);
-    rx.insert(&alloc, 250, src[250..300]);
-    rx.tryDrain(&alloc);
+    try rx.insert(&alloc, 100, src[100..200]);
+    try rx.insert(&alloc, 250, src[250..300]);
+    try rx.tryDrain(&alloc);
     try testing.expectEqual(@as(u64, 0), rx.recv_off);
     // An exact duplicate is not buffered twice.
-    rx.insert(&alloc, 100, src[100..200]);
+    try rx.insert(&alloc, 100, src[100..200]);
     try testing.expectEqual(@as(usize, 2), rx.bufs.items.len);
 
     // The peer resends with different boundaries: [0, 150) overlaps the
     // buffered [100, 200), then [180, 260) overlaps both neighbours.
-    rx.insert(&alloc, 0, src[0..150]);
-    rx.tryDrain(&alloc);
+    try rx.insert(&alloc, 0, src[0..150]);
+    try rx.tryDrain(&alloc);
     try testing.expectEqual(@as(u64, 200), rx.recv_off);
-    rx.insert(&alloc, 180, src[180..260]);
-    rx.tryDrain(&alloc);
+    try rx.insert(&alloc, 180, src[180..260]);
+    try rx.tryDrain(&alloc);
     try testing.expectEqual(@as(u64, 300), rx.recv_off);
     try testing.expectEqualSlices(u8, &src, rx.inbox.items);
     try testing.expectEqual(@as(usize, 0), rx.bufs.items.len);
 
     // Data already delivered is dropped, not buffered.
-    rx.insert(&alloc, 0, src[0..300]);
+    try rx.insert(&alloc, 0, src[0..300]);
     try testing.expectEqual(@as(usize, 0), rx.bufs.items.len);
 }
