@@ -1326,6 +1326,7 @@ pub const Endpoint = struct {
 
         const norm_peer = normalizeAddr(&peer.storage, peer.len);
         const header = incoming.parseInitialHeader(bytes) catch return false;
+        if (self.isForNoConnection(header.dcid)) return false;
         var token_offset = header.offset;
         const tok_len_dec = varint.decode(bytes[token_offset..]) catch return false;
         token_offset += tok_len_dec.n;
@@ -1425,6 +1426,7 @@ pub const Endpoint = struct {
 
         const norm_peer = normalizeAddr(&peer.storage, peer.len);
         const header = incoming.parseHandshakeHeader(bytes) catch return;
+        if (self.isForNoConnection(header.dcid)) return;
 
         const previous_io_endpoint = current_io_endpoint;
         current_io_endpoint = self;
@@ -2715,6 +2717,9 @@ pub const Endpoint = struct {
 
     // Helper: Process Retry packet (RFC 9000 §17.2.5, RFC 9001 §5.8)
     fn processRetryPacket(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32) void {
+        // Only servers send Retry (RFC 9000 §17.2.5). Before `mu`, because a
+        // Retry for no connection searches the whole connection table.
+        if (self.role == .Server) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         // Parse Retry header
         var i: usize = 5;
@@ -2890,6 +2895,25 @@ pub const Endpoint = struct {
         return bytes[6..][0..bytes[5]];
     }
 
+    /// Whether a long header with the destination connection ID `dcid` cannot
+    /// belong to any connection of this endpoint. A server chooses IDs of 8
+    /// bytes, and so does a client for its first packet to it (RFC 9000 §7.2),
+    /// so an empty one is not worth a look at the connection table: that costs
+    /// `mu`, and a datagram has room for more than 100 such packets. A client
+    /// may have an empty ID of its own.
+    fn isForNoConnection(self: *const Endpoint, dcid: []const u8) bool {
+        return self.role == .Server and dcid.len == 0;
+    }
+
+    /// Whether a packet has the form of an Initial packet of a version that
+    /// this endpoint does not know. A server answers it with Version
+    /// Negotiation, without a look at the connection table. Another version
+    /// may have other rules for connection IDs (RFC 8999 §5.1).
+    fn asksForVersion(bytes: []const u8, version: u32) bool {
+        return version != 0 and version != packet.QUIC_V1 and version != packet.QUIC_V2 and
+            packet.longHeaderPacketType(version, bytes[0]) == .Initial;
+    }
+
     /// Whether the packet of `packet_len` bytes at the start of `rest` is
     /// followed by a well-formed Initial packet for the same connection.
     fn followedByInitial(rest: []const u8, packet_len: usize, version: u32) bool {
@@ -3060,6 +3084,8 @@ pub const Endpoint = struct {
             // RFC 9000 §12.2: ignore a packet whose destination connection ID
             // differs from that of the first packet in the datagram.
             const packet_dcid = longHeaderDcid(packet_bytes) orelse break;
+            // The rest of the datagram would have to be for the same connection.
+            if (!asksForVersion(packet_bytes, version) and self.isForNoConnection(packet_dcid)) break;
             if (first_dcid) |first_id| {
                 if (!std.mem.eql(u8, first_id, packet_dcid)) {
                     remaining = remaining[packet_len..];

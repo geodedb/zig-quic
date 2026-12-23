@@ -500,23 +500,6 @@ pub fn prepareInitialConnection(
     const key = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(header.dcid) };
 
     const conn: *conn_mod.Connection = blk: {
-        // Special case: Zero-length DCID requires peer-only lookup
-        // RFC 9000 §5.2: Server may use zero-length CIDs
-        if (header.dcid.len == 0) {
-            // Find any server connection from this peer
-            var it = ctx.conns.iterator();
-            while (it.next()) |entry| {
-                const c = entry.value_ptr.*;
-                if (c.role == .Server) {
-                    // Check if peer matches
-                    const c_peer_hash = hashSockaddr(&c.peer.storage, c.peer.len);
-                    if (c_peer_hash == ph) {
-                        break :blk c;
-                    }
-                }
-            }
-        }
-
         // Check if connection already exists
         if (ctx.conns.getPtr(key)) |p| {
             // Found existing connection

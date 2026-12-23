@@ -818,3 +818,160 @@ test "client connections of an endpoint do not count for max_connections" {
     try s.injectInitial(5000, .{});
     try testing.expectEqual(before + 1, try countConnections(&s.ep));
 }
+
+/// Long header packets for no connection, `per_packet` bytes each.
+const Stray = struct {
+    first_byte: u8,
+    per_packet: usize,
+    dcid: []const u8 = &.{},
+    /// Follows the packets, in the same datagram.
+    tail: []const u8 = &.{},
+
+    /// Fill `size` bytes. The last packet takes what remains.
+    fn fill(self: Stray, out: *std.ArrayList(u8), size: usize) !void {
+        const initial = self.first_byte & 0x30 == 0;
+        while (out.items.len < size) {
+            const left = size - out.items.len;
+            const end = out.items.len + if (left < 2 * self.per_packet) left else self.per_packet;
+            try out.appendSlice(a, &.{ self.first_byte, 0, 0, 0, 1, @intCast(self.dcid.len) });
+            try out.appendSlice(a, self.dcid);
+            try out.append(a, 0); // no source connection ID
+            if (initial) try out.append(a, 0); // no token
+            const rest = end - out.items.len - 2;
+            try out.appendSlice(a, &.{ 0x40 | @as(u8, @intCast(rest >> 8)), @truncate(rest) });
+            try out.appendNTimes(a, 0x55, rest);
+        }
+        try out.appendSlice(a, self.tail);
+    }
+};
+
+/// Hands one batch of copies of `datagram` to an endpoint's poll, and counts
+/// how often poll asks for datagrams.
+const OneBatch = struct {
+    const Transport = @FieldType(Endpoint, "transport");
+    const Slots = @typeInfo(@typeInfo(@typeInfo(@FieldType(Transport, "recvBatchFn")).optional.child).pointer.child).@"fn".params[1].type.?;
+
+    var datagram: []const u8 = &.{};
+    var calls: std.atomic.Value(u32) = .init(0);
+
+    fn recv(_: *anyopaque, slots: Slots) anyerror!usize {
+        if (calls.fetchAdd(1, .acq_rel) > 0) return 0;
+        for (slots) |*slot| {
+            @memcpy(slot.buf[0..datagram.len], datagram);
+            slot.n = datagram.len;
+            slot.peer = SockAddr.ipv4(127, 0, 0, 1, 5000);
+            slot.ecn = null;
+        }
+        return slots.len;
+    }
+};
+
+const Receiver = struct {
+    ep: *Endpoint,
+    bytes: []const u8,
+    /// Take the datagram from the transport, as a poll worker does.
+    polled: bool,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *Receiver) void {
+        if (self.polled) {
+            _ = self.ep.pollWithStats(0) catch |err| std.debug.print("poll: {s}\n", .{@errorName(err)});
+        } else self.ep.testInject(SockAddr.ipv4(127, 0, 0, 1, 5000), self.bytes);
+        self.done.store(true, .release);
+    }
+
+    fn finished(self: *const Receiver) bool {
+        return if (self.polled) OneBatch.calls.load(.acquire) > 1 else self.done.load(.acquire);
+    }
+};
+
+test "a server drops long header packets for no connection before it takes the endpoint lock" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const initial = 0xc0;
+    const handshake = 0xe0;
+    const retry = 0xf0;
+    // Its connection ID is unknown, so it would search the table.
+    const short_header = [_]u8{0x40} ++ [_]u8{0x55} ** 40;
+    for ([_]Stray{
+        .{ .first_byte = initial, .per_packet = 10 },
+        .{ .first_byte = initial, .per_packet = min_datagram },
+        .{ .first_byte = initial, .per_packet = 10, .tail = &short_header },
+        .{ .first_byte = handshake, .per_packet = 9 },
+        .{ .first_byte = handshake, .per_packet = min_datagram },
+        .{ .first_byte = retry, .per_packet = min_datagram },
+        .{ .first_byte = retry, .per_packet = min_datagram, .dcid = &(.{0x77} ** 8) },
+    }) |case| for ([_]bool{ false, true }) |polled| {
+        errdefer std.debug.print("{any}, polled {}\n", .{ case, polled });
+        var s: Server = undefined;
+        try s.start(.{ .alpn = &.{}, .enable_retry = false });
+        defer s.stop();
+        // One of them has the address that the packets come from.
+        for (0..8) |i| try s.injectInitial(@intCast(5000 + i), .{});
+        try s.expectConnections(8);
+        s.ep.captureClear();
+
+        var datagram: std.ArrayList(u8) = .empty;
+        defer datagram.deinit(a);
+        try case.fill(&datagram, min_datagram);
+        OneBatch.datagram = datagram.items;
+        OneBatch.calls.store(0, .release);
+        s.ep.transport.recvBatchFn = OneBatch.recv;
+        var receiver: Receiver = .{ .ep = &s.ep, .bytes = datagram.items, .polled = polled };
+        {
+            // Whoever wants to look at the connection table has to wait.
+            s.ep.mu.lockUncancelable(io);
+            const thread = std.Thread.spawn(.{}, Receiver.run, .{&receiver}) catch |err| {
+                s.ep.mu.unlock(io);
+                return err;
+            };
+            defer thread.join();
+            defer s.ep.mu.unlock(io);
+            while (!receiver.finished() and s.ep.mu.state.load(.acquire) != .contended) {
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            try testing.expect(receiver.finished());
+        }
+        try s.expectConnections(8);
+        try testing.expectEqual(@as(usize, 0), s.ep.captureLen());
+    };
+}
+
+fn discard(_: *anyopaque, _: SockAddr, data: []const u8) anyerror!usize {
+    return data.len;
+}
+
+test "a client whose own connection ID is empty completes the handshake" {
+    try support.skipUnsupported();
+    const id = try support.Identity.create();
+    defer id.deinit();
+    const anchors = [_][]const u8{id.ca};
+    var pair = support.Pair{
+        // The Retry makes the client build its ClientHello again.
+        .server_cfg = .{ .alpn = &support.alpn, .inline_server_cert_der = id.cert, .inline_server_priv_p256 = id.key, .enable_retry = true },
+        .client_cfg = .{ .alpn = &support.alpn, .inline_ca_chain_der = &anchors },
+    };
+    pair.server = try Endpoint.init(a, "127.0.0.1:0", &pair.server_cfg);
+    defer pair.server.deinit();
+    pair.client = try Endpoint.init(a, "127.0.0.1:0", &pair.client_cfg);
+    defer pair.client.deinit();
+    const send = pair.client.transport.sendFn;
+    pair.client.transport.sendFn = discard;
+    var buf: [32]u8 = undefined;
+    pair.conn = try support.api.connect(&pair.client, try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{support.api.getPort(&pair.server)}), support.server_name);
+    pair.client.transport.sendFn = send;
+
+    // connect always chooses 8 bytes. Nothing has reached the server yet.
+    const c = pair.conn;
+    c.our_scid.len = 0;
+    c.installInitialLocalCid();
+    a.free(c.local_transport_params_raw.?);
+    c.local_transport_params_raw = null;
+    var keys = pair.client.conns.keyIterator();
+    const peer_hash = keys.next().?.peer_hash;
+    try pair.client.conns.put(.{ .peer_hash = peer_hash, .dcid_hash = std.hash.Wyhash.hash(0, "") }, c);
+    pair.client.forceExpireAllTimers();
+
+    try completeHandshake(&pair);
+    try testing.expect(c.retry_received);
+    try testing.expectEqual(@as(u8, 0), pair.accepted.?.peer_initial_scid.len);
+}
