@@ -684,3 +684,89 @@ test "a ClientHello in many small pieces stays far below the limit" {
     try testing.expect(c.hs_tx_keys != null);
     try testing.expect(most > 20 and most < 256 / 4);
 }
+
+/// Do a Retry from `port` and answer it. Returns how many connections that adds.
+fn answerRetry(s: *Server, port: u16) !usize {
+    const before = try countConnections(&s.ep);
+    try s.injectInitial(port, .{});
+    const retry = try s.takeRetry();
+    defer a.free(retry.bytes);
+    try s.injectInitial(port, .{ .dcid = retry.scid, .token = retry.token, .pn = 1 });
+    s.ep.captureClear();
+    return try countConnections(&s.ep) - before;
+}
+
+test "max_connections counts open connections, with or without Retry" {
+    for ([_]bool{ false, true }) |enable_retry| for (accept_modes) |defer_accept| {
+        errdefer std.debug.print("Retry {}, deferred accept {}\n", .{ enable_retry, defer_accept });
+        var s: Server = undefined;
+        const max_connections = 8;
+        try s.start(.{ .alpn = &.{}, .enable_retry = enable_retry, .defer_accept_until_stream = defer_accept, .max_connections = max_connections });
+        defer s.stop();
+        const unvalidated: usize = if (enable_retry) 0 else max_connections / 2;
+        for (0..unvalidated) |i| try s.injectInitial(@intCast(5000 + i), .{});
+        s.ep.captureClear();
+        for (unvalidated..max_connections) |i| try testing.expectEqual(@as(usize, 1), try answerRetry(&s, @intCast(5000 + i)));
+        try testing.expectEqual(@as(usize, 0), try answerRetry(&s, 6000));
+
+        // A closed connection leaves its place at once, and only once.
+        // One with a validated address, so that new clients still get a Retry.
+        var it = s.ep.conns.valueIterator();
+        const c = while (it.next()) |c| {
+            if (c.*.address_validated) break c.*;
+        } else return error.NoConnection;
+        c.markClosed();
+        c.markClosed();
+        try testing.expectEqual(@as(usize, 1), try answerRetry(&s, 6001));
+        try testing.expectEqual(@as(usize, 0), try answerRetry(&s, 6002));
+        const io = std.Io.Threaded.global_single_threaded.io();
+        s.ep.mu.lockUncancelable(io);
+        support.api.destroy(&s.ep, c);
+        s.ep.mu.unlock(io);
+        try testing.expectEqual(@as(usize, 0), try answerRetry(&s, 6003));
+    };
+}
+
+test "a Retry token for an IPv6 address is not valid for an IPv4 address" {
+    var s: Server = undefined;
+    try s.start(.{ .alpn = &.{}, .enable_retry = true });
+    defer s.stop();
+    // Address, port and connection ID have 26 bytes: 16, 2 and 8, or 4, 2 and
+    // 20. The IPv4 client has the same bytes at the same places.
+    const ip = [_]u8{ 127, 0, 0, 1, 0x13, 0x88 } ++ [_]u8{0x33} ** 10;
+    const port = [2]u8{ 0x14, 0x51 };
+    var v6: SockAddr = .{};
+    v6.storage = std.mem.zeroes(@TypeOf(v6.storage));
+    const sin6: *std.posix.sockaddr.in6 = @ptrCast(&v6.storage);
+    sin6.* = .{ .port = @bitCast(port), .flowinfo = 0, .addr = ip, .scope_id = 0 };
+    v6.len = @sizeOf(std.posix.sockaddr.in6);
+
+    const first = try (Initial{}).datagram();
+    defer a.free(first);
+    s.ep.testInject(v6, first);
+    const retry = try s.takeRetry();
+    defer a.free(retry.bytes);
+    const dcid = ip[6..].* ++ port ++ retry.scid[0..8].*;
+    try s.injectInitial(0x1388, .{ .dcid = &dcid, .token = retry.token });
+    try s.expectConnections(0);
+    const answer = try (Initial{ .dcid = retry.scid, .token = retry.token }).datagram();
+    defer a.free(answer);
+    s.ep.testInject(v6, answer);
+    try s.expectConnections(1);
+}
+
+test "client connections of an endpoint do not count for max_connections" {
+    const config: support.cfg.QuicConfig = .{ .alpn = &support.alpn };
+    var sink = try Endpoint.init(a, "127.0.0.1:0", &config);
+    defer sink.deinit();
+    var s: Server = undefined;
+    try s.start(.{ .alpn = &.{}, .enable_retry = false, .max_connections = 1 });
+    defer s.stop();
+    var buf: [32]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{support.api.getPort(&sink)});
+    _ = try support.api.connect(&s.ep, addr, support.server_name);
+    try testing.expectEqual(@as(u32, 0), s.ep.open_count.load(.acquire));
+    const before = try countConnections(&s.ep);
+    try s.injectInitial(5000, .{});
+    try testing.expectEqual(before + 1, try countConnections(&s.ep));
+}

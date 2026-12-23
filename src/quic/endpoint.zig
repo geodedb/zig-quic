@@ -726,6 +726,8 @@ pub const Endpoint = struct {
     // Server connections whose client's address is not validated yet; see
     // unvalidatedLimit in incoming.zig.
     unvalidated_count: std.atomic.Value(u32) = .init(0),
+    // Server connections that are not closed, for cfg.max_connections.
+    open_count: std.atomic.Value(u32) = .init(0),
 
     // Dead-connection reaper throttle (opt-in via cfg.dead_conn_reap_ms > 0).
     // The poll loop runs `reapDeadConnections` at most once per
@@ -1299,6 +1301,7 @@ pub const Endpoint = struct {
             .more_initials = more_initials,
             .datagram_credit = datagram_credit,
             .unvalidated_count = &self.unvalidated_count,
+            .open_count = &self.open_count,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
             .anti_replay_cache = self.anti_replay_cache,

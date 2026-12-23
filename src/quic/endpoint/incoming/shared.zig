@@ -49,6 +49,8 @@ pub const RxContext = struct {
     max_connections: usize = 10000,
     /// Endpoint.unvalidated_count, for admission.
     unvalidated_count: ?*std.atomic.Value(u32) = null,
+    /// Endpoint.open_count, for admission. Without it no connection is created.
+    open_count: ?*std.atomic.Value(u32) = null,
     short_header_timing: ?*ShortHeaderTimingStats = null,
     // Server-side 0-RTT anti-replay cache (RFC 8446 S8, RFC 9001 S9.2).
     // Shared across all server connections on this endpoint.

@@ -412,7 +412,8 @@ const min_initial_dcid_len: usize = 8;
 /// When it is full, a new client gets a Retry. An honest one answers it from
 /// its address and is then admitted without counting here, one round trip
 /// later. So this limit locks nobody out, and only clients that receive at
-/// their address can use up the rest of `max_connections`.
+/// their address can use up the rest of `max_connections`. One client can still
+/// do so: there is no limit for each address.
 ///
 /// Each can hold 16 KiB of CRYPTO data in 256 fragments
 /// (`client_initial_limits`), and their bookkeeping: two lists of at most 389
@@ -421,7 +422,8 @@ const min_initial_dcid_len: usize = 8;
 const max_unvalidated_connections: usize = 512;
 
 /// At most half of all connections, so that some are left for the clients that
-/// answer a Retry.
+/// answer a Retry. With `max_connections = 1` nothing is left: one client that
+/// is not validated then keeps out all others.
 fn unvalidatedLimit(max_connections: usize) usize {
     if (max_connections == 0) return max_unvalidated_connections;
     return @max(1, @min(max_unvalidated_connections, max_connections / 2));
@@ -465,16 +467,6 @@ const RetryBinding = struct {
         return self.bytes[0..self.len];
     }
 };
-
-// CANARY: REQ=REQ-QUIC-HC-082; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ConnectionLimitMapEntryBudget; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
-//
-// Server connections are registered in the endpoint map under both the
-// client Initial DCID and the server SCID. Treat max_connections as a logical
-// connection limit, not a raw hash-map-entry limit, or 512 active connections
-// fill a 1024-entry map and all retry Initial packets get dropped.
-fn maxConnectionMapEntries(max_connections: usize) usize {
-    return std.math.mul(usize, max_connections, 2) catch std.math.maxInt(usize);
-}
 
 // CANARY: REQ=REQ-QUIC-HC-065; FEATURE="QUIC High-Concurrency Requests"; ASPECT=InitialAdmissionLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
 // Prepare only the endpoint-wide connection-table side of Initial processing.
@@ -596,9 +588,9 @@ pub fn prepareInitialConnection(
         // CWE-400 mitigation: Enforce connection limit before creating new connections.
         // RFC 9000 §8.1 recommends servers implement rate-limiting to prevent DoS.
         // When at capacity, silently drop the Initial packet (do not send error to avoid amplification).
-        const max_map_entries = maxConnectionMapEntries(ctx.max_connections);
-        if (ctx.max_connections > 0 and ctx.conns.count() >= max_map_entries) {
-            logger.debugPrint("processInitial: Connection limit reached ({}/{}), dropping Initial packet\n", .{ ctx.conns.count(), ctx.max_connections });
+        const open_count = ctx.open_count orelse return .consumed;
+        if (ctx.max_connections > 0 and open_count.load(.acquire) >= ctx.max_connections) {
+            logger.debugPrint("processInitial: Connection limit reached ({}), dropping Initial packet\n", .{ctx.max_connections});
             return .consumed; // Drop packet - do not create connection
         }
         // After the checks that cost less, and before anything that lasts.
@@ -635,16 +627,6 @@ pub fn prepareInitialConnection(
             .client_ca_der = ctx.cfg.inline_client_ca_der,
             .exempt_localhost = ctx.cfg.exempt_localhost,
         };
-
-        // #129 closure: enforce bounded connection allocation. `cfg.max_connections`
-        // sets the upper limit; once reached, drop the new Initial silently
-        // (RFC 9000 §10.1 allows servers to refuse new connections under
-        // overload). The drop is the controlled exhaustion path; the
-        // existing connection table size acts as the bound.
-        if (ctx.cfg.max_connections > 0 and ctx.conns.count() >= maxConnectionMapEntries(ctx.cfg.max_connections)) {
-            logger.debugPrint("[INCOMING] connection limit reached ({d}); dropping new Initial\n", .{ctx.cfg.max_connections});
-            return .consumed;
-        }
 
         // Create and initialize server connection
         const c_new = server_mod.createServerConnection(
@@ -713,6 +695,8 @@ pub fn prepareInitialConnection(
             c_new.accepted_enqueued = true;
         }
 
+        _ = open_count.fetchAdd(1, .acq_rel);
+        c_new.open_slot.store(open_count, .release);
         if (!c_new.address_validated) if (ctx.unvalidated_count) |count| {
             _ = count.fetchAdd(1, .acq_rel);
             c_new.unvalidated_slot.store(count, .release);
@@ -721,36 +705,6 @@ pub fn prepareInitialConnection(
     };
 
     return .{ .ready = conn };
-}
-
-pub fn processInitial(
-    ctx: *RxContext,
-    peer: conn_mod.SockAddr,
-    bytes: []const u8,
-    version: u32,
-) void {
-    // Parse Initial header to extract DCID and SCID
-    const header = parseInitialHeader(bytes) catch {
-        return;
-    };
-
-    // Parse token from packet before any new server connection allocation. This
-    // enables stateless Retry handling for unvalidated Initial packets.
-    var token_offset = header.offset;
-    const tok_len_dec = varint.decode(bytes[token_offset..]) catch return;
-    token_offset += tok_len_dec.n;
-    const tok_len_usize = @as(usize, @intCast(@min(tok_len_dec.value, bytes.len - token_offset)));
-    if (token_offset + tok_len_usize > bytes.len) return;
-    const token_bytes = bytes[token_offset .. token_offset + tok_len_usize];
-
-    var opened: ?OpenedInitial = null;
-    defer if (opened) |o| o.deinit(ctx.allocator.*);
-    const conn = while (true) switch (prepareInitialConnection(ctx, peer, header, token_bytes, version, opened != null)) {
-        .ready => |c| break c,
-        .consumed => return,
-        .unauthenticated => opened = openFirstInitial(ctx.allocator.*, bytes, header, version) catch return,
-    };
-    processInitialResolved(ctx, peer, bytes, version, header, token_bytes, conn, opened);
 }
 
 /// `opened` is this packet, if it was decrypted already. It stays the caller's.
