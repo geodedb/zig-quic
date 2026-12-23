@@ -909,6 +909,14 @@ pub fn processInitialResolved(
                 // PING frames are ack-eliciting
                 saw_ack_eliciting = true;
             },
+            .connection_close => {
+                // Ignored on purpose. Initial keys derive from public values
+                // (RFC 9001 §5.2), so anyone who sees the first packet can
+                // forge this frame and would end the handshake with it. A
+                // peer that did give up falls silent, and the deadline
+                // (QuicConfig.handshake_timeout_ms) frees its connection.
+                logger.debugPrint("processInitial: ignoring CONNECTION_CLOSE in an Initial packet\n", .{});
+            },
             else => {
                 // Other frames are unexpected in Initial packets but ignored per RFC 9000 §12.4
                 logger.debugPrint("processInitial: Unexpected frame type in Initial packet\n", .{});

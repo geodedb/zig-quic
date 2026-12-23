@@ -22,6 +22,9 @@ const few_ptos = 5;
 /// Each loss in a row doubles the timeout, so repeated loss takes longer.
 const repeated_loss_ptos = 25;
 const random_loss_percent = 20;
+/// These tests measure recovery and have their own limits. The default
+/// deadline ends an unlucky handshake that would recover after 14 s.
+const no_deadline = 0;
 
 /// Wraps an endpoint's transport and loses some of the datagrams it sends.
 const LossyLink = struct {
@@ -204,13 +207,14 @@ const Run = struct {
         self.anchors = .{s.server_id.ca};
         self.pair = .{
             .server_cfg = .{
+                .handshake_timeout_ms = no_deadline,
                 .alpn = &support.alpn,
                 .inline_server_cert_der = s.server_id.cert,
                 .inline_server_priv_p256 = s.server_id.key,
                 .exempt_localhost = s.exempt_localhost,
                 .enable_retry = s.retry,
             },
-            .client_cfg = .{ .alpn = s.client_alpn, .exempt_localhost = s.exempt_localhost, .inline_ca_chain_der = &self.anchors },
+            .client_cfg = .{ .handshake_timeout_ms = no_deadline, .alpn = s.client_alpn, .exempt_localhost = s.exempt_localhost, .inline_ca_chain_der = &self.anchors },
         };
         if (s.client_id) |id| {
             self.pair.server_cfg.require_client_cert = true;

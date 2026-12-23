@@ -65,8 +65,11 @@ pub const QuicConfig = struct {
     /// and the idle timeout ends the connection. Resolution: one second.
     keep_alive_interval_ms: u32 = 0,
     /// Close a connection whose handshake is not complete after this time.
-    /// 0 = no deadline. 10 s covers four lost flights in a row with the
-    /// initial 1 s PTO, and bounds what an unauthenticated peer can hold.
+    /// 0 = no deadline. It bounds what an unauthenticated peer can hold, also
+    /// one that sent CONNECTION_CLOSE in an Initial packet: that is ignored,
+    /// because anyone who sees the first packet can forge it. The
+    /// probes of a lost flight go out after about 1, 3 and 7 s, so 10 s covers
+    /// three losses in a row; for a path that loses more, set a longer time.
     handshake_timeout_ms: u32 = 10000,
     /// Server: how many connections may be in the handshake at once. Further
     /// Initial packets are dropped, and the client sends them again.

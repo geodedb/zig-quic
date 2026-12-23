@@ -58,6 +58,19 @@ fn pinRtt(conn: *Connection, rtt_ms: u64) void {
     conn.rec.rtt.rttvar_ns = 0;
 }
 
+/// Like `sweepAfter`, but counted from the creation of `conn`: on a busy host
+/// it can be seconds old before the test goes on.
+fn sweepAtAge(ep: *Endpoint, conn: *const Connection, ms: i64) !void {
+    hooks.sweepConnections(ep, conn.idle.created_ns + ms * std.time.ns_per_ms);
+    _ = try ep.pollWithStats(0);
+}
+
+/// The only connection of `ep`.
+fn onlyConn(ep: *Endpoint) *Connection {
+    var it = ep.conns.valueIterator();
+    return it.next().?.*;
+}
+
 /// Neither the endpoint's tables nor its timers refer to a connection.
 fn expectEmpty(ep: *Endpoint) !void {
     try testing.expectEqual(@as(usize, 0), ep.conns.count());
@@ -143,9 +156,10 @@ test "a client that stops after its first Initial is closed and freed at the dea
             try awaitConns(&server, 1);
         }
         try testing.expectEqual(@as(u32, 1), server.half_open_count.load(.acquire));
-        try sweepAfter(&server, 8_000);
+        const conn = onlyConn(&server);
+        try sweepAtAge(&server, conn, 9_000);
         try testing.expectEqual(@as(usize, 2), server.conns.count());
-        try sweepAfter(&server, 11_000);
+        try sweepAtAge(&server, conn, 11_000);
         try testing.expectEqual(@as(usize, 0), server.conns.count());
         try sweepAfter(&server, 60_000);
         try expectEmpty(&server);
@@ -211,6 +225,23 @@ test "a new packet in any number space restarts the idle timer, a replayed one d
         track(conn, 999); // reordered
         try testing.expect(conn.idle.start_ns.load(.monotonic) > 1);
     }
+}
+
+test "only the first ack-eliciting packet after a receive restarts the idle timer" {
+    try support.skipUnsupported();
+    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+    try pair.start();
+    defer pair.stop();
+    try finishHandshake(&pair);
+    const conn = pair.accepted.?;
+    // Nothing reaches the server from here on: it is not polled.
+    conn.idle.onReceive(1);
+    support.sendAppFrames(conn, &.{0x01});
+    const start = conn.idle.start_ns.load(.monotonic);
+    try testing.expect(start > 1);
+    // A probe or an application that keeps writing to a peer that is gone.
+    support.sendAppFrames(conn, &.{0x01});
+    try testing.expectEqual(start, conn.idle.start_ns.load(.monotonic));
 }
 
 test "traffic keeps a connection beyond the idle timeout" {
@@ -294,6 +325,9 @@ test "only a verified Finished closes older connections from the same address" {
 
     while (!(second.handshake_done_seen and new.peer_finished_verified) and nowMs() < deadline) try pair.poll();
     try testing.expect(new.peer_finished_verified);
+    // As if both handshakes had completed since the last sweep: only the
+    // older connection may go, whichever of the two the sweep takes first.
+    old.stale_swept = false;
     try sweepAfter(&pair.server, 0);
     try testing.expect(old.closed and !new.closed);
 }
@@ -318,11 +352,38 @@ test "dead_conn_reap_ms still closes a silent peer with a CONNECTION_CLOSE" {
 
 /// An Initial packet that opens a connection and then breaks it.
 fn malformedInitial(n: u64) ![]u8 {
+    return initialWith(n, &.{0x3f}); // an unknown frame type
+}
+
+/// An Initial packet with `frames` and padding, for connection ID `n`.
+fn initialWith(n: u64, frames: []const u8) ![]u8 {
     var dcid: [8]u8 = undefined;
     std.mem.writeInt(u64, &dcid, n, .big);
     const keys = ks.deriveKeyIvHp(ks.deriveClientServerInitial(ks.deriveInitialSecret(false, &dcid)).client);
-    const payload = [_]u8{0x3f} ++ [_]u8{0} ** 1199; // an unknown frame type
+    var payload: [1200]u8 = @splat(0);
+    @memcpy(payload[0..frames.len], frames);
     return packet.encodeInitialProtected(testing.allocator, packet.QUIC_V1, &dcid, &.{ 1, 2, 3, 4 }, &.{}, 0, 2, &payload, .{ .key = keys.key, .iv = keys.iv, .hp = keys.hp });
+}
+
+test "a CONNECTION_CLOSE in an Initial packet is ignored, and the deadline frees the connection" {
+    try support.skipUnsupported();
+    var cfg = serverConfig();
+    cfg.defer_accept_until_stream = true;
+    var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
+    defer server.deinit();
+    const peer = @FieldType(Connection, "peer").ipv4(127, 0, 0, 1, 9);
+    // Error 0, frame type 0, no reason (RFC 9000 §19.19).
+    const initial = try initialWith(1, &.{ 0x1c, 0, 0, 0 });
+    defer testing.allocator.free(initial);
+    server.testInject(peer, initial);
+    try testing.expectEqual(@as(usize, 2), server.conns.count());
+    const conn = onlyConn(&server);
+    try sweepAtAge(&server, conn, 9_000);
+    try testing.expect(!conn.closed);
+    try sweepAtAge(&server, conn, 11_000);
+    try testing.expect(conn.closed);
+    try sweepAfter(&server, 60_000);
+    try expectEmpty(&server);
 }
 
 test "closed connections count towards max_connections until they are freed" {
@@ -448,9 +509,9 @@ test "a client whose server is gone stops probing and reports a handshake timeou
     var client = try Endpoint.init(testing.allocator, "127.0.0.1:0", &client_cfg);
     defer client.deinit();
     const conn = try connectTo(&client, &server);
-    try sweepAfter(&client, 8_000);
+    try sweepAtAge(&client, conn, 9_000);
     try testing.expect(!conn.closed);
-    try sweepAfter(&client, 11_000);
+    try sweepAtAge(&client, conn, 11_000);
     try testing.expect(conn.closed);
     try testing.expectEqual(@as(?anyerror, error.HandshakeTimeout), conn.last_handshake_error);
     client.test_capture_enabled = true;
@@ -515,10 +576,16 @@ test "a keep-alive holds a quiet connection open, but not one whose peer is gone
 test "a long poll wakes up to expire connections" {
     try support.skipUnsupported();
     var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
-    pair.server_cfg.max_idle_timeout_ms = 1000;
+    pair.server_cfg.max_idle_timeout_ms = 5000;
     try pair.start();
     defer pair.stop();
     try finishHandshake(&pair);
+    // With nothing unacknowledged, no timer of the connection ends the poll.
+    const settle = nowMs() + 1000;
+    while (nowMs() < settle or pair.server.timers.items.len > 0) {
+        if (nowMs() > settle + support.exchange_timeout_ms) return error.NotSettled;
+        try pair.poll();
+    }
     const start = nowMs();
     for (0..20) |_| {
         if (pair.accepted.?.closed) break;
