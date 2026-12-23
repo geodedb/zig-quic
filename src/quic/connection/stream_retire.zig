@@ -18,11 +18,61 @@
 //! Only those not-yet-used ids are kept, so the bookkeeping is bounded by the
 //! stream-count limit, not by how many streams a connection has completed.
 //!
+//! A reset stream did not deliver everything, and its reader has to be told
+//! also after the state is gone: see `ResetMemory`.
+//!
 //! Callers hold `Connection.mu`.
 
 const std = @import("std");
 const frame = @import("quic_frame");
 const logger = @import("quic_logger");
+
+/// Reset streams that are remembered by id, for each connection. A peer can
+/// open and reset streams without end, so there has to be a limit: 8 KiB, and
+/// about as many streams as the peer may have open at once by default.
+pub const max_remembered_resets: usize = 1024;
+
+/// The retired streams that the peer reset. A reader that asks late must not
+/// take such a stream for complete, so forgetting an id errs the other way:
+/// every retired stream of the same type up to that id then counts as reset.
+/// That can be wrong only for a stream older than `max_remembered_resets`
+/// resets whose end was not yet reported together with its last data.
+pub const ResetMemory = struct {
+    /// Used as a ring once it is full; `oldest` is replaced next.
+    ids: std.ArrayList(u64) = .empty,
+    oldest: usize = 0,
+    /// By stream type (the low two bits of the id): one past the highest
+    /// stream number that was forgotten.
+    forgotten: [4]u64 = @splat(0),
+
+    pub fn deinit(self: *ResetMemory, alloc: std.mem.Allocator) void {
+        self.ids.deinit(alloc);
+        self.* = .{};
+    }
+
+    fn remember(self: *ResetMemory, alloc: std.mem.Allocator, id: u64) void {
+        if (self.ids.items.len < max_remembered_resets) {
+            self.ids.append(alloc, id) catch |err| {
+                logger.warn("reset of stream {d} not recorded by id: {s}", .{ id, @errorName(err) });
+                self.forget(id);
+            };
+            return;
+        }
+        self.forget(self.ids.items[self.oldest]);
+        self.ids.items[self.oldest] = id;
+        self.oldest = (self.oldest + 1) % max_remembered_resets;
+    }
+
+    fn forget(self: *ResetMemory, id: u64) void {
+        const mark = &self.forgotten[@intCast(id & 0x3)];
+        mark.* = @max(mark.*, (id >> 2) + 1);
+    }
+
+    fn contains(self: *const ResetMemory, id: u64) bool {
+        if ((id >> 2) < self.forgotten[@intCast(id & 0x3)]) return true;
+        return std.mem.indexOfScalar(u64, self.ids.items, id) != null;
+    }
+};
 
 pub fn bind(comptime Connection: type) type {
     return struct {
@@ -82,6 +132,14 @@ pub fn bind(comptime Connection: type) type {
             return false;
         }
 
+        /// True if the peer reset the stream and nothing is left to read.
+        pub fn isStreamReset(self: *const Connection, id: u64) bool {
+            if (self.streams_rx_init) {
+                if (self.streams_rx.getPtr(id)) |rx| return rx.state == .ResetRead and rx.available() == 0;
+            }
+            return isStreamRetired(self, id) and self.stream_resets.contains(id);
+        }
+
         fn sendSideFinished(self: *Connection, id: u64) bool {
             if (self.isPeerInitiatedStream(id) and isUni(id)) return true; // receive-only
             if (!self.stream_txs_init) return false;
@@ -118,6 +176,7 @@ pub fn bind(comptime Connection: type) type {
                 if (self.streams_rx.fetchRemove(id)) |kv| {
                     var rx = kv.value;
                     self.creditDiscarded(&rx, 0);
+                    if (rx.state == .ResetRead) self.stream_resets.remember(self.allocator.*, id);
                     rx.deinit(self.allocator);
                 }
             }

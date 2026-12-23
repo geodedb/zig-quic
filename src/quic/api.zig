@@ -433,8 +433,30 @@ pub fn writeStream(conn: *Connection, stream_id: QuicStreamId, data: []const u8,
 ///
 /// Data arrives in-order within a stream per RFC 9000 §2.2. Partial reads follow
 /// from the fragmentation rules and receiver flow control in §4.1.
+///
+/// 0 means that no more data will come: the peer finished the stream or reset
+/// it. Use `readStreamResult` where cut-off data must not pass for complete.
 pub fn readStream(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !usize {
     return conn.readStream(stream_id, buffer);
+}
+
+/// Result of `readStreamResult`.
+pub const StreamRead = conn_mod.StreamRead;
+
+/// As `readStream`, but tell the end of a stream from a reset.
+///
+/// `fin` is true once the peer finished the stream and all of its data has
+/// been read, which can be together with the last bytes. `error.StreamReset`:
+/// the peer reset the stream (RFC 9000 §3.2), so data is missing; what
+/// arrived before may be dropped unread. It is returned again on each call,
+/// also after the connection released the stream. `error.WouldBlock`: nothing
+/// has arrived.
+///
+/// Stop at `fin` instead of reading once more: after more than
+/// `max_remembered_resets` resets on a connection, an old stream that ended
+/// long ago can be reported as reset.
+pub fn readStreamResult(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !StreamRead {
+    return conn.readStreamResult(stream_id, buffer);
 }
 
 /// Test if the identified stream has received FIN from the peer (RX side only).
@@ -457,7 +479,8 @@ pub fn closeStream(conn: *Connection, stream_id: QuicStreamId, app_error_code: u
 ///
 /// RFC 9000 §19.4: RESET_STREAM terminates sending on a stream and signals the
 /// peer that any data beyond final_size will never arrive. Unlike `closeStream`
-/// (graceful FIN), this immediately marks the stream as aborted.
+/// (graceful FIN), this marks the stream as aborted. On an error nothing was
+/// sent and the call can be repeated.
 ///
 /// QUIC-H3-001: Public API for HTTP/3 adapters to reset streams on error.
 pub fn resetStream(conn: *Connection, stream_id: QuicStreamId, app_error_code: u64) !void {

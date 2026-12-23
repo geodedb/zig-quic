@@ -279,6 +279,9 @@ const stream_mod = @import("connection/stream.zig");
 const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
 const recv_credit_mod = @import("connection/recv_credit.zig");
 pub const crypto_retx = @import("connection/crypto_retx.zig");
+const stream_retire = @import("connection/stream_retire.zig");
+pub const max_remembered_resets = stream_retire.max_remembered_resets;
+pub const StreamRead = @import("connection/stream.zig").StreamRead;
 pub const retx_diag = @import("connection/retx_diag.zig");
 const Segment = stream_mod.Segment;
 pub const StreamRx = stream_mod.StreamRx;
@@ -846,6 +849,8 @@ pub const Connection = struct {
     /// Peer-initiated stream ids opened implicitly (RFC 9000 §3.2) by a
     /// higher-numbered stream and not used yet.
     peer_stream_gaps: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Which of the retired streams the peer reset.
+    stream_resets: stream_retire.ResetMemory = .{},
     /// Diagnostic counter: streams whose state has been released.
     streams_retired: u64 = 0,
     /// Control frames (MAX_*, RESET_STREAM) in flight by packet number, for
@@ -1396,6 +1401,7 @@ pub const Connection = struct {
         self.peer_stream_next = .{ 0, 0 };
         self.peer_streams_retired = .{ 0, 0 };
         self.peer_stream_gaps = .empty;
+        self.stream_resets = .{};
         self.streams_retired = 0;
         self.ctrl_retx = .empty;
         self.tx_sent_bytes_since_key = 0;
@@ -1674,6 +1680,7 @@ pub const Connection = struct {
         if (self.stream_txs_init) self.stream_txs.deinit();
         self.peer_stream_gaps.deinit(self.allocator.*);
         self.aborted_recv.deinit(self.allocator.*);
+        self.stream_resets.deinit(self.allocator.*);
         self.deinitControlTracking();
         self.retx_diag.deinit(self.allocator.*);
         if (self.app_stream_retx_init) {
@@ -2334,7 +2341,7 @@ pub const Connection = struct {
     const methods_a = @import("connection/methods_a.zig").bind(@This());
     const methods_b = @import("connection/methods_b.zig").bind(@This());
     const methods_c = @import("connection/methods_c.zig").bind(@This());
-    const methods_retire = @import("connection/stream_retire.zig").bind(@This());
+    const methods_retire = stream_retire.bind(@This());
     const methods_writable = @import("connection/writable.zig").bind(@This());
     const methods_credit = recv_credit_mod.bind(@This());
     const methods_ctrl = ctrl_retx_mod.bind(@This());
@@ -2441,6 +2448,7 @@ pub const Connection = struct {
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;
     pub const sendConnectionClose = methods_b.sendConnectionClose;
     pub const closeByApplication = methods_b.closeByApplication;
+    pub const readStreamResult = methods_b.readStreamResult;
     pub const deriveHandshakeKeys = methods_b.deriveHandshakeKeys;
     pub const deriveAppKeys = methods_b.deriveAppKeys;
     pub const shortHeaderDcid = methods_b.shortHeaderDcid;
@@ -2485,6 +2493,7 @@ pub const Connection = struct {
     pub const admitStream = methods_retire.admitStream;
     pub const maybeRetireStream = methods_retire.maybeRetireStream;
     pub const releaseStreamState = methods_retire.releaseStreamState;
+    pub const isStreamReset = methods_retire.isStreamReset;
     pub const noteStreamPacketTracked = methods_retire.noteStreamPacketTracked;
     pub const noteStreamPacketReleased = methods_retire.noteStreamPacketReleased;
     pub const maybeSendMaxStreams = methods_retire.maybeSendMaxStreams;

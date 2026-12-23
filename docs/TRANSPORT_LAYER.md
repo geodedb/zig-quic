@@ -102,7 +102,16 @@ wait for data, flow control and congestion control. Without any progress for
   kind returns it first. `readLine` returns `error.WouldBlock` at once if
   nothing has arrived, and `error.EndOfStream` when the stream has ended.
 
+- If the peer resets the stream, reads return `error.StreamReset`: data is
+  missing. `api.readStream` returns 0 in that case, as at a normal end;
+  `api.readStreamResult` tells the two apart.
+
+`io_timeout_ms` does not limit the whole call. A peer that sends a byte now and
+then keeps `readAll` waiting, so a server needs its own limit for a request.
+
 A server stream polls the transport while it waits, unless another thread does.
+Endpoint callbacks then run on the thread that uses the stream. They must not
+use a server stream themselves.
 
 ### Closing and Ownership
 
@@ -113,7 +122,8 @@ A server stream polls the transport while it waits, unless another thread does.
 | `QuicClientStream` | `QuicClient` | `QuicClientStream.deinit` or `QuicClient.deinit` |
 | Line from `readLine` | Caller | The allocator of the transport or client |
 
-- `close()` never frees and can be repeated. On a stream it sends FIN. On a
+- `close()` never frees and can be repeated. On a stream it sends FIN, or
+  RESET_STREAM if `writeAll` failed and the rest was not sent since. On a
   connection it sends CONNECTION_CLOSE, and `QuicClient.deinit` does so too.
 - A closed stream, or a stream whose `QuicConnection` was closed, returns
   `error.StreamFailed`. If the peer closed the connection, streams return what
@@ -221,6 +231,7 @@ pub fn main() !void {
     std.debug.print("Server listening on port {d}\n", .{config.port});
 
     while (true) {
+        quic_transport.drainPendingDestroy();
         try quic_transport.poll(10);
 
         const conn = quic_transport.accept() catch |err| {
@@ -228,24 +239,33 @@ pub fn main() !void {
             return err;
         };
 
-        const thread = try std.Thread.spawn(.{}, handleConnection, .{conn});
+        const thread = try std.Thread.spawn(.{}, handleConnection, .{ &quic_transport, conn });
         thread.detach();
     }
 }
 
-fn handleConnection(conn: *transport.QuicConnection) void {
-    defer conn.close();
+fn handleConnection(server: *transport.QuicTransport, conn: *transport.QuicConnection) void {
+    // Closes the connection and frees it with its streams.
+    defer server.destroyConnection(conn);
 
     const stream = conn.acceptStream() catch return;
     defer stream.close();
 
     var buf: [4096]u8 = undefined;
-    const n = stream.read(&buf) catch return;
+    _ = stream.read(&buf) catch return;
 
     const response = "HTTP/1.1 200 OK\r\n" ++
         "Content-Length: 13\r\n\r\n" ++
         "Hello, QUIC!\n";
     stream.writeAll(response) catch return;
+    stream.finish() catch return;
+
+    // Lost packets are repeated only while the connection is open: wait until
+    // the client closes it, for 5 s at most.
+    for (0..5_000) |_| {
+        if (conn.isDrained()) break;
+        std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(1), .awake) catch break;
+    }
 }
 ```
 

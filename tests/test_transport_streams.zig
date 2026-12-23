@@ -116,16 +116,26 @@ const Net = struct {
 
     const Streams = struct { client: *transport.QuicClientStream, server: *transport.QuicStream };
 
+    /// The connection reports a stream again when more data arrives, so skip
+    /// the ones from earlier in the test.
+    fn accept(self: *Net, id: u64) !*transport.QuicStream {
+        const deadline = expiry();
+        while (true) {
+            while (!self.conn.hasIncomingStreams()) {
+                try self.poll();
+                try failAfter(deadline);
+            }
+            const s = try self.conn.acceptStream();
+            if (s.quic_stream_id.? == id) return s;
+            self.conn.destroyStream(s);
+        }
+    }
+
     /// A bidirectional stream on which the client has sent `first`.
     fn open(self: *Net, first: []const u8) !Streams {
         const c = try self.client.openStream(true);
         try testing.expectEqual(first.len, try c.write(first));
-        const deadline = expiry();
-        while (!self.conn.hasIncomingStreams()) {
-            try self.poll();
-            try failAfter(deadline);
-        }
-        const s = try self.conn.acceptStream();
+        const s = try self.accept(c.quic_stream_id.?);
         c.io_timeout_ms = patience_ms;
         s.io_timeout_ms = patience_ms;
         return .{ .client = c, .server = s };
@@ -697,4 +707,329 @@ test "closing a closed connection sends nothing" {
     const pn = pair.conn.pn_initial_tx;
     try api.close(pair.conn, 0, "");
     try testing.expectEqual(pn, pair.conn.pn_initial_tx);
+}
+
+/// Wait until neither side of `conn` keeps state for the stream.
+fn waitRetired(net: *Net, conn: *api.Connection, id: u64) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const deadline = expiry();
+    while (true) {
+        conn.mu.lockUncancelable(io);
+        const retired = conn.isStreamRetired(id);
+        conn.mu.unlock(io);
+        if (retired) return;
+        try net.poll();
+        try failAfter(deadline);
+    }
+}
+
+/// The peer sends "one\ntw" on the stream of `reader` and then resets it.
+fn expectReset(net: *Net, reader: anytype, writer: anytype, writer_conn: *api.Connection) !void {
+    const line = blk: {
+        reader.io_timeout_ms = patience_ms;
+        break :blk try nextLine(net, reader);
+    };
+    defer alloc.free(line);
+    try testing.expectEqualStrings("one\n", line);
+    reader.io_timeout_ms = short_ms;
+    try testing.expectError(error.Timeout, nextLine(net, reader));
+
+    try api.resetStream(writer_conn, writer.quic_stream_id.?, 9);
+    const deadline = expiry();
+    while (true) {
+        if (reader.readLine(64)) |cut| {
+            alloc.free(cut);
+            return error.CutLineReturned;
+        } else |err| if (err != error.Timeout) {
+            try testing.expectEqual(@as(anyerror, error.StreamReset), err);
+            break;
+        }
+        try net.poll();
+        try failAfter(deadline);
+    }
+    // The incomplete line arrived before the reset. It is not a whole stream.
+    var buf: [16]u8 = undefined;
+    try testing.expectError(error.StreamReset, reader.readAll(&buf));
+    try testing.expectEqualStrings("tw", buf[0..reader.transferred]);
+    try testing.expectError(error.StreamReset, reader.read(&buf));
+    try testing.expectError(error.StreamReset, reader.readAll(&buf));
+    try testing.expectError(error.StreamReset, reader.readLine(8));
+}
+
+test "a server stream that the client reset does not read as complete" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("one\ntw");
+    try expectReset(&net, s.server, s.client, net.client.quic_connection.?);
+}
+
+test "a client stream that the server reset does not read as complete" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("x");
+    try testing.expectEqual(@as(usize, 6), try s.server.write("one\ntw"));
+    try expectReset(&net, s.client, s.server, net.conn.inner);
+}
+
+test "a reset is reported after the state of the stream was released" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    var buf: [16]u8 = undefined;
+    const client_conn = net.client.quic_connection.?;
+
+    const a = try net.open("x");
+    try a.client.finish();
+    try testing.expectEqual(@as(usize, 4), try a.server.write("resp"));
+    try api.resetStream(net.conn.inner, a.server.quic_stream_id.?, 9);
+    const a_id = a.client.quic_stream_id.?;
+    try waitRetired(&net, client_conn, a_id);
+    try testing.expectError(error.StreamReset, a.client.readAll(&buf));
+    try testing.expectError(error.StreamReset, a.client.readLine(8));
+
+    const b = try net.open("requ");
+    try b.server.finish();
+    try api.resetStream(client_conn, b.client.quic_stream_id.?, 9);
+    const b_id = b.server.quic_stream_id.?;
+    try waitRetired(&net, net.conn.inner, b_id);
+    try testing.expectError(error.StreamReset, b.server.readAll(&buf));
+
+    // Without the wrapper. readStream still reports the end.
+    try testing.expectError(error.StreamReset, api.readStreamResult(client_conn, a_id, &buf));
+    try testing.expectError(error.StreamReset, api.readStreamResult(net.conn.inner, b_id, &buf));
+    try testing.expectEqual(@as(usize, 0), try api.readStream(client_conn, a_id, &buf));
+}
+
+test "readStreamResult reports a normal end" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const s = try net.open("abcd");
+    const conn = net.conn.inner;
+    const id = s.server.quic_stream_id.?;
+    var buf: [2]u8 = undefined;
+    const first = try api.readStreamResult(conn, id, &buf);
+    try testing.expectEqual(@as(usize, 2), first.len);
+    try testing.expect(!first.fin);
+    try s.server.finish();
+    try s.client.finish();
+    const deadline = expiry();
+    while (!api.isStreamFinished(conn, id)) {
+        try net.poll();
+        try failAfter(deadline);
+    }
+    const last = try api.readStreamResult(conn, id, &buf);
+    try testing.expectEqualStrings("cd", buf[0..last.len]);
+    try testing.expect(last.fin);
+    try waitRetired(&net, conn, id);
+    const end = try api.readStreamResult(conn, id, &buf);
+    try testing.expectEqual(@as(usize, 0), end.len);
+    try testing.expect(end.fin);
+}
+
+const Side = enum { client, server };
+
+/// Three windows of data, of which the peer grants one.
+fn startCutWrite(net: *Net, side: Side, data: []const u8) !Net.Streams {
+    const s = try net.open("x");
+    switch (side) {
+        .client => {
+            var x: [1]u8 = undefined;
+            try testing.expectEqual(@as(usize, 1), try s.server.readAll(&x));
+            limitStream(net.client.quic_connection.?, s.client.quic_stream_id.?, small_window);
+            s.client.io_timeout_ms = short_ms;
+            try testing.expectError(error.Timeout, s.client.writeAll(data));
+            s.client.io_timeout_ms = patience_ms;
+        },
+        .server => {
+            limitStream(net.conn.inner, s.server.quic_stream_id.?, small_window);
+            s.server.io_timeout_ms = short_ms;
+            try testing.expectError(error.Timeout, s.server.writeAll(data));
+            s.server.io_timeout_ms = patience_ms;
+        },
+    }
+    return s;
+}
+
+test "closing after a failed writeAll does not make the data look complete" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const data = pattern(3 * small_window);
+    var buf: [data.len]u8 = undefined;
+    for (0..2) |round| {
+        const c = try startCutWrite(&net, .client, &data);
+        if (round == 0) c.client.close() else c.client.deinit();
+        try testing.expectError(error.StreamReset, readPolling(&net, c.server, &buf));
+        const s = try startCutWrite(&net, .server, &data);
+        s.server.close();
+        try testing.expectError(error.StreamReset, readPolling(&net, s.client, &buf));
+    }
+}
+
+/// readAll while the other side is polled too.
+fn readPolling(net: *Net, reader: anytype, buf: []u8) !usize {
+    const deadline = expiry();
+    reader.io_timeout_ms = short_ms;
+    var total: usize = 0;
+    while (true) {
+        if (reader.readAll(buf[total..])) |n| return total + n else |err| {
+            total += reader.transferred;
+            if (err != error.Timeout) return err;
+        }
+        try net.poll();
+        try failAfter(deadline);
+    }
+}
+
+test "a write that is resumed after a timeout ends with FIN" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const data = pattern(3 * small_window);
+    // One byte more than the data, so that only the end completes the read.
+    var buf: [data.len + 1]u8 = undefined;
+    inline for (.{ Side.client, Side.server }) |side| {
+        const s = try startCutWrite(&net, side, &data);
+        const writer = if (side == .client) s.client else s.server;
+        const reader = if (side == .client) s.server else s.client;
+        var sent = writer.transferred;
+        var got: usize = 0;
+        writer.io_timeout_ms = short_ms;
+        reader.io_timeout_ms = short_ms;
+        const deadline = expiry();
+        while (sent < data.len) {
+            if (writer.writeAll(data[sent..])) |_| {} else |err| {
+                if (err != error.Timeout) return err;
+            }
+            sent += writer.transferred;
+            if (reader.readAll(buf[got..])) |_| return error.EndedEarly else |err| {
+                if (err != error.Timeout) return err;
+            }
+            got += reader.transferred;
+            try failAfter(deadline);
+        }
+        writer.close();
+        got += try readPolling(&net, reader, buf[got..]);
+        try testing.expectEqualSlices(u8, &data, buf[0..got]);
+    }
+}
+
+/// A socket that refuses the next packets of one connection.
+const FullSocket = struct {
+    conn: *api.Connection,
+    ctx: *anyopaque,
+    inner: *const fn (ctx: *anyopaque, c: *api.Connection, data: []const u8) anyerror!usize,
+    refusals: usize,
+
+    fn install(self: *FullSocket, conn: *api.Connection, refusals: usize) void {
+        self.* = .{ .conn = conn, .ctx = conn.sender_ctx.?, .inner = conn.sender_fn.?, .refusals = refusals };
+        conn.setSender(@ptrCast(self), send);
+    }
+
+    fn remove(self: *FullSocket) void {
+        self.conn.setSender(self.ctx, self.inner);
+    }
+
+    fn send(raw: *anyopaque, c: *api.Connection, data: []const u8) anyerror!usize {
+        const self: *FullSocket = @ptrCast(@alignCast(raw));
+        if (self.refusals == 0) return self.inner(self.ctx, c, data);
+        self.refusals -= 1;
+        return error.WouldBlock;
+    }
+};
+
+test "a full socket delays the end of a stream but does not lose it" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const conn = net.client.quic_connection.?;
+    var socket: FullSocket = undefined;
+    var buf: [8]u8 = undefined;
+
+    const a = try net.open("fin");
+    socket.install(conn, 3);
+    const finished = a.client.finish();
+    socket.remove();
+    try finished;
+    try testing.expectEqual(@as(usize, 3), try readPolling(&net, a.server, &buf));
+
+    const b = try net.open("fin");
+    socket.install(conn, 1);
+    b.client.close();
+    socket.remove();
+    try testing.expectEqual(@as(usize, 3), try readPolling(&net, b.server, &buf));
+
+    const data = pattern(3 * small_window);
+    const c = try startCutWrite(&net, .client, &data);
+    socket.install(conn, 1);
+    c.client.close();
+    socket.remove();
+    var cut: [data.len]u8 = undefined;
+    try testing.expectError(error.StreamReset, readPolling(&net, c.server, &cut));
+}
+
+test "a full socket does not swallow the close of a connection" {
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    var socket: FullSocket = undefined;
+    const inner = net.conn.inner;
+    socket.install(inner, 1);
+    net.conn.close();
+    socket.remove();
+    try testing.expect(api.isDrained(inner));
+    const deadline = expiry();
+    while (!api.isDrained(net.client.quic_connection.?)) {
+        try net.poll();
+        try failAfter(deadline);
+    }
+}
+
+test "server threads share one connection when no thread polls" {
+    const Worker = struct {
+        stream: *transport.QuicStream,
+        data: []const u8,
+        result: anyerror!void = {},
+        thread: std.Thread = undefined,
+
+        fn main(self: *@This()) void {
+            self.result = self.stream.writeAll(self.data);
+        }
+    };
+    var net: Net = undefined;
+    try net.start();
+    defer net.stop();
+    const data = pattern(50_000);
+    var workers: [4]Worker = undefined;
+    var readers: [4]*transport.QuicClientStream = undefined;
+    for (&workers, &readers) |*w, *r| {
+        const s = try net.open("x");
+        limitStream(net.conn.inner, s.server.quic_stream_id.?, small_window);
+        w.* = .{ .stream = s.server, .data = &data };
+        r.* = s.client;
+    }
+    var started: usize = 0;
+    var failure: ?anyerror = null;
+    for (&workers) |*w| {
+        w.thread = std.Thread.spawn(.{}, Worker.main, .{w}) catch |err| {
+            failure = err;
+            break;
+        };
+        started += 1;
+    }
+    var received: [data.len]u8 = undefined;
+    if (failure == null) for (readers) |r| {
+        const n = r.readAll(&received) catch |err| {
+            failure = err;
+            break;
+        };
+        if (!std.mem.eql(u8, &data, received[0..n])) failure = error.WrongData;
+    };
+    if (failure != null) net.closeClient();
+    for (workers[0..started]) |*w| w.thread.join();
+    if (failure) |err| return err;
+    for (workers) |w| try w.result;
 }

@@ -40,6 +40,14 @@ pub const ReceiveState = enum {
     }
 };
 
+/// What one read of a stream returned.
+pub const StreamRead = struct {
+    /// Bytes copied.
+    len: usize,
+    /// The peer finished the stream and every byte has been read.
+    fin: bool,
+};
+
 /// Data segment for stream reassembly.
 pub const Segment = struct {
     off: u64,
@@ -201,6 +209,9 @@ pub const StreamRx = struct {
     /// smaller than data already received; otherwise it is a FINAL_SIZE_ERROR.
     /// Previously this overwrote fin_off unconditionally, allowing a peer to
     /// corrupt receive-state bookkeeping.
+    ///
+    /// A reset that follows the FIN and all data changes nothing: the stream
+    /// is complete (RFC 9000 §3.2, "Data Recvd").
     pub fn recordReset(self: *StreamRx, final_size: u64) !void {
         if (self.fin_off) |known| {
             if (known != final_size) return error.FinalSizeError;
@@ -209,6 +220,7 @@ pub const StreamRx = struct {
         // Below data already received, buffered or not (SONNY-6486: a final
         // size cutting through a buffered segment was accepted).
         if (final_size < self.highest_off) return error.FinalSizeError;
+        if (self.fin_off != null and self.recv_off >= final_size) return;
         self.fin_off = final_size;
         self.state = .ResetRead;
     }

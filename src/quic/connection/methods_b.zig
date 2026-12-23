@@ -990,6 +990,17 @@ pub fn bind(comptime Connection: type) type {
             return self.readStreamUnlocked(id, buf);
         }
 
+        /// As readStream, but tell a reset from the end of the stream:
+        /// `error.StreamReset` where readStream returns 0 for both.
+        pub fn readStreamResult(self: *Connection, id: u64, buf: []u8) !stream_mod.StreamRead {
+            self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            const n = try self.readStreamUnlocked(id, buf);
+            if (n == 0 and self.isStreamReset(id)) return error.StreamReset;
+            const unread = if (self.streams_rx.getPtr(id)) |rx| rx.available() else 0;
+            return .{ .len = n, .fin = unread == 0 and self.isStreamFinished(id) and !self.isStreamReset(id) };
+        }
+
         /// Internal unlocked version of readStream (caller must hold mu)
         pub fn readStreamUnlocked(self: *Connection, id: u64, buf: []u8) !usize {
             trace("[CONN-PTR-READ] conn=0x{x} stream_id={} buf_len={}\n", .{ @intFromPtr(self), id, buf.len });
@@ -1137,15 +1148,6 @@ pub fn bind(comptime Connection: type) type {
             // Like closeStream; the stream stays open and can be reset later.
             try self.requirePeerStreamCredit(id);
             const tx = self.app_tx_keys.?;
-            // Mark stream as aborted
-            if (id == 0) {
-                self.stream_send_state = .ResetSent;
-                self.stream_send_aborted = true;
-            } else {
-                if (self.stream_txs.getPtr(id)) |st| {
-                    try st.recordResetSent();
-                }
-            }
             // Use per-stream offset as final_size
             const final_size: u64 = if (id == 0) self.stream_send_off else self.stream_txs.getPtr(id).?.off;
             // #163: stack buffer for single RESET_STREAM frame (< 40 bytes).
@@ -1170,7 +1172,14 @@ pub fn bind(comptime Connection: type) type {
             );
             const pkt = packet_storage[0..pkt_len];
             const sent_pn = self.pn_app_tx;
+            // If this fails, the stream stays open and can be reset later.
             _ = try self.send(pkt);
+            if (id == 0) {
+                self.stream_send_state = .ResetSent;
+                self.stream_send_aborted = true;
+            } else if (self.stream_txs.getPtr(id)) |st| {
+                try st.recordResetSent();
+            }
             // Sent again until acknowledged (RFC 9000 §13.3; SONNY-6486).
             self.noteControlPacket(sent_pn, fbs.getWritten());
             self.onShortHeaderPacketSent(pkt.len, true);
@@ -1269,6 +1278,8 @@ pub fn bind(comptime Connection: type) type {
             // §4.5). A FINAL_SIZE_ERROR aborts the connection; the dispatcher
             // maps the returned error to CONNECTION_CLOSE 0x06.
             try s.recordReset(final_size);
+            // It came after the FIN and all data: the stream is complete.
+            if (s.state != .ResetRead) return;
             // §4.5: the final size counts against flow control like data.
             if (final_size > s.highest_off) {
                 const stream_window: u64 = if (s.initial_window_size > 0) s.initial_window_size else self.local_max_stream_data;

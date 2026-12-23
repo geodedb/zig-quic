@@ -74,6 +74,8 @@ pub const QuicError = error{
     ProtocolViolation,
     IdleTimeout,
     ConnectionClosed,
+    /// The peer reset the stream: its data is not complete.
+    StreamReset,
 };
 
 /// How long a stream helper waits without any progress before it returns
@@ -81,18 +83,24 @@ pub const QuicError = error{
 /// stream with `io_timeout_ms`.
 pub const default_io_timeout_ms: u32 = 30_000;
 /// `close` cannot report a failure and often runs in a `defer`, so it retries
-/// a FIN that the socket refuses only this long.
+/// a FIN, RESET_STREAM or CONNECTION_CLOSE that the socket refuses only this
+/// long.
 const close_timeout_ms: u32 = 1_000;
 /// One wait inside a server stream helper. Other threads cannot use their
 /// streams while it polls, so it is short.
 const server_wait_ms: u32 = 1;
 /// One wait inside a client stream helper; an arriving packet ends it.
 const client_wait_ms: i32 = 10;
+/// Error code of the RESET_STREAM that `close` sends after a failed `writeAll`.
+/// The meaning of these codes belongs to the application protocol, which this
+/// layer does not know; use `api.resetStream` before `close` to choose one.
+const incomplete_write_code: u64 = 0;
 
 /// Limits how long a stream helper waits without progress.
 const Patience = struct {
     timeout_ms: u32,
     since_ns: i128,
+    waited: bool = false,
 
     fn init(timeout_ms: u32) Patience {
         return .{ .timeout_ms = timeout_ms, .since_ns = compat.monotonicNanoTimestamp() };
@@ -100,15 +108,27 @@ const Patience = struct {
 
     fn progress(self: *Patience) void {
         self.since_ns = compat.monotonicNanoTimestamp();
+        self.waited = false;
     }
 
     /// Let `stream` work on the network once, or give up.
-    fn wait(self: *const Patience, stream: anytype) error{Timeout}!void {
-        const waited = compat.monotonicNanoTimestamp() - self.since_ns;
-        if (waited >= @as(i128, self.timeout_ms) * std.time.ns_per_ms) return error.Timeout;
+    fn wait(self: *Patience, stream: anytype) error{Timeout}!void {
+        if (self.expired()) return error.Timeout;
         stream.waitForNetwork();
     }
+
+    /// Unless the timeout is 0, allow one wait even if this thread was not
+    /// scheduled for longer than the timeout.
+    fn expired(self: *Patience) bool {
+        const waited = self.waited;
+        self.waited = true;
+        if (!waited and self.timeout_ms > 0) return false;
+        const elapsed = compat.monotonicNanoTimestamp() - self.since_ns;
+        return elapsed >= @as(i128, self.timeout_ms) * std.time.ns_per_ms;
+    }
 };
+
+pub const RecvEnd = enum { open, finished, reset };
 
 /// Stream operations that `QuicStream` and `QuicClientStream` share. `stream`
 /// has `connection()`, `enterIo()`, `leaveIo()`, `waitForNetwork()` and the
@@ -128,11 +148,16 @@ const stream_ops = struct {
         const sid = stream.quic_stream_id orelse return QuicError.StreamFailed;
         const qc = try stream.connection();
         if (api.isDrained(qc)) return QuicError.ConnectionClosed;
-        return api.writeStream(qc, sid, data, false);
+        const n = try api.writeStream(qc, sid, data, false);
+        stream.unsent -|= n;
+        return n;
     }
 
     fn writeAll(stream: anytype, data: []const u8) !void {
         stream.transferred = 0;
+        if (data.len == 0) return;
+        // The caller may send what an earlier call left over in parts.
+        stream.unsent = @max(stream.unsent, data.len);
         var patience = Patience.init(stream.io_timeout_ms);
         while (stream.transferred < data.len) {
             // 0: the congestion window is full or the handshake still runs.
@@ -165,12 +190,23 @@ const stream_ops = struct {
         stream.enterIo();
         defer stream.leaveIo();
         const qc = try stream.connection();
+        switch (stream.recv_end) {
+            .open => {},
+            .finished => return 0,
+            .reset => return QuicError.StreamReset,
+        }
         // Look first: what arrived before the close must still be read.
         const closed = api.isDrained(qc);
-        return api.readStream(qc, sid, buf) catch |err| {
-            if (err == error.WouldBlock and closed) return QuicError.ConnectionClosed;
-            return err;
+        const result = api.readStreamResult(qc, sid, buf) catch |err| switch (err) {
+            error.StreamReset => {
+                stream.recv_end = .reset;
+                return QuicError.StreamReset;
+            },
+            error.WouldBlock => return if (closed) QuicError.ConnectionClosed else err,
+            else => return err,
         };
+        if (result.fin) stream.recv_end = .finished;
+        return result.len;
     }
 
     fn readAll(stream: anytype, buf: []u8) !usize {
@@ -236,25 +272,28 @@ const stream_ops = struct {
         list.items.len -= len;
     }
 
-    fn sendFin(stream: anytype) !void {
+    fn sendEnd(stream: anytype, end: enum { fin, reset }) !void {
         stream.enterIo();
         defer stream.leaveIo();
         const sid = stream.quic_stream_id orelse return QuicError.StreamFailed;
         const qc = try stream.connection();
         if (api.isDrained(qc)) return QuicError.ConnectionClosed;
+        if (end == .reset) return api.resetStream(qc, sid, incomplete_write_code);
         // Not writeStream: with a full congestion window that returns 0 and
         // sends no FIN, and it wants data credit, which a FIN does not need.
         return api.closeStream(qc, sid, 0);
     }
 
     fn finish(stream: anytype) !void {
-        const patience = Patience.init(stream.io_timeout_ms);
+        var patience = Patience.init(stream.io_timeout_ms);
         while (true) {
-            return sendFin(stream) catch |err| {
+            sendEnd(stream, .fin) catch |err| {
                 if (!isTransient(err)) return err;
                 try patience.wait(stream);
                 continue;
             };
+            stream.unsent = 0;
+            return;
         }
     }
 
@@ -265,31 +304,47 @@ const stream_ops = struct {
         // Bit 1 marks a unidirectional stream (RFC 9000 §2.1): one that the
         // peer opened has nothing to finish.
         if (sid & 0x2 != 0 and qc.isPeerInitiatedStream(sid)) return;
-        const patience = Patience.init(@min(stream.io_timeout_ms, close_timeout_ms));
+        var patience = Patience.init(@min(stream.io_timeout_ms, close_timeout_ms));
         while (true) {
-            return sendFin(stream) catch |err| switch (err) {
+            // After a failed writeAll, a FIN would make the data look complete.
+            return sendEnd(stream, if (stream.unsent > 0) .reset else .fin) catch |err| switch (err) {
                 // Finished or reset already, or no peer left to tell.
                 error.StreamStopped, error.ConnectionClosed => {},
                 // The peer has never heard of this stream.
                 error.KeysNotReady, error.FlowControlBlocked => {},
                 error.WouldBlock => {
                     patience.wait(stream) catch {
-                        logger.warn("stream {d} closed without FIN: the socket accepts no data", .{sid});
+                        logger.warn("stream {d} closed without telling the peer: the socket accepts no data", .{sid});
                         return;
                     };
                     continue;
                 },
-                else => logger.warn("stream {d} closed without FIN: {s}", .{ sid, @errorName(err) }),
+                else => logger.warn("stream {d} closed without telling the peer: {s}", .{ sid, @errorName(err) }),
             };
         }
     }
 };
 
-/// Tell the peer that the application closes the connection.
-fn closeInner(qc: *api.QuicConnection) void {
-    api.closeConnection(qc, 0) catch |err| {
-        logger.warn("connection closed without telling the peer: {s}", .{@errorName(err)});
-    };
+/// Close the connection and tell the peer. Retries for a short time while the
+/// socket is full, without `poll_sync`, so that other threads go on.
+fn closeInner(qc: *api.QuicConnection, poll_sync: ?*PollSync) void {
+    var patience = Patience.init(close_timeout_ms);
+    while (true) {
+        const result = blk: {
+            if (poll_sync) |ps| ps.enterIo();
+            defer if (poll_sync) |ps| ps.leaveIo();
+            break :blk api.closeConnection(qc, 0);
+        };
+        result catch |err| {
+            // During the handshake the connection is closed in any case.
+            if (err == error.WouldBlock and !api.isDrained(qc) and !patience.expired()) {
+                nanosleep(std.time.ns_per_ms);
+                continue;
+            }
+            logger.warn("connection closed without telling the peer: {s}", .{@errorName(err)});
+        };
+        return;
+    }
 }
 
 /// Readers-writer synchronization for endpoint poll() vs concurrent stream I/O.
@@ -914,17 +969,15 @@ pub const QuicConnection = struct {
     /// The streams stay valid and return `error.StreamFailed` until the
     /// transport frees this connection.
     pub fn close(self: *QuicConnection) void {
-        if (self.poll_sync) |ps| ps.enterIo();
-        defer {
-            if (self.poll_sync) |ps| ps.leaveIo();
-        }
-
-        for (self.streams.items) |s| s.quic_stream_id = null;
-        // Send CONNECTION_CLOSE and keep endpoint-owned reclamation in transport.
-        if (self.quic_connection) |qc| {
-            closeInner(qc);
-            self.quic_connection = null;
-        }
+        const qc = blk: {
+            if (self.poll_sync) |ps| ps.enterIo();
+            defer if (self.poll_sync) |ps| ps.leaveIo();
+            for (self.streams.items) |s| s.quic_stream_id = null;
+            defer self.quic_connection = null;
+            break :blk self.quic_connection orelse return;
+        };
+        // The endpoint keeps the connection until the transport destroys it.
+        closeInner(qc, self.poll_sync);
     }
 
     /// Free the streams that the application did not destroy.
@@ -1052,7 +1105,9 @@ pub const QuicStream = struct {
     read_buffer: []u8 = &[_]u8{},
     poll_sync: ?*PollSync = null,
     /// How long `readAll`, `writeAll`, `readLine` and `finish` wait without any
-    /// progress before they return `error.Timeout`. 0: do not wait.
+    /// progress before they return `error.Timeout`. 0: do not wait. This does
+    /// not limit the whole call: a peer that moves one byte now and then keeps
+    /// it going. A server needs its own limit for a request.
     io_timeout_ms: u32 = default_io_timeout_ms,
     /// Bytes that the last `readAll` or `writeAll` moved, also when it returned
     /// an error: go on with the rest of the buffer. After an error from
@@ -1061,11 +1116,17 @@ pub const QuicStream = struct {
     /// Bytes of a line that `readLine` could not complete. The next read of
     /// any kind returns them first.
     partial_line: std.ArrayList(u8) = .empty,
+    /// Bytes that a failed `writeAll` did not send and no write has made up
+    /// for since. While this is not 0, `close` resets the stream instead of
+    /// finishing it.
+    unsent: usize = 0,
+    /// How the peer ended the stream, once a read has reported it.
+    recv_end: RecvEnd = .open,
 
     /// Finish the stream, if that is still open, and stop using it. The peer
-    /// reads the end of the stream after all data. After a failed `writeAll`
-    /// the data would look complete to the peer: reset the stream with
-    /// `api.resetStream` instead. Does not free the stream; can be repeated.
+    /// reads the end of the stream after all data. If the last `writeAll`
+    /// failed and the rest was not sent since, this resets the stream instead,
+    /// and the peer gets an error. Does not free the stream; can be repeated.
     pub fn close(self: *QuicStream) void {
         stream_ops.close(self);
     }
@@ -1108,24 +1169,32 @@ pub const QuicStream = struct {
 
     /// Send all of `data`, waiting for flow control, congestion control and the
     /// handshake as needed. On an error `transferred` says how many bytes were
-    /// sent; send only the rest again. The bytes are on their way, not
-    /// acknowledged: keep polling so that lost ones are repeated.
+    /// sent; send only the rest again. Until that is done, `close` resets the
+    /// stream. The bytes are on their way, not acknowledged: keep polling so
+    /// that lost ones are repeated.
     ///
-    /// If no other thread polls the transport, this does. It cannot make
-    /// progress while the calling thread is inside `PollSync.enterIo`.
+    /// If no other thread polls the transport, this does, and the callbacks
+    /// of the endpoint then run on this thread, for all connections. They must
+    /// not use a server stream, which would wait for the poll they run in.
+    ///
+    /// This cannot make progress while the calling thread is inside
+    /// `PollSync.enterIo`. While another thread stays there, this waits for it
+    /// without a time limit.
     pub fn writeAll(self: *QuicStream, data: []const u8) !void {
         return stream_ops.writeAll(self, data);
     }
 
     /// Read what is there now. 0 is the end of the stream; `error.WouldBlock`
-    /// means that nothing has arrived.
+    /// means that nothing has arrived, `error.StreamReset` that the peer gave
+    /// up the stream.
     pub fn read(self: *QuicStream, buf: []u8) !usize {
         return stream_ops.read(self, buf);
     }
 
     /// Read until `buf` is full or the stream ends, waiting for data as needed.
     /// Returns the bytes read; fewer than `buf.len` means that the stream
-    /// ended. On an error `buf[0..transferred]` holds what arrived.
+    /// ended. `error.StreamReset`: the peer gave up the stream, so data is
+    /// missing. On an error `buf[0..transferred]` holds what arrived.
     /// Polls as `writeAll` does.
     pub fn readAll(self: *QuicStream, buf: []u8) !usize {
         return stream_ops.readAll(self, buf);
@@ -1140,12 +1209,15 @@ pub const QuicStream = struct {
     /// - `error.EndOfStream`: the stream ended.
     /// - `error.UnexpectedEndOfStream`: it ended within a line. `read` returns
     ///   that part.
+    /// - `error.StreamReset`: the peer gave up the stream. `read` returns the
+    ///   part of a line that arrived, then this error.
     pub fn readLine(self: *QuicStream, max_size: usize) ![]u8 {
         return stream_ops.readLine(self, max_size, null);
     }
 
     /// End the stream in our direction: the peer reads the end of the stream
-    /// after all data (RFC 9000 §3.1). Reading goes on.
+    /// after all data (RFC 9000 §3.1). Reading goes on. This declares the data
+    /// complete, also after a failed `writeAll`.
     pub fn finish(self: *QuicStream) !void {
         return stream_ops.finish(self);
     }
@@ -1179,7 +1251,7 @@ pub const QuicClient = struct {
         self.streams.deinit(self.allocator);
         self.streams = .empty;
         if (self.quic_connection) |conn| {
-            closeInner(conn);
+            closeInner(conn, null);
             self.quic_connection = null;
         }
         if (self.endpoint) |ep| {
@@ -1388,7 +1460,9 @@ pub const QuicClientStream = struct {
     client: ?*QuicClient,
     endpoint: *api.QuicEndpoint,
     /// How long `readAll`, `writeAll`, `readLine` and `finish` wait without any
-    /// progress before they return `error.Timeout`. 0: do not wait.
+    /// progress before they return `error.Timeout`. 0: do not wait. This does
+    /// not limit the whole call: a peer that moves one byte now and then keeps
+    /// it going. A server needs its own limit for a request.
     io_timeout_ms: u32 = default_io_timeout_ms,
     /// Bytes that the last `readAll` or `writeAll` moved, also when it returned
     /// an error: go on with the rest of the buffer. After an error from
@@ -1397,6 +1471,12 @@ pub const QuicClientStream = struct {
     /// Bytes of a line that `readLine` could not complete. The next read of
     /// any kind returns them first.
     partial_line: std.ArrayList(u8) = .empty,
+    /// Bytes that a failed `writeAll` did not send and no write has made up
+    /// for since. While this is not 0, `close` resets the stream instead of
+    /// finishing it.
+    unsent: usize = 0,
+    /// How the peer ended the stream, once a read has reported it.
+    recv_end: RecvEnd = .open,
 
     fn connection(self: *QuicClientStream) QuicError!*api.QuicConnection {
         return self.quic_connection;
@@ -1422,13 +1502,15 @@ pub const QuicClientStream = struct {
 
     /// Send all of `data`, waiting for flow control, congestion control and the
     /// handshake as needed. On an error `transferred` says how many bytes were
-    /// sent; send only the rest again. The bytes are on their way, not
-    /// acknowledged: keep polling so that lost ones are repeated.
+    /// sent; send only the rest again. Until that is done, `close` resets the
+    /// stream. The bytes are on their way, not acknowledged: keep polling so
+    /// that lost ones are repeated.
     pub fn writeAll(self: *QuicClientStream, data: []const u8) !void {
         return stream_ops.writeAll(self, data);
     }
 
-    /// Read what is there now. 0 is the end of the stream. If nothing has
+    /// Read what is there now. 0 is the end of the stream;
+    /// `error.StreamReset` means that the peer gave it up. If nothing has
     /// arrived, this polls once and returns `error.WouldBlock`.
     pub fn read(self: *QuicClientStream, buf: []u8) !usize {
         return stream_ops.read(self, buf) catch |err| {
@@ -1439,7 +1521,8 @@ pub const QuicClientStream = struct {
 
     /// Read until `buf` is full or the stream ends, waiting for data as needed.
     /// Returns the bytes read; fewer than `buf.len` means that the stream
-    /// ended. On an error `buf[0..transferred]` holds what arrived.
+    /// ended. `error.StreamReset`: the peer gave up the stream, so data is
+    /// missing. On an error `buf[0..transferred]` holds what arrived.
     pub fn readAll(self: *QuicClientStream, buf: []u8) !usize {
         return stream_ops.readAll(self, buf);
     }
@@ -1453,6 +1536,8 @@ pub const QuicClientStream = struct {
     /// - `error.EndOfStream`: the stream ended.
     /// - `error.UnexpectedEndOfStream`: it ended within a line. `read` returns
     ///   that part.
+    /// - `error.StreamReset`: the peer gave up the stream. `read` returns the
+    ///   part of a line that arrived, then this error.
     pub fn readLine(self: *QuicClientStream, max_size: usize) ![]u8 {
         return self.readLineWithInterrupt(max_size, null);
     }
@@ -1472,9 +1557,9 @@ pub const QuicClientStream = struct {
     }
 
     /// Finish the stream, if that is still open, and stop using it. The peer
-    /// reads the end of the stream after all data. After a failed `writeAll`
-    /// the data would look complete to the peer: reset the stream with
-    /// `api.resetStream` instead. Does not free the stream; can be repeated.
+    /// reads the end of the stream after all data. If the last `writeAll`
+    /// failed and the rest was not sent since, this resets the stream instead,
+    /// and the peer gets an error. Does not free the stream; can be repeated.
     pub fn close(self: *QuicClientStream) void {
         stream_ops.close(self);
     }
@@ -1493,7 +1578,8 @@ pub const QuicClientStream = struct {
     }
 
     /// End the stream in our direction: the peer reads the end of the stream
-    /// after all data (RFC 9000 §3.1). Reading goes on.
+    /// after all data (RFC 9000 §3.1). Reading goes on. This declares the data
+    /// complete, also after a failed `writeAll`.
     pub fn finish(self: *QuicClientStream) !void {
         return stream_ops.finish(self);
     }
