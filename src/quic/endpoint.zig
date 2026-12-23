@@ -634,7 +634,7 @@ pub const EndpointRole = enum {
 /// O(conns)/poll. Well below any sane timeout, which it can exceed by this much.
 const conn_sweep_interval_ms: i64 = 1000;
 
-/// Closed connections freed per poll cycle, so that Endpoint.mu, which the
+/// Most closed connections freed per poll cycle, so that Endpoint.mu, which the
 /// other poll workers need, is not held for long. The rest follows in the next.
 const max_undelivered_frees_per_poll_cycle: usize = 64;
 
@@ -725,7 +725,7 @@ pub const Endpoint = struct {
     closed_conn_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     // Connection sweep throttle: the poll thread that advances this time runs
-    // `sweepConnections`, at most once per conn_sweep_interval_ms.
+    // `reapDeadConnections`, at most once per conn_sweep_interval_ms.
     last_sweep_ns: std.atomic.Value(i64) = .init(0),
     // Whether the endpoint has connections, so that poll must wake for a sweep.
     sweep_needed: std.atomic.Value(bool) = .init(false),
@@ -734,7 +734,7 @@ pub const Endpoint = struct {
     half_open_count: std.atomic.Value(u32) = .init(0),
     // Members of `retired` that the application never got. (protected by mu)
     unowned_retired: usize = 0,
-    // `freeUndelivered` has something to free that waits for no time to pass.
+    // `freeUndelivered` has to run in this or the next poll cycle.
     undelivered_due: std.atomic.Value(bool) = .init(false),
 
     // Next timer identifier for scheduleTimer (protected by timer_mu)
@@ -2417,7 +2417,8 @@ pub const Endpoint = struct {
             if (sweep_ns - last_ns >= conn_sweep_interval_ms * std.time.ns_per_ms and
                 self.last_sweep_ns.cmpxchgStrong(last_ns, sweep_ns, .acq_rel, .monotonic) == null)
             {
-                self.sweepConnections(sweep_ns);
+                self.reapDeadConnections(sweep_ns);
+                self.undelivered_due.store(true, .release);
             }
             if (self.undelivered_due.swap(false, .acq_rel)) self.freeUndelivered(sweep_ns);
         }
@@ -3437,15 +3438,17 @@ pub const Endpoint = struct {
         return if (timeout_ms < 0) due_ms else @min(timeout_ms, due_ms);
     }
 
-    fn sweepConnections(self: *Endpoint, now_ns: i64) void {
-        self.reapDeadConnections(now_ns);
-        self.freeUndelivered(now_ns);
+    /// Whether the application can still accept the closed connection `conn`
+    /// and read what it received. Caller holds `mu`.
+    fn waitsForAccept(conn: *const conn_mod.Connection) bool {
+        return conn.accepted_enqueued and !conn.app_owned and conn.peer_finished_verified;
     }
 
-    /// Free closed connections that the application never got. One whose peer
-    /// completed the handshake stays for the draining period (RFC 9000 §10.2),
-    /// in which the application can still accept it and read what it received.
-    /// The others go at once: anyone can start a handshake that fails.
+    /// Free closed connections that the application never got, one batch. One
+    /// that completed its handshake and waits in the accept queue keeps its
+    /// place until its idle timeout, as if it were still open: the application
+    /// may only be busy. The others go at once: nobody can get them any more,
+    /// or anyone can make them, with a handshake that fails.
     fn freeUndelivered(self: *Endpoint, now_ns: i64) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         // The order of api.destroy's callers; no RX ref is held here.
@@ -3461,11 +3464,13 @@ pub const Endpoint = struct {
             if (n == batch.len) break;
             // `endpoint_destroying`: another thread is freeing it already.
             if (c.app_owned or c.endpoint_destroying.load(.acquire)) continue;
-            c.lockForEndpoint();
-            const finished = c.peer_finished_verified;
-            const drain_ns = conn_mod.idle_mod.threePtosNs(c.rec.rtt.computePtoNs());
-            c.mu.unlock(io);
-            if (finished and !conn_mod.idle_mod.exceeded(c.idle.closed_ns.load(.acquire), now_ns, drain_ns)) continue;
+            if (waitsForAccept(c)) {
+                c.lockForEndpoint();
+                const pto_ns = c.rec.rtt.computePtoNs();
+                c.mu.unlock(io);
+                if (!lifecycle_mod.idleExpired(c, self.cfg.max_idle_timeout_ms, pto_ns, now_ns)) continue;
+                logger.warn("quic: a closed connection reached its idle timeout before the application accepted it", .{});
+            }
             batch[n] = c;
             n += 1;
         }
@@ -3562,7 +3567,7 @@ pub const Endpoint = struct {
         conn.retired = true;
         if (!conn.app_owned) {
             self.unowned_retired += 1;
-            if (!conn.peer_finished_verified) self.undelivered_due.store(true, .release);
+            if (!waitsForAccept(conn)) self.undelivered_due.store(true, .release);
         } else {
             // Its memory is the application's concern now.
             conn.releaseHalfOpenSlot();
@@ -3762,7 +3767,8 @@ pub const testing_hooks = struct {
     /// The sweep that poll runs once per second, at a time of the test's
     /// choice: `idle_mod.nowNs()` plus the time that should have passed.
     pub fn sweepConnections(ep: *Endpoint, now_ns: i64) void {
-        ep.sweepConnections(now_ns);
+        ep.reapDeadConnections(now_ns);
+        ep.freeUndelivered(now_ns);
     }
 };
 

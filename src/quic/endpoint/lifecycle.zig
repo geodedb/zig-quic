@@ -150,9 +150,21 @@ pub const Limits = struct {
 
 pub const Expiry = enum { keep, send_keep_alive, handshake_timeout, idle_timeout, dead_peer };
 
-/// What the sweep has to do with `c` at `now_ns` (clock of `idle_mod.nowNs`).
+/// Whether the idle timeout of `c` has passed (RFC 9000 §10.1). 0 never does.
 /// `pto_ns` is the PTO without backoff: with it, a connection whose probes
 /// stay unanswered would raise its own limit as fast as the time passes.
+pub fn idleExpired(c: *const conn_mod.Connection, idle_timeout_ms: u64, pto_ns: u64, now_ns: i64) bool {
+    const timeout_ns = idleTimeoutNs(c, idle_timeout_ms);
+    return timeout_ns != 0 and
+        idle_mod.exceeded(c.idle.start_ns.load(.monotonic), now_ns, @max(timeout_ns, idle_mod.threePtosNs(pto_ns)));
+}
+
+fn idleTimeoutNs(c: *const conn_mod.Connection, idle_timeout_ms: u64) u64 {
+    return idle_mod.effectiveTimeoutMs(idle_timeout_ms, c.idle.peer_timeout_ms.load(.monotonic)) *| std.time.ns_per_ms;
+}
+
+/// What the sweep has to do with `c` at `now_ns` (clock of `idle_mod.nowNs`).
+/// For `pto_ns` see `idleExpired`.
 pub fn expiryOf(c: *const conn_mod.Connection, limits: Limits, pto_ns: u64, now_ns: i64) Expiry {
     const ms = std.time.ns_per_ms;
     const t = &c.idle;
@@ -161,16 +173,14 @@ pub fn expiryOf(c: *const conn_mod.Connection, limits: Limits, pto_ns: u64, now_
         idle_mod.exceeded(t.created_ns, now_ns, limits.handshake_timeout_ms *| ms)) return .handshake_timeout;
     if (established and shouldReapIdleConnection(t.last_rx_ns.load(.monotonic), now_ns, limits.dead_conn_reap_ms)) return .dead_peer;
 
-    const start_ns = t.start_ns.load(.monotonic);
-    const timeout_ns = idle_mod.effectiveTimeoutMs(limits.idle_timeout_ms, t.peer_timeout_ms.load(.monotonic)) *| ms;
-    if (timeout_ns != 0 and
-        idle_mod.exceeded(start_ns, now_ns, @max(timeout_ns, idle_mod.threePtosNs(pto_ns)))) return .idle_timeout;
+    if (idleExpired(c, limits.idle_timeout_ms, pto_ns, now_ns)) return .idle_timeout;
 
     // One PING per receive: a peer that does not answer is not kept alive.
     if (!established or limits.keep_alive_interval_ms == 0 or t.sent_since_rx.load(.acquire)) return .keep;
     const interval_ns = limits.keep_alive_interval_ms *| ms;
+    const timeout_ns = idleTimeoutNs(c, limits.idle_timeout_ms);
     const quiet_ns = if (timeout_ns == 0) interval_ns else @min(interval_ns, timeout_ns / 2);
-    return if (idle_mod.exceeded(start_ns, now_ns, quiet_ns)) .send_keep_alive else .keep;
+    return if (idle_mod.exceeded(t.start_ns.load(.monotonic), now_ns, quiet_ns)) .send_keep_alive else .keep;
 }
 
 // =============================================================================

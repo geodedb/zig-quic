@@ -390,7 +390,6 @@ test "a CONNECTION_CLOSE in an Initial packet is ignored, and the deadline frees
 test "closed connections count towards max_connections until they are freed" {
     try support.skipUnsupported();
     var cfg = serverConfig();
-    cfg.defer_accept_until_stream = true;
     cfg.max_connections = 4;
     var server = try Endpoint.init(testing.allocator, "127.0.0.1:0", &cfg);
     defer server.deinit();
@@ -399,12 +398,9 @@ test "closed connections count towards max_connections until they are freed" {
         const initial = try malformedInitial(i);
         defer testing.allocator.free(initial);
         server.testInject(peer, initial);
-        // As if the handshake had completed; otherwise poll frees it at once.
+        // As if the handshake had completed: it waits in the accept queue.
         var it = server.conns.valueIterator();
-        while (it.next()) |c| {
-            c.*.peer_finished_verified = true;
-            pinRtt(c.*, 8_000);
-        }
+        while (it.next()) |c| c.*.peer_finished_verified = true;
         _ = try server.pollWithStats(0);
         try testing.expect(server.conns.count() / 2 + server.retired.items.len <= 4);
     }
@@ -507,29 +503,43 @@ test "an established connection is freed whether or not the application accepted
     };
 }
 
-test "a peer that delays its ACKs cannot keep a closed connection in memory" {
+test "a connection in the accept queue ends by the idle timeout, not before" {
     try support.skipUnsupported();
-    var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
-    pair.server_cfg.defer_accept_until_stream = true; // so nothing is accepted
-    try pair.start();
-    defer pair.stop();
-    const deadline = nowMs() + support.exchange_timeout_ms;
-    while (!pair.conn.handshake_done_seen) {
-        if (nowMs() > deadline) return error.HandshakeTimeout;
-        try pair.poll();
+    for (both) |accept| {
+        var pair = support.Pair{ .server_cfg = serverConfig(), .client_cfg = clientConfig() };
+        pair.server_cfg.max_idle_timeout_ms = 300_000;
+        pair.client_cfg.max_idle_timeout_ms = 300_000;
+        try pair.start();
+        defer pair.stop();
+        const deadline = nowMs() + support.exchange_timeout_ms;
+        while (!pair.conn.handshake_done_seen) {
+            if (nowMs() > deadline) return error.HandshakeTimeout;
+            _ = try pair.server.pollWithStats(1); // and no accept
+            _ = try pair.client.pollWithStats(1);
+        }
+        const stream = try api.openStream(pair.conn, true);
+        try testing.expectEqual(@as(usize, 2), try api.writeStream(pair.conn, stream, "hi", true));
+        const waiting = onlyConn(&pair.server);
+        while (!api.hasIncomingStreams(waiting)) {
+            if (nowMs() > deadline) return error.NoStream;
+            _ = try pair.server.pollWithStats(1);
+        }
+        try api.close(pair.conn, 0, "");
+        while (pair.server.retired.items.len == 0) {
+            if (nowMs() > deadline) return error.NotClosed;
+            _ = try pair.server.pollWithStats(1);
+        }
+        // The client is gone, but the application was only busy.
+        try sweepAfter(&pair.server, 200_000);
+        try testing.expectEqual(@as(usize, 1), pair.server.accepted.items.len);
+        if (accept) {
+            const conn = pair.server.popAccepted().?;
+            var buf: [8]u8 = undefined;
+            try testing.expectEqual(@as(usize, 2), try api.readStream(conn, try api.acceptStream(conn), &buf));
+            api.destroy(&pair.server, conn);
+        } else try sweepAfter(&pair.server, 301_000);
+        try expectEmpty(&pair.server);
     }
-    const conn = onlyConn(&pair.server);
-    try api.close(pair.conn, 0, "");
-    while (pair.server.retired.items.len == 0) {
-        if (nowMs() > deadline) return error.NotClosed;
-        pinRtt(conn, 600_000);
-        _ = try pair.server.pollWithStats(1);
-    }
-    pinRtt(conn, 600_000);
-    try sweepAfter(&pair.server, 5_000);
-    try testing.expectEqual(@as(usize, 1), pair.server.retired.items.len);
-    try sweepAfter(&pair.server, 31_000);
-    try expectEmpty(&pair.server);
 }
 
 test "a client whose server is gone stops probing and reports a handshake timeout" {

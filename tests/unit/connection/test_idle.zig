@@ -46,10 +46,3 @@ test "only the first ack-eliciting packet after a receive restarts the period" {
     t.onAckElicitingSent();
     try testing.expect(t.start_ns.load(.monotonic) > 3);
 }
-
-test "the first close counts" {
-    var t = idle.IdleTimer.init(1);
-    t.onClosed(5);
-    t.onClosed(9);
-    try testing.expectEqual(@as(i64, 5), t.closed_ns.load(.monotonic));
-}

@@ -2162,7 +2162,6 @@ pub const Connection = struct {
 
     pub fn markClosed(self: *Connection) void {
         self.closed = true;
-        self.idle.onClosed(idle_mod.nowNs());
         self.notifyClosed();
     }
 

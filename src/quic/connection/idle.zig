@@ -14,9 +14,9 @@ const std = @import("std");
 /// 10 s, which is far beyond any network path.
 const max_pto_wait_ns: u64 = 30 * std.time.ns_per_s;
 
-/// Three PTOs, so that several probes can be lost: the least idle timeout (RFC
-/// 9000 §10.1) and the draining period (§10.2), up to `max_pto_wait_ns`. A
-/// longer idle timeout that the endpoints agreed on is not shortened by this.
+/// The least idle timeout: three PTOs, so that several probes can be lost (RFC
+/// 9000 §10.1), up to `max_pto_wait_ns`. A longer idle timeout that the
+/// endpoints agreed on is not shortened by this.
 pub fn threePtosNs(pto_ns: u64) u64 {
     return @min(3 *| pto_ns, max_pto_wait_ns);
 }
@@ -55,8 +55,6 @@ pub const IdleTimer = struct {
     sent_since_rx: std.atomic.Value(bool) = .init(false),
     /// The peer's max_idle_timeout in milliseconds, 0 when it has none.
     peer_timeout_ms: std.atomic.Value(u64) = .init(0),
-    /// When the connection closed, 0 while it is open.
-    closed_ns: std.atomic.Value(i64) = .init(0),
 
     pub fn init(now_ns: i64) IdleTimer {
         return .{ .created_ns = now_ns, .start_ns = .init(now_ns) };
@@ -76,9 +74,5 @@ pub const IdleTimer = struct {
         if (self.sent_since_rx.load(.monotonic)) return;
         if (self.sent_since_rx.swap(true, .acq_rel)) return;
         self.start_ns.store(nowNs(), .monotonic);
-    }
-
-    pub fn onClosed(self: *IdleTimer, now_ns: i64) void {
-        _ = self.closed_ns.cmpxchgStrong(0, now_ns, .acq_rel, .monotonic);
     }
 };
