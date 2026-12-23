@@ -121,13 +121,17 @@ fn buildStandardClientHello(alloc: std.mem.Allocator) ![]u8 {
     // quic_transport_params (minimal)
     try ext_buf.appendSlice(alloc, &.{
         0x00, 0x39,
-        0x00, 0x0c,
+        0x00, 0x12,
         0x04, 0x04,
         0x80, 0x10,
         0x00, 0x00,
         0x05, 0x04,
         0x80, 0x04,
         0x00, 0x00,
+        // initial_source_connection_id: the client's SCID (RFC 9000 §7.3)
+        0x0f, 0x04,
+        0x01, 0x02,
+        0x03, 0x04,
     });
     // key_share: x25519 + pk
     try ext_buf.appendSlice(alloc, &.{ 0x00, 0x33 });

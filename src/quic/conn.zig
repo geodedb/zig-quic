@@ -893,6 +893,8 @@ pub const Connection = struct {
     retry_reject_integrity: u32 = 0,
     retry_reject_post_handshake: u32 = 0,
     retry_reject_duplicate: u32 = 0,
+    /// Own destination connection ID, or another version.
+    retry_reject_invalid: u32 = 0,
     // Simple path validation & tokens
     /// PATH_CHALLENGE validation state per RFC 9000 §9; true until a matching
     /// PATH_RESPONSE arrives for the outstanding challenge data.
@@ -1495,6 +1497,7 @@ pub const Connection = struct {
         self.retry_reject_integrity = 0;
         self.retry_reject_post_handshake = 0;
         self.retry_reject_duplicate = 0;
+        self.retry_reject_invalid = 0;
         // Initialize crypto offsets
         self.crypto_tx_off_initial = 0;
         self.crypto_tx_off_handshake = 0;
@@ -2431,6 +2434,7 @@ pub const Connection = struct {
     pub const teardownStream = methods_b.teardownStream;
     pub const onAckReceived = methods_b.onAckReceived;
     pub const onAckReceivedSpace = methods_b.onAckReceivedSpace;
+    pub const checkAck = methods_b.checkAck;
     pub const trackedPacketLost = methods_b.trackedPacketLost;
     pub const resetPtoBackoffInitial = methods_b.resetPtoBackoffInitial;
     pub const resetPtoBackoffHandshake = methods_b.resetPtoBackoffHandshake;
@@ -2464,6 +2468,7 @@ pub const Connection = struct {
     pub const onAckCrypto = methods_crypto.onAckCrypto;
     pub const pollTlsCrypto = methods_crypto.pollTlsCrypto;
     pub const resendLostCrypto = methods_crypto.resendLostCrypto;
+    pub const sendInitialFlight = methods_crypto.sendInitialFlight;
     pub const resetCryptoRecovery = methods_crypto.resetCryptoRecovery;
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;
     pub const sendConnectionClose = methods_b.sendConnectionClose;

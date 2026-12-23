@@ -254,8 +254,30 @@ pub const TransportParams = struct {
         return out.toOwnedSlice(alloc);
     }
 
+    /// Fail when a parameter occurs twice, known or not (RFC 9000 §7.4).
+    /// Sorted, because a ClientHello has room for thousands of parameters.
+    fn refuseRepeated(alloc: std.mem.Allocator, bytes: []const u8) !void {
+        var ids: std.ArrayList(u64) = .empty;
+        defer ids.deinit(alloc);
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const id = varint.decode(bytes[i..]) catch return error.Malformed;
+            i += id.n;
+            const len = varint.decode(bytes[i..]) catch return error.Malformed;
+            i += len.n;
+            if (len.value > bytes.len - i) return error.Malformed;
+            i += @intCast(len.value);
+            try ids.append(alloc, id.value);
+        }
+        std.mem.sortUnstable(u64, ids.items, {}, std.sort.asc(u64));
+        for (ids.items, 0..) |id, n| {
+            if (n > 0 and ids.items[n - 1] == id) return error.Duplicate;
+        }
+    }
+
     /// Decode from the TLS transport parameters extension format.
     pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !TransportParams {
+        try refuseRepeated(alloc, bytes);
         var tp: TransportParams = .{};
         var i: usize = 0;
         while (i < bytes.len) {
@@ -271,13 +293,11 @@ pub const TransportParams = struct {
             const idv: u64 = id_dec.value;
             switch (idv) {
                 @intFromEnum(Id.original_destination_connection_id) => {
-                    if (tp.original_destination_connection_id != null) return error.Duplicate;
                     tp.original_destination_connection_id = try alloc.dupe(u8, val);
                 },
                 @intFromEnum(Id.max_idle_timeout) => tp.max_idle_timeout = try readVarint(val),
                 @intFromEnum(Id.stateless_reset_token) => {
                     if (val.len != 16) return error.Malformed;
-                    if (tp.stateless_reset_token != null) return error.Duplicate;
                     var tok: [16]u8 = undefined;
                     @memcpy(&tok, val[0..16]);
                     tp.stateless_reset_token = tok;
@@ -298,15 +318,12 @@ pub const TransportParams = struct {
                 @intFromEnum(Id.active_connection_id_limit) => tp.active_connection_id_limit = try readVarint(val),
                 @intFromEnum(Id.max_datagram_frame_size) => tp.max_datagram_frame_size = try readVarint(val),
                 @intFromEnum(Id.initial_source_connection_id) => {
-                    if (tp.initial_source_connection_id != null) return error.Duplicate;
                     tp.initial_source_connection_id = try alloc.dupe(u8, val);
                 },
                 @intFromEnum(Id.retry_source_connection_id) => {
-                    if (tp.retry_source_connection_id != null) return error.Duplicate;
                     tp.retry_source_connection_id = try alloc.dupe(u8, val);
                 },
                 @intFromEnum(Id.preferred_address) => {
-                    if (tp.preferred_address_raw != null) return error.Duplicate;
                     // Minimal structural check: must be at least IPv4+port+IPv6+port+cid_len+token (4+2+16+2+1+16=41)
                     if (val.len < 41) return error.Malformed;
                     tp.preferred_address_raw = try alloc.dupe(u8, val);
@@ -324,19 +341,15 @@ pub const TransportParams = struct {
     // =========================================================================
 
     /// Validate that all required transport parameters are present.
-    /// Per RFC 9000 §7.4:
-    /// - Servers MUST send initial_source_connection_id
-    /// - If Retry was sent, retry_source_connection_id MUST be present
-    /// - If original DCID != first Initial DCID, original_destination_connection_id MUST be present
+    /// Per RFC 9000 §7.3:
+    /// - Both endpoints send initial_source_connection_id
+    /// - A server also sends original_destination_connection_id
+    /// - A server sends retry_source_connection_id if, and only if, it sent a Retry
     pub fn validate(self: *const TransportParams, is_server: bool, retry_sent: bool) error{MissingRequiredParameter}!void {
-        // RFC 9000 §18.2: initial_source_connection_id is required for servers
-        if (is_server and self.initial_source_connection_id == null) {
-            return error.MissingRequiredParameter;
-        }
-
-        // RFC 9000 §7.4.1: If server sent Retry, retry_source_connection_id MUST be present
-        if (is_server and retry_sent and self.retry_source_connection_id == null) {
-            return error.MissingRequiredParameter;
+        if (self.initial_source_connection_id == null) return error.MissingRequiredParameter;
+        if (is_server) {
+            if (self.original_destination_connection_id == null) return error.MissingRequiredParameter;
+            if (retry_sent != (self.retry_source_connection_id != null)) return error.MissingRequiredParameter;
         }
 
         // RFC 9000 section 18.2 permits a server to omit its reset token.

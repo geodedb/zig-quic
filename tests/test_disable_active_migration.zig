@@ -70,6 +70,7 @@ test "peer disable_active_migration transport parameter is recorded" {
     defer conn.deinit();
 
     var scid = [_]u8{ 1, 2, 3, 4 };
+    conn.setPeerInitialCids(&.{ 5, 6, 7, 8 }, &scid);
     var peer_params = transport_params.TransportParams{
         .initial_source_connection_id = scid[0..],
         .disable_active_migration = true,

@@ -134,6 +134,9 @@ pub const State = struct {
     /// Client: an ACK in the Handshake space proved that the server has
     /// validated our address (RFC 9002 §6.2.2.1).
     peer_validated_us: bool = false,
+    /// Lost data of a space that did not fit the congestion window, or could
+    /// not be sent. The next ACK continues with it.
+    resend_waits: [2]bool = .{ false, false },
     /// When a space began to need a probe with nothing in flight, or 0.
     idle_since_ns: [2]u64 = .{ 0, 0 },
 
@@ -223,11 +226,16 @@ pub fn bind(comptime Connection: type) type {
         pub fn onAckCrypto(self: *Connection, space: Space, intervals: anytype, lost: bool) void {
             if (self.role == .Client and space == .Handshake) self.crypto_recovery.peer_validated_us = true;
             tracker(self, space).onAck(self.allocator.*, intervals);
-            if (lost) self.resendLostCrypto(space);
+            // The ACK of either space makes room in the window, which they share.
+            for ([_]Space{ .Initial, .Handshake }, self.crypto_recovery.resend_waits) |s, waits| {
+                if (waits or (lost and s == space)) self.resendLostCrypto(s);
+            }
         }
 
-        /// Send the CRYPTO data of lost packets again. After a failed send the
-        /// data stays missing and the next PTO tries again.
+        /// Send the CRYPTO data of lost packets again, as far as the congestion
+        /// window allows (RFC 9002 §7). The rest follows with the next ACKs. If
+        /// none comes, the next PTO probes, which the window does not limit
+        /// (§7.5).
         pub fn resendLostCrypto(self: *Connection, space: Space) void {
             const t = tracker(self, space);
             var i: usize = 0;
@@ -236,7 +244,15 @@ pub fn bind(comptime Connection: type) type {
                     i += 1;
                 } else _ = t.sent.swapRemove(i);
             }
-            _ = sendMissing(self, space, true, std.math.maxInt(usize));
+            const room = self.rec.cwndSnapshot() -| self.rec.bytesInFlightSnapshot();
+            _ = sendMissing(self, space, true, room / datagram_size);
+            self.crypto_recovery.resend_waits[if (space == .Initial) 0 else 1] =
+                t.nextMissing(flight(self, space).range, true) != null;
+        }
+
+        /// Client: send the kept ClientHello for the first time after a Retry.
+        pub fn sendInitialFlight(self: *Connection) void {
+            _ = sendMissing(self, .Initial, true, std.math.maxInt(usize));
         }
 
         /// RFC 9002 §6.2.4: send unacknowledged CRYPTO data, or a PING when

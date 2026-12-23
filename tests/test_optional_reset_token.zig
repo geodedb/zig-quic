@@ -17,6 +17,8 @@ fn acceptOptionalToken(retry: bool) !void {
     var odcid = [_]u8{ 5, 6, 7, 8 };
     conn.setPeerInitialCids(&odcid, &scid);
     conn.retry_received = retry;
+    // After a Retry the client sends to the connection ID that it names.
+    if (retry) conn.peer_initial_dcid = conn.peer_initial_scid;
     const params = tp.TransportParams{
         .initial_source_connection_id = &scid,
         .original_destination_connection_id = &odcid,
@@ -58,7 +60,10 @@ test "omitting the reset token preserves connection ID authentication" {
     var odcid = [_]u8{ 5, 6, 7, 8 };
     var other = [_]u8{ 9, 10, 11, 12 };
     conn.setPeerInitialCids(&odcid, &scid);
-    try std.testing.expectError(error.TransportParameterCidMismatch, apply(&conn, &.{ .initial_source_connection_id = &other }));
+    try std.testing.expectError(error.TransportParameterCidMismatch, apply(&conn, &.{
+        .initial_source_connection_id = &other,
+        .original_destination_connection_id = &odcid,
+    }));
     try std.testing.expect(!conn.transport_params_applied);
     try std.testing.expectError(error.TransportParameterCidMismatch, apply(&conn, &.{
         .initial_source_connection_id = &scid,

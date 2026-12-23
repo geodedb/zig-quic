@@ -286,6 +286,17 @@ pub fn isDrained(conn: *Connection) bool {
     return conn.closed;
 }
 
+/// The error that ended the handshake of a closed connection, or null.
+pub fn handshakeError(conn: *Connection) ?anyerror {
+    // An open connection may have dropped a packet and recorded why.
+    return if (conn.closed) conn.last_handshake_error else null;
+}
+
+/// The code with which the peer refused the handshake (RFC 9000 §20), or null.
+pub fn peerCloseCode(conn: *Connection) ?u64 {
+    return if (conn.closed) conn.peer_close_code else null;
+}
+
 /// Retrieve the negotiated ALPN protocol string, if any.
 ///
 /// RFC 9001 §4.6 negotiates application protocols via TLS ALPN. QUIC exposes

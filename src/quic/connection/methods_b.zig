@@ -1366,6 +1366,25 @@ pub fn bind(comptime Connection: type) type {
             return self.onAckReceivedSpace(.Application, largest, first_range, ranges, null);
         }
 
+        /// ACK ranges per RFC 9000 §19.3.1, as inclusive intervals. Passing
+        /// ranges (not an enumeration of packet numbers, formerly capped at
+        /// 256) lets recovery acknowledge every packet the frame covers.
+        fn sentIntervals(self: *const Connection, space: recovery.PacketNumberSpace, largest: u64, first_range: u64, ranges: []const frame.AckRange, out: *[frame_ack_max_ranges + 1]AckedInterval) AckError![]AckedInterval {
+            const next_pn = switch (space) {
+                .Initial => self.pn_initial_tx,
+                .Handshake => self.pn_handshake_tx,
+                .Application => self.pn_app_tx,
+            };
+            if (largest >= next_pn) return error.AckOfUnsentPacket;
+            return ackedIntervals(largest, first_range, ranges, out);
+        }
+
+        /// Whether onAckReceivedSpace accepts an ACK frame. Changes nothing.
+        pub fn checkAck(self: *const Connection, space: recovery.PacketNumberSpace, largest: u64, first_range: u64, ranges: []const frame.AckRange) AckError!void {
+            var interval_buf: [frame_ack_max_ranges + 1]AckedInterval = undefined;
+            _ = try sentIntervals(self, space, largest, first_range, ranges, &interval_buf);
+        }
+
         /// Generalized ACK handler that wires through Recovery for the given PN space.
         /// Handle acknowledgment in a specific PN space including RTT update, loss detection,
         /// ECN counters, key update finalization, and PMTUD probe validation.
@@ -1375,17 +1394,8 @@ pub fn bind(comptime Connection: type) type {
         /// packets lost, over and over, and complete a pending key update.
         /// On error the caller closes with ackErrorCloseCode().
         pub fn onAckReceivedSpace(self: *Connection, space: recovery.PacketNumberSpace, largest: u64, first_range: u64, ranges: []const frame.AckRange, ecn: ?frame.EcnCounts) AckError!void {
-            const next_pn = switch (space) {
-                .Initial => self.pn_initial_tx,
-                .Handshake => self.pn_handshake_tx,
-                .Application => self.pn_app_tx,
-            };
-            if (largest >= next_pn) return error.AckOfUnsentPacket;
-            // ACK ranges per RFC 9000 §19.3.1, as inclusive intervals. Passing
-            // ranges (not an enumeration of packet numbers, formerly capped at
-            // 256) lets recovery acknowledge every packet the frame covers.
             var interval_buf: [frame_ack_max_ranges + 1]AckedInterval = undefined;
-            const intervals = try ackedIntervals(largest, first_range, ranges, &interval_buf);
+            const intervals = try sentIntervals(self, space, largest, first_range, ranges, &interval_buf);
             self.markPtoDirty(); // #182: notify endpoint dirty-set
             if (space == .Application) {
                 dropAckedStreamTracking(self, intervals);

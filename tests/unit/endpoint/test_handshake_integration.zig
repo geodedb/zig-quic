@@ -452,6 +452,7 @@ test "RFC 9000 §18.2 - extractTransportParameters validates required parameters
         var tp: transport_params.TransportParams = .{
             .initial_max_data = 1048576,
             .initial_source_connection_id = scid, // Required for server
+            .original_destination_connection_id = scid, // Required for server
             .stateless_reset_token = [_]u8{0} ** 16, // Optional for server
         };
         try tp.validate(true, false); // is_server=true, retry_sent=false - should pass
@@ -466,18 +467,19 @@ test "RFC 9000 §18.2 - extractTransportParameters validates required parameters
         var tp: transport_params.TransportParams = .{
             .initial_max_data = 1048576,
             .initial_source_connection_id = scid,
+            .original_destination_connection_id = scid,
             // No stateless_reset_token: valid when the server does not advertise it.
         };
         try tp.validate(true, false); // is_server=true
     }
 
-    // Test 4: Client transport parameters (no required params) should pass
+    // Test 4: A client must send initial_source_connection_id (RFC 9000 §7.3)
     {
-        var tp: transport_params.TransportParams = .{
-            .initial_max_data = 1048576,
-            // Client doesn't have required parameters
-        };
-        try tp.validate(false, false); // is_server=false - should pass
+        var scid = [_]u8{0xCC} ** 8;
+        var tp: transport_params.TransportParams = .{ .initial_max_data = 1048576 };
+        try testing.expectError(error.MissingRequiredParameter, tp.validate(false, false));
+        tp.initial_source_connection_id = &scid;
+        try tp.validate(false, false);
     }
 }
 
