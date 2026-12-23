@@ -421,33 +421,38 @@ pub fn processShortHeaderResolved(
     // dec_res.packet_number is already expanded by decryptShortHeaderWithKeyRotation
     const pn_full: u64 = dec_res.packet_number;
 
-    // PHASE 42 PART 20: Capture PN state BEFORE tracking for duplicate/gap detection
+    // PHASE 42 PART 20: Capture PN state BEFORE tracking for reorder/gap detection
     const prev_largest_pn = conn.pn_app.max;
     const had_any_before = conn.pn_app.have_any;
 
-    // The packet authenticated above. Anyone can send a copy of it again, so a
-    // duplicate counts for nothing here.
-    if (conn.isNewPnApp(pn_full)) {
-        // Credit its bytes to the unvalidated-address RX budget (RFC 9000
-        // §8.1), as the Initial-packet path does after a successful decrypt.
-        // A packet from another address counts for that one, if it moves there.
-        if (!from_new_address) conn.addRxUnvalidated(bytes.len);
-        if (ecn_bits) |e| conn.onEcnMark(.Application, e);
-        // For the dead-connection reaper. Only endpoints that use it pay for
-        // reading the clock.
-        if (ctx.cfg.dead_conn_reap_ms != 0) conn.last_rx_ns = compat.nanoTimestamp();
+    // Anyone can send a copy of an authentic packet: a duplicate is discarded,
+    // as is a packet too old to tell (RFC 9000 §12.3). It gets no ACK either.
+    // Each packet is acknowledged at least once (§13.2.1); if that ACK is
+    // lost, the peer sends the data again under a new number.
+    if (!conn.isNewPnApp(pn_full)) {
+        conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        logger.debugPrint("1-RTT duplicate discarded: pn={}, prev_largest={}\n", .{ pn_full, prev_largest_pn });
+        return;
     }
+    // Credit its bytes to the unvalidated-address RX budget (RFC 9000 §8.1),
+    // as the Initial-packet path does after a successful decrypt. A packet
+    // from another address counts for that one, if it moves there.
+    if (!from_new_address) conn.addRxUnvalidated(bytes.len);
+    if (ecn_bits) |e| conn.onEcnMark(.Application, e);
+    // For the dead-connection reaper. Only endpoints that use it pay for
+    // reading the clock.
+    if (ctx.cfg.dead_conn_reap_ms != 0) conn.last_rx_ns = compat.nanoTimestamp();
 
     conn.trackRecvPnApp(pn_full);
 
     // PHASE 42 PART 20: Comprehensive packet number tracking debug logging
-    // This helps identify duplicate PNs (AEAD failures) and packet loss (gaps)
-    const is_duplicate = (pn_full <= prev_largest_pn and had_any_before);
+    // This helps identify reordering and packet loss (gaps)
+    const is_reordered = (pn_full <= prev_largest_pn and had_any_before);
     const has_gap = (pn_full > prev_largest_pn + 1 and had_any_before);
     const gap_size: i64 = if (has_gap) @as(i64, @intCast(pn_full)) - @as(i64, @intCast(prev_largest_pn)) - 1 else 0;
 
-    if (is_duplicate) {
-        logger.debugPrint("[P42-20-PN-DUP] ⚠️  DUPLICATE PN! pn={}, prev_largest={}, gap_from_largest={}\n", .{
+    if (is_reordered) {
+        logger.debugPrint("[P42-20-PN-REORDER] pn={}, prev_largest={}, gap_from_largest={}\n", .{
             pn_full,
             prev_largest_pn,
             @as(i64, @intCast(prev_largest_pn)) - @as(i64, @intCast(pn_full)),
@@ -483,7 +488,7 @@ pub fn processShortHeaderResolved(
     conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
     // RFC 9000 §9.3: only the non-probing packet with the highest packet
-    // number moves the connection. That also excludes duplicates. The callback
+    // number moves the connection. The callback
     // takes Endpoint.mu, which comes before Connection.mu.
     if (from_new_address and (!had_any_before or pn_full > prev_largest_pn) and hasNonProbingFrame(dec_res.payload)) {
         if (ctx.peer_moved_fn) |move| {

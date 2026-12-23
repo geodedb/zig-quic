@@ -973,3 +973,39 @@ test "an address closes older connections only when it is validated" {
     try s.pair.pollServer();
     try testing.expect(older.closed);
 }
+
+test "a packet is processed once" {
+    try support.skipUnsupported();
+    var s: Setup = undefined;
+    try s.init(.{});
+    defer s.deinit();
+    const challenge = .{0x1a} ++ "pathdata".*;
+    const pkt = try s.clientPacket(&challenge);
+    defer a.free(pkt);
+    const unseen = try s.clientPacket(&challenge);
+    defer a.free(unseen);
+    const later = try s.clientPacket(&challenge);
+    defer a.free(later);
+    // Reordered packets are new.
+    for ([_][]const u8{ later, pkt }) |new| {
+        s.server.captureClear();
+        s.server.testInject(s.home, new);
+        try testing.expect(s.server.captureLen() > 0);
+    }
+    s.server.captureClear();
+    const sent = s.conn.pn_app_tx;
+    for ([_]SockAddr{ s.home, address(4001) }) |from| {
+        s.server.testInject(from, pkt);
+        s.server.testInject(from, later);
+    }
+    // No answer, and no ACK either.
+    try testing.expectEqual(@as(usize, 0), s.server.captureLen());
+    try testing.expectEqual(sent, s.conn.pn_app_tx);
+
+    // Too old to tell whether it is a duplicate (RFC 9000 §12.3).
+    s.pair.conn.pn_app_tx += 300;
+    _ = try s.deliver(s.home, &ping);
+    s.server.captureClear();
+    s.server.testInject(s.home, unseen);
+    try testing.expectEqual(@as(usize, 0), s.server.captureLen());
+}
