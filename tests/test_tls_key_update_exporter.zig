@@ -20,6 +20,9 @@ fn initContext(role: tls13.Role) !Context {
     return Context.init(.{
         .allocator = alloc,
         .role = role,
+        // Only the scheme that fits the certificate: until TLS chooses the
+        // scheme by the key type, a server needs a P-256 certificate if ECDSA
+        // is offered too (SONNY-8386).
         .supported_signature_schemes = &.{.ed25519},
         // The client checks the certificate, which is self-signed.
         .trusted_ca_der = if (role == .Client) &.{test_certs.server_cert_der} else null,
