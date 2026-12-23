@@ -533,30 +533,37 @@ test "SONNY-6649 no key update before the handshake is confirmed (RFC 9001 §6.1
 // Retention of the previous receive keys (RFC 9001 §6.5).
 // ---------------------------------------------------------------------------
 
-/// Uploads 1200-byte STREAM frames, one per packet, until the relay has
-/// forwarded `after_update` packets of a key generation after the first,
-/// then FIN; returns the bytes written. Paced, so that the server's RTT
-/// samples (and the PTO its key retention follows) are not those of its own
-/// receive queue. Stops further key updates once the client made its first;
-/// the backlog stays below the 512 packets a second one takes.
-fn uploadPastKeyUpdate(conn: *api.Connection, sid: api.QuicStreamId, link: *relay_mod.Link, after_update: u32) !u64 {
+/// Uploads 1200-byte STREAM frames, one per packet, then FIN; returns the
+/// bytes written. Paced, so that the server's RTT samples (and the PTO its
+/// key retention follows) are not those of its own receive queue: quickly
+/// until the relay has forwarded 100 packets of the second key generation,
+/// slowly until the held packets were dealt with, and 16 packets more, so
+/// that packets under the current keys follow the discard of the previous
+/// ones. Stops further key updates once the client made its first; the
+/// backlog stays below the 512 packets a second one takes.
+fn uploadPastRelease(conn: *api.Connection, sid: api.QuicStreamId, link: *relay_mod.Link, watch: *HeldWatch) !u64 {
+    const max_backlog_packets: u64 = 256;
     var payload: [1200]u8 = undefined;
     @memset(&payload, 'k');
     var sent: u64 = 0;
-    const max_backlog_packets: u64 = 256;
-    const deadline = nowMs() + reorder_wait_ms;
-    while (nowMs() < deadline) : (sleepUs(100)) {
-        if (link.later_gen_forwarded.load(.acquire) >= after_update) break;
+    var trailing: u32 = 0;
+    // Three waits: for the key update, the release and the server.
+    const deadline = nowMs() + 3 * reorder_wait_ms;
+    while (nowMs() < deadline and trailing < 16) {
+        const updated = link.later_gen_forwarded.load(.acquire) >= 100;
+        sleepUs(if (updated) 10_000 else 100);
         conn.mu.lockUncancelable(io);
         if (conn.tx_key_gen >= 1) conn.disable_auto_key_update = true;
         const packets_sent = conn.pn_app_tx;
         conn.mu.unlock(io);
         if (sent / payload.len > packets_sent + max_backlog_packets) continue;
+        const dealt_with = updated and watch.phase.load(.acquire) == .after;
         const n = api.writeStream(conn, sid, &payload, false) catch |err| switch (err) {
             error.FlowControlBlocked => 0,
             else => return err,
         };
         sent += n;
+        if (dealt_with and n > 0) trailing += 1;
     }
     while (true) {
         _ = api.writeStream(conn, sid, "", true) catch |err| switch (err) {
@@ -816,7 +823,7 @@ fn reorderAcrossKeyUpdate(hold_from_pn: u64, when: Release) !PrevKeysOutcome {
     var releaser: Releaser = .{ .sc = sc, .link = &relay.up, .when = when };
     const releaser_thread = try std.Thread.spawn(.{}, Releaser.run, .{&releaser});
     const sid = try api.openStream(conn, true);
-    const sent = uploadPastKeyUpdate(conn, sid, &relay.up, 100);
+    const sent = uploadPastRelease(conn, sid, &relay.up, &watch);
     releaser_thread.join();
     const sent_bytes = try sent;
     waitForHeldPackets(&server, &watch);
