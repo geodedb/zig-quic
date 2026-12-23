@@ -8,6 +8,43 @@ const varint = @import("quic_varint");
 const ks = @import("quic_tls");
 const test_certs = @import("test_certs");
 
+/// RFC 9000 §14.1: a client pads the datagram of its Initial to this size.
+const min_initial_datagram = 1200;
+
+const LongPacketTypes = struct { initial: bool = false, handshake: bool = false };
+
+/// Walk the long header packets of a datagram that the server sent. Every one
+/// must have an empty destination connection ID.
+fn checkServerDatagram(datagram: []const u8) !LongPacketTypes {
+    var seen: LongPacketTypes = .{};
+    var offset: usize = 0;
+    // A datagram may end with a 1-RTT packet, or with padding.
+    while (offset < datagram.len and (datagram[offset] & 0x80) != 0) {
+        const packet_type = (datagram[offset] >> 4) & 0x03;
+        offset += 1 + 4; // first byte, version
+
+        const dcid_len = datagram[offset];
+        try std.testing.expectEqual(@as(u8, 0), dcid_len);
+        offset += 1 + dcid_len;
+        offset += 1 + @as(usize, datagram[offset]); // source connection ID
+
+        if (packet_type == 0) {
+            const token_len = try varint.decode(datagram[offset..]);
+            offset += token_len.n + @as(usize, @intCast(token_len.value));
+        }
+        const length = try varint.decode(datagram[offset..]);
+        offset += length.n + @as(usize, @intCast(length.value));
+        try std.testing.expect(offset <= datagram.len);
+
+        switch (packet_type) {
+            0 => seen.initial = true,
+            2 => seen.handshake = true,
+            else => return error.UnexpectedPacketType,
+        }
+    }
+    return seen;
+}
+
 // Verify that when a client Initial arrives with a zero-length Source Connection ID,
 // the server responds with both Initial and Handshake packets that use a zero-length
 // Destination Connection ID, preserving RFC 9000 §12.2 invariants for coalesced
@@ -45,6 +82,9 @@ test "server coalesces zero-length DCID handshakes" {
     const w = compat.arrayListWriter(&crypto_payload, alloc);
     _ = try (frame.Frame{ .crypto = .{ .offset = 0, .data = ch_bytes } }).write(w);
 
+    // PADDING frames; header and AEAD tag come on top.
+    try crypto_payload.appendNTimes(alloc, 0, min_initial_datagram - crypto_payload.items.len);
+
     const initial_pkt = try packet.encodeInitialProtected(
         alloc,
         packet.QUIC_V1,
@@ -62,62 +102,15 @@ test "server coalesces zero-length DCID handshakes" {
 
     ep.testInject(peer, initial_pkt);
 
-    // Expect at least one captured datagram containing Initial + Handshake.
-    try std.testing.expect(ep.captureLen() > 0);
-    const cap_opt = ep.capturePop();
-    try std.testing.expect(cap_opt != null);
-    const captured = cap_opt.?;
-    defer alloc.free(captured.bytes);
-
-    var offset: usize = 0;
-    var handshake_seen = false;
-    const datagram = captured.bytes;
-    while (offset < datagram.len) {
-        const first = datagram[offset];
-        if ((first & 0x80) == 0) break; // stop at short-header packets
-        const packet_type = (first >> 4) & 0x03;
-        const pn_len = ((first & 0x03) + 1);
-        offset += 1;
-
-        if (offset + 4 > datagram.len) break;
-        offset += 4; // version
-
-        if (offset >= datagram.len) break;
-        const dcid_len = datagram[offset];
-        offset += 1;
-        if (offset + dcid_len > datagram.len) break;
-        offset += dcid_len;
-
-        if (offset >= datagram.len) break;
-        const scid_len = datagram[offset];
-        offset += 1;
-        if (offset + scid_len > datagram.len) break;
-        offset += scid_len;
-
-        if (packet_type == 0) {
-            const token_dec = varint.decode(datagram[offset..]) catch break;
-            offset += token_dec.n;
-            const token_len = @as(usize, @intCast(token_dec.value));
-            if (offset + token_len > datagram.len) break;
-            offset += token_len;
-        }
-
-        const len_dec = varint.decode(datagram[offset..]) catch break;
-        offset += len_dec.n;
-        const seg_len = @as(usize, @intCast(len_dec.value));
-        if (seg_len < pn_len) break;
-        if (offset + seg_len > datagram.len) break;
-
-        if (packet_type == 2) {
-            // Handshake packet must repeat zero-length DCID when client SCID was zero-length.
-            try std.testing.expectEqual(@as(usize, 0), dcid_len);
-            handshake_seen = true;
-        }
-
-        offset += seg_len;
+    // The server may send an ACK, or more of its flight, in datagrams of their
+    // own; one datagram has to hold an Initial and a Handshake packet.
+    var coalesced = false;
+    while (ep.capturePop()) |captured| {
+        defer alloc.free(captured.bytes);
+        const seen = try checkServerDatagram(captured.bytes);
+        if (seen.initial and seen.handshake) coalesced = true;
     }
-
-    try std.testing.expect(handshake_seen);
+    try std.testing.expect(coalesced);
 }
 
 fn buildStandardClientHello(alloc: std.mem.Allocator) ![]u8 {
@@ -169,7 +162,7 @@ fn buildStandardClientHello(alloc: std.mem.Allocator) ![]u8 {
     // QUIC transport parameters extension (57/0x39): Required for QUIC
     try ext_buf.appendSlice(alloc, &.{
         0x00, 0x39, // Extension type: quic_transport_params
-        0x00, 0x0c, // Extension length (12 bytes)
+        0x00, 0x0e, // Extension length (14 bytes)
         // Initial max data (param 0x04) = 1MB
         0x04, 0x04,
         0x80, 0x10,
@@ -178,6 +171,9 @@ fn buildStandardClientHello(alloc: std.mem.Allocator) ![]u8 {
         0x05, 0x04,
         0x80, 0x04,
         0x00, 0x00,
+        // initial_source_connection_id (param 0x0f): the client's is empty, but
+        // RFC 9000 §7.3 makes the parameter mandatory
+        0x0f, 0x00,
     });
 
     // key_share extension

@@ -162,7 +162,10 @@ test "RFC 9000 S13.2.1 - ACK with ranges then STREAM" {
     const total = fbs.getWritten();
     try testing.expectEqual(ack_bytes + stream_bytes, total.len);
 
-    const dec1 = try frame.decodeOne(total);
+    // decodeOne returns `ranges` empty, because the storage moves with every
+    // copy of the result; anchor points it at this one (SONNY-6673).
+    var dec1 = try frame.decodeOne(total);
+    dec1.anchor();
     switch (dec1.f) {
         .ack => |a| {
             try testing.expectEqual(@as(u64, 100), a.largest);
