@@ -357,6 +357,8 @@ const ServerRun = struct {
 
     fn serve(self: *ServerRun) void {
         var server = h3s.H3Server.init(std.heap.page_allocator);
+        // Nothing can be found here.
+        server.document_root = "/dev/null";
         self.result = server.serveConnection(self.ep, self.conn);
         self.done.store(true, .release);
     }
@@ -408,10 +410,10 @@ test "the H3 server answers a client that gives it no credit for its own streams
         const id = try conn.openStream(true);
         try testing.expectEqual(request.len, try conn.writeStream(id, &request, true));
         var buf: [64]u8 = undefined;
-        // HEADERS with :status 200, then DATA.
-        const n = try readFromServer(&run, &pair, id, &buf, 6);
-        try testing.expect(n >= 6);
-        try testing.expectEqualSlices(u8, &.{ 0x01, 0x03, 0x00, 0x00, 0xc0 | 25, 0x00 }, buf[0..6]);
+        // HEADERS with :status 404 and content-length 0.
+        const answer = [_]u8{ 0x01, 0x06, 0x00, 0x00, 0xc0 | 27, 0x54, 0x01, '0' };
+        const n = try readFromServer(&run, &pair, id, &buf, answer.len);
+        try testing.expectEqualSlices(u8, &answer, buf[0..n]);
 
         // Credit arrives: the control stream with SETTINGS, then QPACK.
         if (streams_allowed) {

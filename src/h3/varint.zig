@@ -64,26 +64,15 @@ pub fn decodeVarint(h: []const u8, off: *usize) ?u64 {
     return v;
 }
 
-/// Encode a QPACK indexed static field line (RFC 9204 §4.5.2).
+/// Encode a QPACK indexed static field line (RFC 9204 §4.5.2), returning bytes
+/// written or 0 if `out` is too small.
 pub fn encodeIndexedStatic(index: u64, out: []u8) usize {
-    if (out.len == 0) return 0;
-    out[0] = 0b1100_0000; // Indexed Field Line, T=1 static
-    if (index < 0x3f) {
-        out[0] |= @as(u8, @intCast(index));
-        return 1;
-    } else {
-        var k: usize = 1;
-        out[0] |= 0x3f;
-        var rem: u64 = index - 0x3f;
-        while (k < out.len) : (k += 1) {
-            var b: u8 = @intCast(rem & 0x7f);
-            rem >>= 7;
-            if (rem != 0) b |= 0x80;
-            out[k] = b;
-            if (rem == 0) break;
-        }
-        return k;
-    }
+    // The first byte and ten groups of seven bits hold any index.
+    var line = [_]u8{0b1100_0000} ++ [_]u8{0} ** 10; // Indexed Field Line, T=1 static
+    const n = encPref(index, &line, 6);
+    if (n > out.len) return 0;
+    @memcpy(out[0..n], line[0..n]);
+    return n;
 }
 
 /// Encode an integer with a given HPACK/QPACK prefix width (RFC 7541 §5.1).

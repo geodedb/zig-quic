@@ -157,6 +157,51 @@ const PendingResponse = struct {
 };
 
 const max_request_line_bytes = 4096;
+const document_root = "/www";
+/// Room for every path that a request line can hold.
+const max_file_path_bytes = document_root.len + max_request_line_bytes;
+
+/// The file that a request path names, or null if the request must be ignored.
+///
+/// QC-12: contain the served path under /www. Reject any request containing
+/// ".." or a NUL or not starting with "/" so a peer cannot escape the document
+/// root (GET /../../etc/passwd -> /www/../../etc/passwd).
+fn requestFilePath(path: []const u8, buf: *[max_file_path_bytes]u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, "/") or
+        std.mem.indexOf(u8, path, "..") != null or
+        std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    return std.fmt.bufPrint(buf, document_root ++ "{s}", .{path}) catch null;
+}
+
+/// The peer chose `path`, so control bytes in it must not reach the log.
+fn requestLogLine(buf: []u8, stream_id: api.QuicStreamId, path: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "server: GET request received stream={d} path={f}", .{ stream_id, std.zig.fmtString(path) }) catch "server: GET request received";
+}
+
+test "a request path of any accepted length maps to a file path" {
+    var buf: [max_file_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("/www/index.html", requestFilePath("/index.html", &buf).?);
+    // Both were an error that ended the server when the buffer had 512 bytes.
+    try std.testing.expectEqual(604, requestFilePath("/" ++ "a" ** 599, &buf).?.len);
+    try std.testing.expectEqual(buf.len, requestFilePath("/" ++ "a" ** (max_request_line_bytes - 1), &buf).?.len);
+    try std.testing.expectEqual(null, requestFilePath("/" ++ "a" ** max_request_line_bytes, &buf));
+    for ([_][]const u8{ "", "index.html", "/../etc/passwd", "/a\x00b" }) |path| {
+        try std.testing.expectEqual(null, requestFilePath(path, &buf));
+    }
+}
+
+test "a file path that is too long for the system is a missing file" {
+    var buf: [max_file_path_bytes]u8 = undefined;
+    const path = requestFilePath("/" ++ "a" ** (max_request_line_bytes - 1), &buf).?;
+    try std.testing.expectError(error.NameTooLong, readFileAlloc(std.testing.allocator, path));
+}
+
+test "the request log line holds no control bytes" {
+    var buf: [220]u8 = undefined;
+    for ([_][]const u8{ "/\x1b[31m\nfake", "/" ++ "\n" ** 300 }) |path| {
+        for (requestLogLine(&buf, 4, path)) |byte| try std.testing.expect(std.ascii.isPrint(byte));
+    }
+}
 
 const ResponseChunkResult = enum {
     blocked,
@@ -933,23 +978,14 @@ pub fn main(init: std.process.Init) !void {
                     if (std.mem.startsWith(u8, line, "GET ")) {
                         var path = line[4..];
                         if (std.mem.indexOfScalar(u8, path, ' ')) |sp| path = path[0..sp];
-                        // QC-12: contain the served path under /www. Reject any
-                        // request containing ".." or a NUL or not starting with
-                        // "/" so a peer cannot escape the document root
-                        // (GET /../../etc/passwd -> /www/../../etc/passwd).
-                        if (!std.mem.startsWith(u8, path, "/") or
-                            std.mem.indexOf(u8, path, "..") != null or
-                            std.mem.indexOfScalar(u8, path, 0) != null)
-                        {
+                        var full_path_buf: [max_file_path_bytes]u8 = undefined;
+                        const full_path = requestFilePath(path, &full_path_buf) orelse {
                             _ = active_streams.swapRemove(idx);
                             continue;
-                        }
+                        };
                         var recv_msg_buf: [220]u8 = undefined;
-                        const recv_msg = std.fmt.bufPrint(&recv_msg_buf, "server: GET request received stream={d} path={s}", .{ sid, path }) catch "server: GET request received";
-                        log(recv_msg);
+                        log(requestLogLine(&recv_msg_buf, sid, path));
 
-                        var full_path_buf: [512]u8 = undefined;
-                        const full_path = try std.fmt.bufPrint(&full_path_buf, "/www{s}", .{path});
                         var body = alloc.dupe(u8, &[_]u8{}) catch {
                             _ = active_streams.swapRemove(idx);
                             continue;

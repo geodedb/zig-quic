@@ -4,18 +4,57 @@
 const std = @import("std");
 const api = @import("quic_api");
 const h3v = @import("h3_varint");
+const h3_frame = @import("h3_frame");
+const qpack = @import("h3_qpack");
+const logger = @import("quic_logger");
+
+const frame_type = h3_frame.frame_type;
+const error_code = h3_frame.error_code;
+
+/// The longest `:path` that is served; a longer one is answered with 414.
+/// Larger than any sensible file name, small enough for the stack.
+pub const max_path_bytes = 1024;
+
+/// Memory for the header sections of requests that are not answered yet, per
+/// connection. The stream limit alone would allow 1000 sections of
+/// `max_field_section_bytes`. Requests beyond it are rejected with a code that
+/// lets the client send them again.
+pub const max_buffered_request_bytes = 1024 * 1024;
+
+/// Files open at once for one connection. A client that stops reading keeps
+/// them open, and it may have more streams than the process has descriptors.
+/// Further requests wait.
+pub const max_open_files = 64;
+
+/// How much of a file is read, and sent on one stream, before the next stream
+/// gets its turn.
+const file_chunk_bytes = 16 * 1024;
+
+/// Reads from one stream before the next one gets its turn.
+const max_reads_per_turn = 16;
+
+/// How much of a request path goes to the log.
+const max_logged_path_bytes = 256;
 
 /// Minimal HTTP/3 server helper for demo/tests (serves static files over QUIC).
 pub const H3Server = struct {
     /// Allocator used for temporary buffers during request handling.
     allocator: std.mem.Allocator,
+    /// The directory that request paths refer to.
+    document_root: []const u8 = "/www",
+    /// `serveConnection` returns `error.H3IdleTimeout` when no stream moved for
+    /// this long; null waits until the connection closes. The endpoint does not
+    /// close a connection whose client is silent, so by default the limit is
+    /// the default of `QuicConfig.max_idle_timeout_ms`.
+    idle_limit_ms: ?u32 = 30_000,
 
     /// Per-request scratch buffers for parsing pseudo-headers.
     pub const ReqState = struct {
         method: []const u8 = &[_]u8{},
         authority: []const u8 = &[_]u8{},
         method_buf: [16]u8 = undefined,
-        authority_buf: [128]u8 = undefined,
+        // A DNS name has at most 253 characters, a port six more with its colon.
+        authority_buf: [260]u8 = undefined,
     };
 
     /// Initialize an H3Server with the provided allocator.
@@ -63,205 +102,425 @@ pub const H3Server = struct {
         }
     };
 
+    /// One request stream, or a unidirectional stream of the client, which is
+    /// read only to return its flow control credit.
+    const Stream = struct {
+        id: u64,
+        phase: Phase,
+        recv_done: bool = false,
+        parser: h3_frame.Parser = .{},
+        kind: u64 = 0,
+        /// The header section; allocated in full when its first byte arrives.
+        section: []u8 = &.{},
+        section_len: usize = 0,
+        /// The part of `max_buffered_request_bytes` that this stream holds.
+        reserved: usize = 0,
+        /// HEADERS frame and DATA frame header of the response.
+        head: [64]u8 = undefined,
+        head_len: usize = 0,
+        head_sent: usize = 0,
+        file: ?std.Io.File = null,
+        file_size: u64 = 0,
+        file_sent: u64 = 0,
+        reset_code: u64 = 0,
+
+        const Phase = enum {
+            /// Waiting for the header section.
+            receiving,
+            /// The header section is complete.
+            requested,
+            /// The response is on its way.
+            sending,
+            /// RESET_STREAM has to be sent.
+            resetting,
+            /// Nothing more to send; what still arrives is dropped.
+            done,
+        };
+    };
+
+    /// A failure to be reported with CONNECTION_CLOSE and returned.
+    const ProtocolError = error{ H3FrameUnexpected, QpackDecompressionFailed };
+
+    /// The state of one `serveConnection` call.
+    const Session = struct {
+        server: *const H3Server,
+        conn: *api.QuicConnection,
+        streams: std.AutoArrayHashMapUnmanaged(u64, Stream) = .empty,
+        reserved: usize = 0,
+        open_files: usize = 0,
+
+        fn deinit(self: *Session) void {
+            for (self.streams.values()) |*s| self.release(s);
+            self.streams.deinit(self.server.allocator);
+        }
+
+        /// Free what a stream holds. It may be called again.
+        fn release(self: *Session, s: *Stream) void {
+            self.server.allocator.free(s.section);
+            s.section = &.{};
+            self.reserved -= s.reserved;
+            s.reserved = 0;
+            if (s.file) |file| {
+                file.close(fileIo());
+                self.open_files -= 1;
+            }
+            s.file = null;
+        }
+
+        fn end(self: *Session, s: *Stream) void {
+            self.release(s);
+            s.phase = .done;
+        }
+
+        fn reset(self: *Session, s: *Stream, code: u64) void {
+            self.release(s);
+            s.reset_code = code;
+            s.phase = .resetting;
+        }
+
+        /// Do what is possible now. Returns whether any stream moved.
+        fn advance(self: *Session) !bool {
+            var moved = try self.accept();
+            var i: usize = 0;
+            while (i < self.streams.count()) {
+                const s = &self.streams.values()[i];
+                if (try self.receive(s)) moved = true;
+                if (try self.send(s)) moved = true;
+                if (s.phase == .done and s.recv_done and self.isRetired(s.id)) {
+                    self.streams.swapRemoveAt(i);
+                } else i += 1;
+            }
+            return moved;
+        }
+
+        fn accept(self: *Session) !bool {
+            var moved = false;
+            while (true) {
+                // A stream is reported again whenever data arrived.
+                const id = api.acceptStream(self.conn) catch |err| switch (err) {
+                    error.WouldBlock => return moved,
+                };
+                const entry = try self.streams.getOrPut(self.server.allocator, id);
+                if (entry.found_existing) continue;
+                const is_request = id & 0x2 == 0;
+                entry.value_ptr.* = .{ .id = id, .phase = if (is_request) .receiving else .done };
+                moved = true;
+            }
+        }
+
+        /// Finished in both directions: the connection has forgotten the
+        /// stream and does not report it again.
+        fn isRetired(self: *Session, id: u64) bool {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.conn.mu.lockUncancelable(io);
+            defer self.conn.mu.unlock(io);
+            return self.conn.isStreamRetired(id);
+        }
+
+        fn receive(self: *Session, s: *Stream) !bool {
+            var buf: [4096]u8 = undefined;
+            for (0..max_reads_per_turn) |turn| {
+                if (s.recv_done) return turn > 0;
+                const n = api.readStream(self.conn, s.id, &buf) catch |err| switch (err) {
+                    error.WouldBlock => return turn > 0,
+                    // The connection has dropped the stream.
+                    error.InvalidStream => 0,
+                };
+                if (n > 0) {
+                    if (s.phase == .receiving) try self.consume(s, buf[0..n]);
+                    continue;
+                }
+                s.recv_done = true;
+                // RFC 9114 §4.1.
+                if (s.phase == .receiving) self.reset(s, error_code.request_incomplete);
+            }
+            return true;
+        }
+
+        /// Read the request up to the end of its header section. The rest has
+        /// no influence on the response.
+        fn consume(self: *Session, s: *Stream, bytes: []const u8) ProtocolError!void {
+            var input = bytes;
+            while (s.phase == .receiving) {
+                switch (s.parser.next(&input) orelse return) {
+                    .begin => |frame| {
+                        if (h3_frame.forbiddenOnRequestStream(frame.kind)) return error.H3FrameUnexpected;
+                        // Content before the header section (RFC 9114 §4.1).
+                        if (frame.kind == frame_type.data) return error.H3FrameUnexpected;
+                        s.kind = frame.kind;
+                        if (frame.kind == frame_type.headers) self.reserve(s, frame.len);
+                    },
+                    .payload => |part| if (s.kind == frame_type.headers) {
+                        if (s.section.len == 0) {
+                            s.section = self.server.allocator.alloc(u8, s.reserved) catch {
+                                self.reset(s, error_code.request_rejected);
+                                return;
+                            };
+                        }
+                        @memcpy(s.section[s.section_len..][0..part.len], part);
+                        s.section_len += part.len;
+                    },
+                    .end => if (s.kind == frame_type.headers) {
+                        s.phase = .requested;
+                    },
+                }
+            }
+        }
+
+        fn reserve(self: *Session, s: *Stream, len: u64) void {
+            if (len > h3_frame.max_field_section_bytes) return self.respondEmpty(s, "431");
+            if (len > max_buffered_request_bytes - self.reserved) return self.reset(s, error_code.request_rejected);
+            s.reserved = @intCast(len);
+            self.reserved += s.reserved;
+        }
+
+        /// Choose the response to a complete header section.
+        fn respond(self: *Session, s: *Stream) ProtocolError!void {
+            var path_buf: [max_path_bytes]u8 = undefined;
+            var rs: ReqState = .{};
+            const path = parseRequest(s.section[0..s.section_len], &path_buf, &rs) catch |err| {
+                logger.info("[h3] stream={d}: {s}", .{ s.id, @errorName(err) });
+                return switch (err) {
+                    error.QpackDecompressionFailed => |e| e,
+                    error.MalformedRequest => self.respondEmpty(s, "400"),
+                    error.PathTooLong => self.respondEmpty(s, "414"),
+                    error.FieldTooLong => self.respondEmpty(s, "431"),
+                };
+            };
+            const shown = path[0..@min(path.len, max_logged_path_bytes)];
+            logger.info("[h3] request stream={d} path=\"{f}\"", .{ s.id, std.zig.fmtString(shown) });
+            if (rs.method.len == 0 or path[0] != '/') return self.respondEmpty(s, "400");
+            const found = self.server.openFile(path) catch |err| {
+                logger.info("[h3] stream={d}: {s}", .{ s.id, @errorName(err) });
+                return self.respondEmpty(s, switch (err) {
+                    error.FileNotFound, error.NotDir, error.IsDir, error.NameTooLong, error.BadPathName => "404",
+                    else => "500",
+                });
+            };
+            self.release(s);
+            s.file = found.file;
+            s.file_size = found.size;
+            self.open_files += 1;
+            startResponse(s, "200");
+        }
+
+        fn respondEmpty(self: *Session, s: *Stream, status: *const [3]u8) void {
+            self.release(s);
+            s.file_size = 0;
+            startResponse(s, status);
+        }
+
+        /// Move the response of `s` on, as far as the peer's credit allows but
+        /// for one turn only. A failure of this stream alone ends only this
+        /// stream.
+        fn send(self: *Session, s: *Stream) !bool {
+            if (s.phase == .requested) {
+                if (self.open_files >= max_open_files) return false;
+                try self.respond(s);
+            }
+            const result = switch (s.phase) {
+                .sending => self.sendResponse(s),
+                .resetting => self.sendReset(s),
+                .receiving, .requested, .done => return false,
+            };
+            return result catch |err| {
+                if (isRetryableTransportError(err)) return false;
+                switch (err) {
+                    // STOP_SENDING, or the stream is gone.
+                    error.StreamStopped, error.InvalidStream => self.end(s),
+                    else => return err,
+                }
+                return true;
+            };
+        }
+
+        fn sendReset(self: *Session, s: *Stream) !bool {
+            try api.resetStream(self.conn, s.id, s.reset_code);
+            self.end(s);
+            return true;
+        }
+
+        fn sendResponse(self: *Session, s: *Stream) !bool {
+            const head = s.head[0..s.head_len];
+            var moved = false;
+            while (s.head_sent < head.len) {
+                const n = try self.write(s.id, head[s.head_sent..]);
+                if (n == 0) return moved;
+                s.head_sent += n;
+                moved = true;
+            }
+            if (s.file_sent < s.file_size) {
+                const n = try self.sendFileChunk(s);
+                if (s.file_sent < s.file_size) return moved or n > 0;
+                moved = true;
+            }
+            api.closeStream(self.conn, s.id, 0) catch |err| {
+                if (isRetryableTransportError(err)) return moved;
+                return err;
+            };
+            self.end(s);
+            return true;
+        }
+
+        fn sendFileChunk(self: *Session, s: *Stream) !usize {
+            var buf: [file_chunk_bytes]u8 = undefined;
+            const want: usize = @intCast(@min(buf.len, s.file_size - s.file_sent));
+            const n = s.file.?.readPositionalAll(fileIo(), buf[0..want], s.file_sent) catch |err| blk: {
+                logger.warn("[h3] stream={d}: read failed: {s}", .{ s.id, @errorName(err) });
+                break :blk 0;
+            };
+            if (n < want) {
+                // The length is announced already, so the client must see that
+                // the content is incomplete.
+                self.reset(s, error_code.internal);
+                return 0;
+            }
+            var sent: usize = 0;
+            while (sent < n) {
+                const written = try self.write(s.id, buf[sent..n]);
+                if (written == 0) break;
+                sent += written;
+                s.file_sent += written;
+            }
+            return sent;
+        }
+
+        /// Returns 0 if the stream can take nothing now.
+        fn write(self: *Session, id: u64, data: []const u8) !usize {
+            return api.writeStream(self.conn, id, data, false) catch |err| {
+                if (isRetryableTransportError(err)) return 0;
+                return err;
+            };
+        }
+    };
+
+    fn fileIo() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    fn nowMs() i64 {
+        return @intCast(@divFloor(std.Io.Clock.awake.now(fileIo()).nanoseconds, std.time.ns_per_ms));
+    }
+
     /// Serve a single QUIC connection: send control streams and respond once per bidi request.
+    ///
+    /// Returns when the connection is closed. Otherwise it returns an error:
+    /// `error.H3IdleTimeout` after `idle_limit_ms`, or, after it closed the
+    /// connection, the protocol error of the client. A failure of one request
+    /// does not affect the others.
     pub fn serveConnection(self: *H3Server, ep: *api.QuicEndpoint, conn: *api.QuicConnection) !void {
         var own = OwnStreams{};
         try own.advance(conn);
         api.flush(ep, 5);
-        // Event loop: serve each bidi request once
-        var tmp: [4096]u8 = undefined;
-        // Set of already-served client-initiated bidi stream ids. A growable map
-        // (not a fixed [64]u64) so a peer opening >64 streams cannot drive an
-        // out-of-bounds write, and membership is O(1) instead of O(N) per event.
-        var served = std.AutoHashMap(u64, void).init(self.allocator);
-        defer served.deinit();
-        var request_buffers = std.AutoHashMap(u64, std.ArrayList(u8)).init(self.allocator);
-        defer {
-            var it = request_buffers.iterator();
-            while (it.next()) |entry| entry.value_ptr.deinit(self.allocator);
-            request_buffers.deinit();
-        }
-        var spins: usize = 0;
-        while (spins < 4000) : (spins += 1) {
-            try api.poll(ep, 2);
+        var session = Session{ .server = self, .conn = conn };
+        defer session.deinit();
+        var last_moved_ms = nowMs();
+        var moved = false;
+        while (true) {
+            // Wait only when there was nothing to do.
+            try api.poll(ep, if (moved) 0 else 2);
 
             // QUIC-H3-003: Use pollReady to detect connection-level events.
             const ready = api.pollReady(conn);
-            if (ready.connection_closed) break;
+            if (ready.connection_closed) return;
             try own.advance(conn);
 
             // QUIC-H3-002: Drain any queued datagrams (echo back to peer).
-            if (ready.has_datagram) {
-                var dgram_buf: [1500]u8 = undefined;
-                while (true) {
-                    const dgram_len = api.recvDatagram(conn, dgram_buf[0..]) catch break;
-                    if (dgram_len == 0) break;
-                    _ = api.sendDatagram(conn, dgram_buf[0..dgram_len]) catch |err| switch (err) {
-                        // DATAGRAM is unreliable: what the client does not
-                        // take is dropped and its requests go on.
-                        error.DatagramNotSupported, error.DatagramTooLarge => std.log.debug("datagram echo dropped: {s}", .{@errorName(err)}),
-                        else => return err,
-                    };
-                }
-            }
-            const got = readAny(conn, tmp[0..]) catch |err| switch (err) {
-                error.WouldBlock => null,
-                else => return err,
+            if (ready.has_datagram) try echoDatagrams(conn);
+
+            moved = session.advance() catch |err| {
+                closeWithProtocolError(ep, conn, err);
+                return err;
             };
-            if (got) |pair| {
-                // HTTP/3 requests arrive on client-initiated bidirectional streams.
-                // Ignore unidirectional control / QPACK streams and server-initiated streams.
-                const is_bidi = ((pair.id >> 1) & 0x1) == 0;
-                const is_client_initiated = (pair.id & 0x1) == 0;
-                if (!is_bidi or !is_client_initiated) continue;
-
-                if (served.contains(pair.id)) continue;
-
-                const gop = try request_buffers.getOrPut(pair.id);
-                if (!gop.found_existing) gop.value_ptr.* = .empty;
-                gop.value_ptr.appendSlice(self.allocator, tmp[0..pair.n]) catch {
-                    if (request_buffers.fetchRemove(pair.id)) |entry| {
-                        var buf_state = entry.value;
-                        buf_state.deinit(self.allocator);
-                    }
-                    return error.OutOfMemory;
-                };
-                std.debug.print("[h3] recv stream={} chunk={} buffered={}\n", .{ pair.id, pair.n, gop.value_ptr.items.len });
-                if (gop.value_ptr.items.len > 16 * 1024) {
-                    if (request_buffers.fetchRemove(pair.id)) |entry| {
-                        var buf_state = entry.value;
-                        buf_state.deinit(self.allocator);
-                    }
-                    continue;
-                }
-
-                var path_buf: [256]u8 = undefined;
-                var rs: ReqState = .{};
-                if (parseReqFromHeadersFrame(gop.value_ptr.items, path_buf[0..], &rs)) |parsed_path| {
-                    const path = if (parsed_path.len > 0 and parsed_path[0] == '/') parsed_path else "/5000";
-                    std.debug.print("[h3] request stream={} path={s}\n", .{ pair.id, path });
-                    try served.put(pair.id, {});
-                    try respondFile(ep, conn, pair.id, path);
-                    std.debug.print("[h3] response stream={} sent\n", .{pair.id});
-                    if (request_buffers.fetchRemove(pair.id)) |entry| {
-                        var buf_state = entry.value;
-                        buf_state.deinit(self.allocator);
-                    }
-                    continue;
-                }
-
-                // Some interop clients emit QPACK patterns our minimal parser doesn't
-                // currently decode. Once enough bytes are buffered (or stream FIN is
-                // observed), serve a safe default path to preserve interoperability.
-                const stream_finished = api.isStreamFinished(conn, pair.id);
-                std.debug.print("[h3] parse failed stream={} buffered={} fin={}\n", .{ pair.id, gop.value_ptr.items.len, stream_finished });
-                if (gop.value_ptr.items.len >= 64 or stream_finished) {
-                    const fallback_path = "/index.html";
-                    std.debug.print("[h3] request stream={} unparsed; fallback path={s}\n", .{ pair.id, fallback_path });
-                    try served.put(pair.id, {});
-                    try respondFile(ep, conn, pair.id, fallback_path);
-                    std.debug.print("[h3] response stream={} sent (fallback)\n", .{pair.id});
-                    if (request_buffers.fetchRemove(pair.id)) |entry| {
-                        var buf_state = entry.value;
-                        buf_state.deinit(self.allocator);
-                    }
-                }
-            }
+            if (moved or ready.has_datagram) last_moved_ms = nowMs();
+            const limit = self.idle_limit_ms orelse continue;
+            if (nowMs() - last_moved_ms >= limit) return error.H3IdleTimeout;
         }
     }
 
-    fn respondFile(ep: *api.QuicEndpoint, conn: *api.QuicConnection, stream_id: u64, path: []const u8) !void {
-        var hdr: [64]u8 = undefined;
-        const qpack_len = encodeQpackStatus200WithContentType(hdr[0..]);
-        var head: [40]u8 = undefined;
-        var n: usize = 0;
-        n += encodeVarint(0x01, head[n..]); // HEADERS
-        n += encodeVarint(qpack_len, head[n..]);
-        try writeAll(ep, conn, stream_id, head[0..n]);
-        try writeAll(ep, conn, stream_id, hdr[0..qpack_len]);
-        // `owned` always references the full allocation so the defer frees the
-        // exact slice we allocated; `file_bytes` is a (possibly shorter) view of
-        // the bytes actually read. Reslicing `file_bytes` must never be what the
-        // allocator sees on free — a 0-byte read previously leaked the whole
-        // allocation, and a short read would unmap fewer pages than were mapped.
-        var owned: []u8 = &[_]u8{};
-        defer if (owned.len > 0) std.heap.page_allocator.free(owned);
-        var file_bytes: []const u8 = &[_]u8{};
-        var full_path_buf: [512]u8 = undefined;
-        var path_s = path;
-        if (path_s.len == 0 or path_s[0] != '/') path_s = "/index.html";
-        // NEW-SEC-01: contain the served path under /www. Reject any request
-        // containing ".." or a NUL so a peer cannot escape the document root
-        // (GET /../../etc/passwd -> /www/../../etc/passwd). H3Server is a public
-        // library export, so this guard must live here, not only in the qns
-        // interop binary (QC-12).
-        if (std.mem.indexOf(u8, path_s, "..") != null or
-            std.mem.indexOfScalar(u8, path_s, 0) != null)
-        {
-            path_s = "/index.html";
+    fn echoDatagrams(conn: *api.QuicConnection) !void {
+        var dgram_buf: [1500]u8 = undefined;
+        while (true) {
+            const dgram_len = api.recvDatagram(conn, dgram_buf[0..]) catch break;
+            if (dgram_len == 0) break;
+            _ = api.sendDatagram(conn, dgram_buf[0..dgram_len]) catch |err| switch (err) {
+                // DATAGRAM is unreliable: what the client does not
+                // take is dropped and its requests go on.
+                error.DatagramNotSupported, error.DatagramTooLarge => std.log.debug("datagram echo dropped: {s}", .{@errorName(err)}),
+                else => return err,
+            };
         }
-        const full = std.fmt.bufPrint(&full_path_buf, "/www{s}", .{path_s}) catch "/www/index.html";
-        const h3_io = std.Io.Threaded.global_single_threaded.io();
-        if (std.Io.Dir.cwd().openFile(h3_io, full, .{})) |f| {
-            defer f.close(h3_io);
-            const file_stat = f.stat(h3_io) catch null;
-            const sz: u64 = if (file_stat) |s| s.size else 0;
-            if (sz > 0 and sz <= 4 * 1024 * 1024) {
-                owned = try std.heap.page_allocator.alloc(u8, @intCast(sz));
-                const r = f.readPositionalAll(h3_io, owned, 0) catch 0;
-                file_bytes = owned[0..r];
-            }
-        } else |_| {}
-        var data_head: [24]u8 = undefined;
-        var dn: usize = 0;
-        dn += encodeVarint(0x00, data_head[dn..]); // DATA
-        dn += encodeVarint(file_bytes.len, data_head[dn..]);
-        try writeAll(ep, conn, stream_id, data_head[0..dn]);
-        if (file_bytes.len > 0) try writeAll(ep, conn, stream_id, file_bytes);
-        try api.closeStream(conn, stream_id, 0);
+    }
+
+    /// Tell the client which protocol error ended the connection
+    /// (RFC 9114 §8). Other failures are local and left to the caller.
+    fn closeWithProtocolError(ep: *api.QuicEndpoint, conn: *api.QuicConnection, err: anyerror) void {
+        const code = switch (err) {
+            error.H3FrameUnexpected => error_code.frame_unexpected,
+            error.QpackDecompressionFailed => error_code.qpack_decompression_failed,
+            else => return,
+        };
+        api.close(conn, code, @errorName(err)) catch |close_err| {
+            logger.warn("[h3] close failed: {s}", .{@errorName(close_err)});
+        };
         api.flush(ep, 5);
     }
 
-    fn encodeQpackStatus200WithContentType(out: []u8) usize {
-        var k: usize = 0;
-        if (out.len < 2) return 0;
-        out[k] = 0;
-        k += 1; // RIC
-        out[k] = 0;
-        k += 1; // Base
-        // :status 200 (static idx 25)
-        k += encodeIndexedStatic(25, out[k..]);
-        return k;
+    const OpenedFile = struct { file: std.Io.File, size: u64 };
+
+    /// Open the file that the request path names. It must be readable, so that
+    /// a failure becomes a status and not a broken response.
+    fn openFile(self: *const H3Server, path: []const u8) !OpenedFile {
+        // NEW-SEC-01: contain the served path under the document root. Reject
+        // any request containing ".." or a NUL so a peer cannot escape it
+        // (GET /../../etc/passwd -> /www/../../etc/passwd). H3Server is a public
+        // library export, so this guard must live here, not only in the qns
+        // interop binary (QC-12).
+        if (std.mem.indexOf(u8, path, "..") != null or
+            std.mem.indexOfScalar(u8, path, 0) != null) return error.FileNotFound;
+        var full_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const full = std.fmt.bufPrint(&full_buf, "{s}{s}", .{ self.document_root, path }) catch return error.NameTooLong;
+        const file = try std.Io.Dir.cwd().openFile(fileIo(), full, .{});
+        errdefer file.close(fileIo());
+        const stat = try file.stat(fileIo());
+        if (stat.kind != .file) return error.FileNotFound;
+        var probe: [1]u8 = undefined;
+        const n = try file.readPositionalAll(fileIo(), &probe, 0);
+        if (n == 0 and stat.size > 0) return error.InputOutput;
+        return .{ .file = file, .size = stat.size };
     }
 
-    const encodeIndexedStatic = h3v.encodeIndexedStatic;
-
-    fn writeAll(ep: *api.QuicEndpoint, conn: *api.QuicConnection, sid: u64, data: []const u8) !void {
-        var off: usize = 0;
-        var idle_spins: usize = 0;
-        while (off < data.len) {
-            const n = api.writeStream(conn, sid, data[off..], false) catch |err| blk: {
-                if (isRetryableTransportError(err)) break :blk 0;
-                return err;
-            };
-            if (n == 0) {
-                idle_spins += 1;
-                if (idle_spins > 20_000) return error.H3WriteTimeout;
-                try api.poll(ep, 1);
-            } else {
-                idle_spins = 0;
-                off += n;
-            }
+    /// Prepare HEADERS with `status` and, for content, the header of one DATA
+    /// frame that holds `file_size` bytes.
+    fn startResponse(s: *Stream, status: *const [3]u8) void {
+        var section: [40]u8 = undefined;
+        const section_len = encodeResponseSection(status, s.file_size, &section);
+        var n = h3v.encodeVarint(frame_type.headers, &s.head);
+        n += h3v.encodeVarint(section_len, s.head[n..]);
+        @memcpy(s.head[n..][0..section_len], section[0..section_len]);
+        n += section_len;
+        if (s.file_size > 0) {
+            n += h3v.encodeVarint(frame_type.data, s.head[n..]);
+            n += h3v.encodeVarint(s.file_size, s.head[n..]);
         }
+        s.head_len = n;
+        s.phase = .sending;
     }
 
-    fn readAny(conn: *api.QuicConnection, buf: []u8) anyerror!?struct { id: u64, n: usize } {
-        const c: *@import("quic_conn").Connection = @ptrCast(@alignCast(conn));
-        const res = c.readAnyStream(buf) catch |e| return e;
-        return .{ .id = res.id, .n = res.n };
+    /// `:status` and `content-length`, at most 2 + 5 + 22 bytes.
+    fn encodeResponseSection(status: *const [3]u8, content_length: u64, out: *[40]u8) usize {
+        out[0] = 0; // Required Insert Count
+        out[1] = 0; // Base
+        var n: usize = 2;
+        n += for (qpack.static_table, 0..) |entry, i| {
+            if (std.mem.eql(u8, entry.name, ":status") and std.mem.eql(u8, entry.value, status))
+                break h3v.encodeIndexedStatic(i, out[n..]);
+        } else qpack.encodeStaticName(qpack.static_index.status, status, out[n..]) catch unreachable;
+        var digits: [20]u8 = undefined;
+        const length = std.fmt.bufPrint(&digits, "{d}", .{content_length}) catch unreachable;
+        n += qpack.encodeStaticName(qpack.static_index.content_length, length, out[n..]) catch unreachable;
+        return n;
     }
-
-    const encodeVarint = h3v.encodeVarint;
 
     test "write retry policy treats only flow-control/key readiness as transient" {
         const transient = [_]anyerror{ error.WouldBlock, error.FlowControlBlocked, error.KeysNotReady };
@@ -274,515 +533,85 @@ pub const H3Server = struct {
     /// Parse an HTTP/3 HEADERS frame payload (QPACK block) and extract :path.
     pub fn parseReqFromHeadersFrame(data: []const u8, out: []u8, rs: *ReqState) ?[]const u8 {
         var off: usize = 0;
-        const t = decodeVarint(data, &off) orelse return null;
-        if (t != 0x01) return null;
-        const l = decodeVarint(data, &off) orelse return null;
-        const end = off + @as(usize, @intCast(l));
-        if (end > data.len) return null;
-        return parseReqFromHeaders(data[off..end], out, rs);
+        const t = h3v.decodeVarint(data, &off) orelse return null;
+        if (t != frame_type.headers) return null;
+        const l = h3v.decodeVarint(data, &off) orelse return null;
+        if (l > data.len - off) return null;
+        return parseReqFromHeaders(data[off..][0..@intCast(l)], out, rs);
     }
 
     /// Variant that parses :path from a HEADERS frame without exposing ReqState.
     pub fn parsePathFromHeadersFrame(data: []const u8, out: []u8) ?[]const u8 {
-        var off: usize = 0;
-        const t = decodeVarint(data, &off) orelse return null;
-        if (t != 0x01) return null;
-        const l = decodeVarint(data, &off) orelse return null;
-        const end = off + @as(usize, @intCast(l));
-        if (end > data.len) return null;
         var dummy: ReqState = .{};
-        return parseReqFromHeaders(data[off..end], out, &dummy);
+        return parseReqFromHeadersFrame(data, out, &dummy);
     }
 
     /// Parse a QPACK header block for a request and extract :path into out.
     pub fn parseReqFromHeaders(h: []const u8, out: []u8, rs: *ReqState) ?[]const u8 {
-        var off: usize = 0;
-        _ = decodeVarint(h, &off) orelse return null;
-        _ = decodeVarint(h, &off) orelse return null;
-        while (off < h.len) {
-            const b = h[off];
-            if ((b & 0b1000_0000) != 0) {
-                // Indexed Field Line: 1 T Index(6+)
-                const is_static = (b & 0b0100_0000) != 0;
-                var idx_off = off;
-                const index = decodePrefixedInt(h, &idx_off, 6) orelse return null;
-                off = idx_off;
-                if (is_static) {
-                    switch (index) {
-                        1 => { // :path "/"
-                            if (out.len < 1) return null;
-                            out[0] = '/';
-                            return out[0..1];
-                        },
-                        17 => rs.method = "GET",
-                        22 => rs.method = "CONNECT",
-                        else => {},
-                    }
-                }
-                continue;
-            }
-
-            if ((b & 0b1100_0000) == 0b0100_0000) {
-                // Literal Field Line With Name Reference: 01 N T NameIdx(4+) Value
-                const is_static = (b & 0b0001_0000) != 0;
-                var name_off = off;
-                const name_index = decodePrefixedInt(h, &name_off, 4) orelse return null;
-                off = name_off;
-
-                if (is_static and name_index == 1) {
-                    return decodeFieldValue(h, &off, out);
-                }
-                if (is_static and name_index == 0) {
-                    rs.authority = decodeFieldValue(h, &off, rs.authority_buf[0..]) orelse return null;
-                    continue;
-                }
-                var scratch: [512]u8 = undefined;
-                _ = decodeFieldValue(h, &off, scratch[0..]) orelse return null;
-                continue;
-            }
-
-            if ((b & 0b1110_0000) == 0b0010_0000) {
-                // Literal Field Line With Literal Name: 001 N H NameLen(3+) Name Value
-                const h_bit = (b & 0b0000_1000) != 0;
-                var name_len_off = off;
-                const name_len = decodePrefixedInt(h, &name_len_off, 3) orelse return null;
-                off = name_len_off;
-                const name_len_usize: usize = @as(usize, @intCast(name_len));
-                if (off + name_len_usize > h.len) return null;
-                var name_buf: [64]u8 = undefined;
-                const name_slice = if (h_bit) blk: {
-                    const decoded_len = hpackHuffmanDecode(h[off .. off + name_len_usize], name_buf[0..]) orelse return null;
-                    break :blk name_buf[0..decoded_len];
-                } else h[off .. off + name_len_usize];
-                off += name_len_usize;
-
-                if (std.mem.eql(u8, name_slice, ":path")) {
-                    return decodeFieldValue(h, &off, out);
-                }
-                if (std.mem.eql(u8, name_slice, ":method")) {
-                    rs.method = decodeFieldValue(h, &off, rs.method_buf[0..]) orelse return null;
-                    continue;
-                }
-                if (std.mem.eql(u8, name_slice, ":authority")) {
-                    rs.authority = decodeFieldValue(h, &off, rs.authority_buf[0..]) orelse return null;
-                    continue;
-                }
-                var scratch: [512]u8 = undefined;
-                _ = decodeFieldValue(h, &off, scratch[0..]) orelse return null;
-                continue;
-            }
-
-            if ((b & 0b1111_0000) == 0b0001_0000) {
-                // Indexed Field Line With Post-Base Index: 0001 Index(4+)
-                var idx_off = off;
-                _ = decodePrefixedInt(h, &idx_off, 4) orelse return null;
-                off = idx_off;
-                continue;
-            }
-
-            if ((b & 0b1111_0000) == 0b0000_0000) {
-                // Literal Field Line With Post-Base Name Reference: 0000 N NameIdx(3+) Value
-                var name_off = off;
-                _ = decodePrefixedInt(h, &name_off, 3) orelse return null;
-                off = name_off;
-                var scratch: [512]u8 = undefined;
-                _ = decodeFieldValue(h, &off, scratch[0..]) orelse return null;
-                continue;
-            }
-
-            return null;
-        }
-        return null;
+        return parseRequest(h, out, rs) catch null;
     }
 
-    fn decodeFieldValue(h: []const u8, off: *usize, out: []u8) ?[]const u8 {
-        if (off.* >= h.len) return null;
-        const is_huffman = (h[off.*] & 0x80) != 0;
-        var len_off = off.*;
-        const value_len = decodePrefixedInt(h, &len_off, 7) orelse return null;
-        const start = len_off;
-        const vlen: usize = @as(usize, @intCast(value_len));
-        if (start + vlen > h.len) return null;
-        off.* = start + vlen;
-        if (is_huffman) {
-            const decoded_len = hpackHuffmanDecode(h[start .. start + vlen], out) orelse return null;
-            return out[0..decoded_len];
-        }
-        if (vlen > out.len) return null;
-        @memcpy(out[0..vlen], h[start .. start + vlen]);
-        return out[0..vlen];
-    }
-
-    const decodeVarint = h3v.decodeVarint;
-
-    fn decodePrefixedInt(h: []const u8, off: *usize, prefix_bits: u4) ?u64 {
-        if (off.* >= h.len) return null;
-        const mask: u8 = switch (prefix_bits) {
-            1 => 0x01,
-            2 => 0x03,
-            3 => 0x07,
-            4 => 0x0f,
-            5 => 0x1f,
-            6 => 0x3f,
-            7 => 0x7f,
-            else => 0xff,
-        };
-        var val: u64 = (h[off.*] & mask);
-        var consumed: usize = 1;
-        if (val == mask) {
-            var m: u6 = 0;
-            while (true) {
-                if (off.* + consumed >= h.len) return null;
-                const b = h[off.* + consumed];
-                consumed += 1;
-                val += (@as(u64, b & 0x7f)) << @as(u6, m);
-                if ((b & 0x80) == 0) break;
-                m += 7;
-                if (m > 56) return null;
-            }
-        }
-        off.* += consumed;
-        return val;
-    }
-
-    const Huff = struct { code: u32, nbits: u8 };
-    const huff_table = [_]Huff{
-        .{ .code = 0x1ff8, .nbits = 13 },
-        .{ .code = 0x7fffd8, .nbits = 23 },
-        .{ .code = 0xfffffe2, .nbits = 28 },
-        .{ .code = 0xfffffe3, .nbits = 28 },
-        .{ .code = 0xfffffe4, .nbits = 28 },
-        .{ .code = 0xfffffe5, .nbits = 28 },
-        .{ .code = 0xfffffe6, .nbits = 28 },
-        .{ .code = 0xfffffe7, .nbits = 28 },
-        .{ .code = 0xfffffe8, .nbits = 28 },
-        .{ .code = 0xfffefa, .nbits = 24 },
-        .{ .code = 0x3ffffffc, .nbits = 30 },
-        .{ .code = 0xfffffe9, .nbits = 28 },
-        .{ .code = 0xfffffea, .nbits = 28 },
-        .{ .code = 0x3ffffffd, .nbits = 30 },
-        .{ .code = 0xfffffeb, .nbits = 28 },
-        .{ .code = 0xfffffec, .nbits = 28 },
-        .{ .code = 0xfffffed, .nbits = 28 },
-        .{ .code = 0xfffffee, .nbits = 28 },
-        .{ .code = 0xffffff0, .nbits = 28 },
-        .{ .code = 0xffffff1, .nbits = 28 },
-        .{ .code = 0xffffff2, .nbits = 28 },
-        .{ .code = 0x3ffffffe, .nbits = 30 },
-        .{ .code = 0xffffff3, .nbits = 28 },
-        .{ .code = 0xffffff4, .nbits = 28 },
-        .{ .code = 0xffffff5, .nbits = 28 },
-        .{ .code = 0xffffff6, .nbits = 28 },
-        .{ .code = 0xffffff7, .nbits = 28 },
-        .{ .code = 0xffffff8, .nbits = 28 },
-        .{ .code = 0xffffff9, .nbits = 28 },
-        .{ .code = 0xffffffa, .nbits = 28 },
-        .{ .code = 0xffffffb, .nbits = 28 },
-        .{ .code = 0x14, .nbits = 6 },
-        .{ .code = 0x3f8, .nbits = 10 },
-        .{ .code = 0x3f9, .nbits = 10 },
-        .{ .code = 0xffa, .nbits = 12 },
-        .{ .code = 0x1ff9, .nbits = 13 },
-        .{ .code = 0x15, .nbits = 6 },
-        .{ .code = 0xf8, .nbits = 8 },
-        .{ .code = 0x7fa, .nbits = 11 },
-        .{ .code = 0x3fa, .nbits = 10 },
-        .{ .code = 0x3fb, .nbits = 10 },
-        .{ .code = 0xf9, .nbits = 8 },
-        .{ .code = 0x7fb, .nbits = 11 },
-        .{ .code = 0xfa, .nbits = 8 },
-        .{ .code = 0x16, .nbits = 6 },
-        .{ .code = 0x17, .nbits = 6 },
-        .{ .code = 0x18, .nbits = 6 },
-        .{ .code = 0x0, .nbits = 5 },
-        .{ .code = 0x1, .nbits = 5 },
-        .{ .code = 0x2, .nbits = 5 },
-        .{ .code = 0x19, .nbits = 6 },
-        .{ .code = 0x1a, .nbits = 6 },
-        .{ .code = 0x1b, .nbits = 6 },
-        .{ .code = 0x1c, .nbits = 6 },
-        .{ .code = 0x1d, .nbits = 6 },
-        .{ .code = 0x1e, .nbits = 6 },
-        .{ .code = 0x1f, .nbits = 6 },
-        .{ .code = 0x5c, .nbits = 7 },
-        .{ .code = 0xfb, .nbits = 8 },
-        .{ .code = 0x7ffc, .nbits = 15 },
-        .{ .code = 0x20, .nbits = 6 },
-        .{ .code = 0xffb, .nbits = 12 },
-        .{ .code = 0x3fc, .nbits = 10 },
-        .{ .code = 0x1ffa, .nbits = 13 },
-        .{ .code = 0x21, .nbits = 6 },
-        .{ .code = 0x5d, .nbits = 7 },
-        .{ .code = 0x5e, .nbits = 7 },
-        .{ .code = 0x5f, .nbits = 7 },
-        .{ .code = 0x60, .nbits = 7 },
-        .{ .code = 0x61, .nbits = 7 },
-        .{ .code = 0x62, .nbits = 7 },
-        .{ .code = 0x63, .nbits = 7 },
-        .{ .code = 0x64, .nbits = 7 },
-        .{ .code = 0x65, .nbits = 7 },
-        .{ .code = 0x66, .nbits = 7 },
-        .{ .code = 0x67, .nbits = 7 },
-        .{ .code = 0x68, .nbits = 7 },
-        .{ .code = 0x69, .nbits = 7 },
-        .{ .code = 0x6a, .nbits = 7 },
-        .{ .code = 0x6b, .nbits = 7 },
-        .{ .code = 0x6c, .nbits = 7 },
-        .{ .code = 0x6d, .nbits = 7 },
-        .{ .code = 0x6e, .nbits = 7 },
-        .{ .code = 0x6f, .nbits = 7 },
-        .{ .code = 0x70, .nbits = 7 },
-        .{ .code = 0x71, .nbits = 7 },
-        .{ .code = 0x72, .nbits = 7 },
-        .{ .code = 0xfc, .nbits = 8 },
-        .{ .code = 0x73, .nbits = 7 },
-        .{ .code = 0xfd, .nbits = 8 },
-        .{ .code = 0x1ffb, .nbits = 13 },
-        .{ .code = 0x7fff0, .nbits = 19 },
-        .{ .code = 0x1ffc, .nbits = 13 },
-        .{ .code = 0x3ffc, .nbits = 14 },
-        .{ .code = 0x22, .nbits = 6 },
-        .{ .code = 0x7ffd, .nbits = 15 },
-        .{ .code = 0x3, .nbits = 5 },
-        .{ .code = 0x23, .nbits = 6 },
-        .{ .code = 0x4, .nbits = 5 },
-        .{ .code = 0x24, .nbits = 6 },
-        .{ .code = 0x5, .nbits = 5 },
-        .{ .code = 0x25, .nbits = 6 },
-        .{ .code = 0x26, .nbits = 6 },
-        .{ .code = 0x27, .nbits = 6 },
-        .{ .code = 0x6, .nbits = 5 },
-        .{ .code = 0x74, .nbits = 7 },
-        .{ .code = 0x75, .nbits = 7 },
-        .{ .code = 0x28, .nbits = 6 },
-        .{ .code = 0x29, .nbits = 6 },
-        .{ .code = 0x2a, .nbits = 6 },
-        .{ .code = 0x7, .nbits = 5 },
-        .{ .code = 0x2b, .nbits = 6 },
-        .{ .code = 0x76, .nbits = 7 },
-        .{ .code = 0x2c, .nbits = 6 },
-        .{ .code = 0x8, .nbits = 5 },
-        .{ .code = 0x9, .nbits = 5 },
-        .{ .code = 0x2d, .nbits = 6 },
-        .{ .code = 0x77, .nbits = 7 },
-        .{ .code = 0x78, .nbits = 7 },
-        .{ .code = 0x79, .nbits = 7 },
-        .{ .code = 0x7a, .nbits = 7 },
-        .{ .code = 0x7b, .nbits = 7 },
-        .{ .code = 0x7ffe, .nbits = 15 },
-        .{ .code = 0x7fc, .nbits = 11 },
-        .{ .code = 0x3ffd, .nbits = 14 },
-        .{ .code = 0x1ffd, .nbits = 13 },
-        .{ .code = 0xffffffc, .nbits = 28 },
-        .{ .code = 0xfffe6, .nbits = 20 },
-        .{ .code = 0x3fffd2, .nbits = 22 },
-        .{ .code = 0xfffe7, .nbits = 20 },
-        .{ .code = 0xfffe8, .nbits = 20 },
-        .{ .code = 0x3fffd3, .nbits = 22 },
-        .{ .code = 0x3fffd4, .nbits = 22 },
-        .{ .code = 0x3fffd5, .nbits = 22 },
-        .{ .code = 0x7fffd9, .nbits = 23 },
-        .{ .code = 0x3fffd6, .nbits = 22 },
-        .{ .code = 0x7fffda, .nbits = 23 },
-        .{ .code = 0x7fffdb, .nbits = 23 },
-        .{ .code = 0x7fffdc, .nbits = 23 },
-        .{ .code = 0x7fffdd, .nbits = 23 },
-        .{ .code = 0x7fffde, .nbits = 23 },
-        .{ .code = 0xffffeb, .nbits = 24 },
-        .{ .code = 0x7fffdf, .nbits = 23 },
-        .{ .code = 0xffffec, .nbits = 24 },
-        .{ .code = 0xffffed, .nbits = 24 },
-        .{ .code = 0x3fffd7, .nbits = 22 },
-        .{ .code = 0x7fffe0, .nbits = 23 },
-        .{ .code = 0xffffee, .nbits = 24 },
-        .{ .code = 0x7fffe1, .nbits = 23 },
-        .{ .code = 0x7fffe2, .nbits = 23 },
-        .{ .code = 0x7fffe3, .nbits = 23 },
-        .{ .code = 0x7fffe4, .nbits = 23 },
-        .{ .code = 0x1fffdc, .nbits = 21 },
-        .{ .code = 0x3fffd8, .nbits = 22 },
-        .{ .code = 0x7fffe5, .nbits = 23 },
-        .{ .code = 0x3fffd9, .nbits = 22 },
-        .{ .code = 0x7fffe6, .nbits = 23 },
-        .{ .code = 0x7fffe7, .nbits = 23 },
-        .{ .code = 0xffffef, .nbits = 24 },
-        .{ .code = 0x3fffda, .nbits = 22 },
-        .{ .code = 0x1fffdd, .nbits = 21 },
-        .{ .code = 0xfffe9, .nbits = 20 },
-        .{ .code = 0x3fffdb, .nbits = 22 },
-        .{ .code = 0x3fffdc, .nbits = 22 },
-        .{ .code = 0x7fffe8, .nbits = 23 },
-        .{ .code = 0x7fffe9, .nbits = 23 },
-        .{ .code = 0x1fffde, .nbits = 21 },
-        .{ .code = 0x7fffea, .nbits = 23 },
-        .{ .code = 0x3fffdd, .nbits = 22 },
-        .{ .code = 0x3fffde, .nbits = 22 },
-        .{ .code = 0xfffff0, .nbits = 24 },
-        .{ .code = 0x1fffdf, .nbits = 21 },
-        .{ .code = 0x3fffdf, .nbits = 22 },
-        .{ .code = 0x7fffeb, .nbits = 23 },
-        .{ .code = 0x7fffec, .nbits = 23 },
-        .{ .code = 0x1fffe0, .nbits = 21 },
-        .{ .code = 0x1fffe1, .nbits = 21 },
-        .{ .code = 0x3fffe0, .nbits = 22 },
-        .{ .code = 0x1fffe2, .nbits = 21 },
-        .{ .code = 0x7fffed, .nbits = 23 },
-        .{ .code = 0x3fffe1, .nbits = 22 },
-        .{ .code = 0x7fffee, .nbits = 23 },
-        .{ .code = 0x7fffef, .nbits = 23 },
-        .{ .code = 0xfffea, .nbits = 20 },
-        .{ .code = 0x3fffe2, .nbits = 22 },
-        .{ .code = 0x3fffe3, .nbits = 22 },
-        .{ .code = 0x3fffe4, .nbits = 22 },
-        .{ .code = 0x7ffff0, .nbits = 23 },
-        .{ .code = 0x3fffe5, .nbits = 22 },
-        .{ .code = 0x3fffe6, .nbits = 22 },
-        .{ .code = 0x7ffff1, .nbits = 23 },
-        .{ .code = 0x3ffffe0, .nbits = 26 },
-        .{ .code = 0x3ffffe1, .nbits = 26 },
-        .{ .code = 0xfffeb, .nbits = 20 },
-        .{ .code = 0x7fff1, .nbits = 19 },
-        .{ .code = 0x3fffe7, .nbits = 22 },
-        .{ .code = 0x7ffff2, .nbits = 23 },
-        .{ .code = 0x3fffe8, .nbits = 22 },
-        .{ .code = 0x1ffffec, .nbits = 25 },
-        .{ .code = 0x3ffffe2, .nbits = 26 },
-        .{ .code = 0x3ffffe3, .nbits = 26 },
-        .{ .code = 0x3ffffe4, .nbits = 26 },
-        .{ .code = 0x7ffffde, .nbits = 27 },
-        .{ .code = 0x7ffffdf, .nbits = 27 },
-        .{ .code = 0x3ffffe5, .nbits = 26 },
-        .{ .code = 0xfffff1, .nbits = 24 },
-        .{ .code = 0x1ffffed, .nbits = 25 },
-        .{ .code = 0x7fff2, .nbits = 19 },
-        .{ .code = 0x1fffe3, .nbits = 21 },
-        .{ .code = 0x3ffffe6, .nbits = 26 },
-        .{ .code = 0x7ffffe0, .nbits = 27 },
-        .{ .code = 0x7ffffe1, .nbits = 27 },
-        .{ .code = 0x3ffffe7, .nbits = 26 },
-        .{ .code = 0x7ffffe2, .nbits = 27 },
-        .{ .code = 0xfffff2, .nbits = 24 },
-        .{ .code = 0x1fffe4, .nbits = 21 },
-        .{ .code = 0x1fffe5, .nbits = 21 },
-        .{ .code = 0x3ffffe8, .nbits = 26 },
-        .{ .code = 0x3ffffe9, .nbits = 26 },
-        .{ .code = 0xffffffd, .nbits = 28 },
-        .{ .code = 0x7ffffe3, .nbits = 27 },
-        .{ .code = 0x7ffffe4, .nbits = 27 },
-        .{ .code = 0x7ffffe5, .nbits = 27 },
-        .{ .code = 0xfffec, .nbits = 20 },
-        .{ .code = 0xfffff3, .nbits = 24 },
-        .{ .code = 0xfffed, .nbits = 20 },
-        .{ .code = 0x1fffe6, .nbits = 21 },
-        .{ .code = 0x3fffe9, .nbits = 22 },
-        .{ .code = 0x1fffe7, .nbits = 21 },
-        .{ .code = 0x1fffe8, .nbits = 21 },
-        .{ .code = 0x7ffff3, .nbits = 23 },
-        .{ .code = 0x3fffea, .nbits = 22 },
-        .{ .code = 0x3fffeb, .nbits = 22 },
-        .{ .code = 0x1ffffee, .nbits = 25 },
-        .{ .code = 0x1ffffef, .nbits = 25 },
-        .{ .code = 0xfffff4, .nbits = 24 },
-        .{ .code = 0xfffff5, .nbits = 24 },
-        .{ .code = 0x3ffffea, .nbits = 26 },
-        .{ .code = 0x7ffff4, .nbits = 23 },
-        .{ .code = 0x3ffffeb, .nbits = 26 },
-        .{ .code = 0x7ffffe6, .nbits = 27 },
-        .{ .code = 0x3ffffec, .nbits = 26 },
-        .{ .code = 0x3ffffed, .nbits = 26 },
-        .{ .code = 0x7ffffe7, .nbits = 27 },
-        .{ .code = 0x7ffffe8, .nbits = 27 },
-        .{ .code = 0x7ffffe9, .nbits = 27 },
-        .{ .code = 0x7ffffea, .nbits = 27 },
-        .{ .code = 0x7ffffeb, .nbits = 27 },
-        .{ .code = 0xffffffe, .nbits = 28 },
-        .{ .code = 0x7ffffec, .nbits = 27 },
-        .{ .code = 0x7ffffed, .nbits = 27 },
-        .{ .code = 0x7ffffee, .nbits = 27 },
-        .{ .code = 0x7ffffef, .nbits = 27 },
-        .{ .code = 0x7fffff0, .nbits = 27 },
-        .{ .code = 0x3ffffee, .nbits = 26 },
-        .{ .code = 0x3fffffff, .nbits = 30 },
+    pub const ParseError = qpack.Error || error{
+        /// RFC 9114 §4.1.2.
+        MalformedRequest,
+        /// `:path` does not fit `out`.
+        PathTooLong,
+        /// Another field that is needed does not fit `rs`.
+        FieldTooLong,
     };
+
+    /// Read a request header section. Returns `:path`, which is never empty,
+    /// and fills `rs`; `rs.method` stays empty if there is no `:method`.
+    pub fn parseRequest(section: []const u8, out: []u8, rs: *ReqState) ParseError![]const u8 {
+        var path: ?[]const u8 = null;
+        var scheme_seen = false;
+        var regular_seen = false;
+        var fields = try qpack.FieldIterator.init(section);
+        while (try fields.next()) |field| {
+            // One byte more than the longest pseudo-header name, ":authority".
+            var name_buf: [11]u8 = undefined;
+            const name = try field.name.decodePrefix(&name_buf);
+            if (!std.mem.startsWith(u8, name, ":")) {
+                regular_seen = true;
+                continue;
+            }
+            // Pseudo-header fields come first and only once (RFC 9114 §4.3).
+            if (regular_seen) return error.MalformedRequest;
+            if (std.mem.eql(u8, name, ":path")) {
+                if (path != null) return error.MalformedRequest;
+                path = try decodeValue(field.value, out, error.PathTooLong);
+            } else if (std.mem.eql(u8, name, ":method")) {
+                if (rs.method.len != 0) return error.MalformedRequest;
+                rs.method = try decodeValue(field.value, &rs.method_buf, error.FieldTooLong);
+            } else if (std.mem.eql(u8, name, ":authority")) {
+                if (rs.authority.len != 0) return error.MalformedRequest;
+                rs.authority = try decodeValue(field.value, &rs.authority_buf, error.FieldTooLong);
+            } else if (std.mem.eql(u8, name, ":scheme") and !scheme_seen) {
+                scheme_seen = true;
+            } else return error.MalformedRequest;
+        }
+        const found = path orelse return error.MalformedRequest;
+        if (found.len == 0) return error.MalformedRequest;
+        return found;
+    }
+
+    fn decodeValue(value: qpack.String, out: []u8, comptime too_long: ParseError) ParseError![]const u8 {
+        return value.decode(out) catch |err| switch (err) {
+            error.NoSpaceLeft => too_long,
+            error.QpackDecompressionFailed => |e| e,
+        };
+    }
 
     /// Decode an HPACK Huffman-encoded string into dst; returns bytes written or null on failure.
     pub fn hpackHuffmanDecode(src: []const u8, dst: []u8) ?usize {
-        var acc: u64 = 0;
-        var nbits: u8 = 0;
-        var out_len: usize = 0;
-        var i: usize = 0;
-        while (i < src.len) : (i += 1) {
-            acc = (acc << 8) | src[i];
-            nbits += 8;
-            while (nbits >= 5) {
-                var matched = false;
-                var s: usize = 0;
-                while (s < huff_table.len) : (s += 1) {
-                    const l = huff_table[s].nbits;
-                    if (l == 0 or l > nbits) continue;
-                    const l6: u6 = @intCast(l);
-                    const mask: u64 = (@as(u64, 1) << l6) - 1;
-                    const top = (acc >> (@as(u6, @intCast(nbits)) - l6)) & mask;
-                    if (top == huff_table[s].code) {
-                        // RFC 7541 §5.2 (QUAL-07): a decoded EOS symbol (the
-                        // 30-bit 0x3fffffff code) inside a string is a decoding
-                        // error. The previous `s == 256` guard was dead because
-                        // this table only has indices 0..255, so EOS (the last
-                        // entry) was wrongly emitted as a byte. Reject it.
-                        if (huff_table[s].nbits == 30 and huff_table[s].code == 0x3fffffff) return null;
-                        if (out_len >= dst.len) return null;
-                        dst[out_len] = @intCast(s);
-                        out_len += 1;
-                        nbits -= l;
-                        const keep_mask: u64 = if (nbits == 0) 0 else ((@as(u64, 1) << @as(u6, @intCast(nbits))) - 1);
-                        acc &= keep_mask;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) break;
-            }
-        }
-        if (nbits > 7) return null;
-        if (nbits > 0) {
-            const rem_mask: u64 = (@as(u64, 1) << @as(u6, @intCast(nbits))) - 1;
-            const rem = acc & rem_mask;
-            if (rem != rem_mask) return null;
-        }
-        return out_len;
+        const decoded = qpack.huffman.decode(src, dst) catch return null;
+        return decoded.len;
     }
 
     /// Encode a string using HPACK Huffman table, returning owned bytes.
     pub fn hpackHuffmanEncode(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
-        var bit_acc: u128 = 0;
-        var bit_len: u32 = 0;
-        var buf = std.array_list.Managed(u8).init(alloc);
-        defer buf.deinit();
-        for (s) |ch| {
-            const code = huff_table[ch].code;
-            const n = huff_table[ch].nbits;
-            bit_acc = (bit_acc << n) | code;
-            bit_len += n;
-            while (bit_len >= 8) {
-                const shift: u32 = bit_len - 8;
-                const byte: u8 = @intCast((bit_acc >> shift) & 0xff);
-                try buf.append(byte);
-                bit_len -= 8;
-                bit_acc &= (@as(u128, 1) << shift) - 1;
-            }
-        }
-        if (bit_len != 0) {
-            const pad: u32 = 8 - (bit_len % 8);
-            bit_acc = (bit_acc << pad) | ((@as(u128, 1) << pad) - 1);
-            bit_len += pad;
-            while (bit_len >= 8) {
-                const shift2: u32 = bit_len - 8;
-                const byte2: u8 = @intCast((bit_acc >> shift2) & 0xff);
-                try buf.append(byte2);
-                bit_len -= 8;
-                bit_acc &= (@as(u128, 1) << shift2) - 1;
-            }
-        }
-        return try buf.toOwnedSlice();
+        const out = try alloc.alloc(u8, qpack.huffman.encodedLen(s));
+        errdefer alloc.free(out);
+        return try qpack.huffman.encode(s, out);
     }
 };

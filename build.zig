@@ -814,6 +814,12 @@ pub fn build(b: *std.Build) void {
     // QNS endpoint binary for interop docker image
     // Minimal HTTP/3 shim module (kept separate from QUIC core)
     const h3_varint_mod = mkModule(b, "src/h3/varint.zig");
+    const h3_frame_mod = mkModule(b, "src/h3/frame.zig");
+    h3_frame_mod.addImport("h3_varint", h3_varint_mod);
+    const h3_huffman_mod = mkModule(b, "src/h3/huffman.zig");
+    const h3_qpack_mod = mkModule(b, "src/h3/qpack.zig");
+    h3_qpack_mod.addImport("h3_varint", h3_varint_mod);
+    h3_qpack_mod.addImport("h3_huffman", h3_huffman_mod);
     // Export for dependents as named imports. Use a single module per source
     // root and reuse it for both the public module table and internal
     // wiring; creating parallel private `mkModule` copies of the same file
@@ -823,10 +829,15 @@ pub fn build(b: *std.Build) void {
     h3_mod.addImport("quic_api", quic_api_mod);
     h3_mod.addImport("quic_conn", quic_conn_mod);
     h3_mod.addImport("h3_varint", h3_varint_mod);
+    h3_mod.addImport("h3_frame", h3_frame_mod);
+    h3_mod.addImport("h3_qpack", h3_qpack_mod);
+    h3_mod.addImport("quic_logger", quic_logger_mod);
     const h3_server_mod = h3_mod;
     const h3_client_mod = b.addModule("h3_client", .{ .root_source_file = b.path("src/h3/client.zig") });
     h3_client_mod.addImport("quic_api", quic_api_mod);
     h3_client_mod.addImport("h3_varint", h3_varint_mod);
+    h3_client_mod.addImport("h3_frame", h3_frame_mod);
+    h3_client_mod.addImport("h3_qpack", h3_qpack_mod);
     quic_mod.addImport("h3_server", h3_server_mod);
     quic_mod.addImport("h3_client", h3_client_mod);
 
@@ -3193,6 +3204,36 @@ pub fn build(b: *std.Build) void {
     const run_reassembly = b.addRunArtifact(reassembly_tests);
     b.step("test-stream-reassembly", "Verify that a stream holds each received byte once, in proportionate memory").dependOn(&run_reassembly.step);
     if (filter == null) test_step.dependOn(&run_reassembly.step);
+
+    const h3_robustness_tests = addTst(b, testlog_mod, compat_mod, "tests/test_h3_robustness.zig", target, optimize);
+    h3_robustness_tests.root_module.addImport("quic_api", quic_api_mod);
+    h3_robustness_tests.root_module.addImport("quic_config", quic_config_mod);
+    h3_robustness_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    h3_robustness_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    h3_robustness_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    h3_robustness_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    h3_robustness_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    h3_robustness_tests.root_module.addImport("quic_logger", quic_logger_mod);
+    h3_robustness_tests.root_module.addImport("h3_varint", h3_varint_mod);
+    h3_robustness_tests.root_module.addImport("h3_frame", h3_frame_mod);
+    h3_robustness_tests.root_module.addImport("h3_huffman", h3_huffman_mod);
+    h3_robustness_tests.root_module.addImport("h3_qpack", h3_qpack_mod);
+    h3_robustness_tests.root_module.addImport("h3_server", h3_server_mod);
+    h3_robustness_tests.root_module.addImport("h3_client", h3_client_mod);
+    h3_robustness_tests.root_module.addImport("test_certs", test_certs_mod);
+    h3_robustness_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_h3_robustness = b.addRunArtifact(h3_robustness_tests);
+    b.step("test-h3-robustness", "Verify HTTP/3 decoding and its limits against hostile peers").dependOn(&run_h3_robustness.step);
+    if (filter == null) test_step.dependOn(&run_h3_robustness.step);
+
+    const qns_endpoint_tests = addTst(b, testlog_mod, compat_mod, "cmd/qns-endpoint.zig", target, optimize);
+    qns_endpoint_tests.root_module.addImport("quic_api", quic_api_mod);
+    qns_endpoint_tests.root_module.addImport("h3_server", h3_server_mod);
+    qns_endpoint_tests.root_module.addImport("h3_client", h3_client_mod);
+    qns_endpoint_tests.root_module.addImport("tls_quic_logger", tls_quic_logger_mod);
+    const run_qns_endpoint = b.addRunArtifact(qns_endpoint_tests);
+    b.step("test-qns-endpoint", "Verify that the interop server handles hostile request paths").dependOn(&run_qns_endpoint.step);
+    if (filter == null) test_step.dependOn(&run_qns_endpoint.step);
 
     const handshake_order_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order.zig", target, optimize);
     handshake_order_tests.root_module.addImport("quic_api", quic_api_mod);
