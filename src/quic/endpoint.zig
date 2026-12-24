@@ -698,32 +698,38 @@ const max_expired_timers_per_call = 64;
 /// The connections that expired timers point to. Such a pointer may be stale,
 /// so it is only compared until `isLive` confirms it.
 const TimerConns = struct {
-    /// Sorted, each once.
-    addresses: [max_expired_timers_per_call]usize = undefined,
-    live: [max_expired_timers_per_call]bool = @splat(false),
-    len: usize = 0,
+    /// Sorted, each once. In the caller's buffer: an array in here would be
+    /// cleared in every poll, while `Endpoint.mu` is held.
+    addresses: []const usize,
+    live: std.StaticBitSet(max_expired_timers_per_call) = .initEmpty(),
 
-    fn init(timers: []const Timer) TimerConns {
-        var self: TimerConns = .{};
-        var all: [max_expired_timers_per_call]usize = undefined;
+    fn init(buf: *[max_expired_timers_per_call]usize, timers: []const Timer) TimerConns {
         var n: usize = 0;
         for (timers) |t| if (t.conn) |c| {
-            all[n] = @intFromPtr(c);
+            buf[n] = @intFromPtr(c);
             n += 1;
         };
-        std.mem.sortUnstable(usize, all[0..n], {}, std.sort.asc(usize));
-        for (all[0..n]) |address| {
-            if (self.len > 0 and self.addresses[self.len - 1] == address) continue;
-            self.addresses[self.len] = address;
-            self.len += 1;
+        std.mem.sortUnstable(usize, buf[0..n], {}, std.sort.asc(usize));
+        var len: usize = 0;
+        for (buf[0..n]) |address| {
+            if (len > 0 and buf[len - 1] == address) continue;
+            buf[len] = address;
+            len += 1;
         }
-        return self;
+        return .{ .addresses = buf[0..len] };
     }
 
     fn find(self: *const TimerConns, c: *const conn_mod.Connection) ?usize {
-        return std.sort.binarySearch(usize, self.addresses[0..self.len], @intFromPtr(c), struct {
-            fn order(address: usize, item: usize) std.math.Order {
-                return std.math.order(address, item);
+        if (self.addresses.len == 0) return null;
+        const address = @intFromPtr(c);
+        // Most connections are outside of the range. One comparison answers
+        // that, and with a single address it is the whole search.
+        const first = self.addresses[0];
+        const last = self.addresses[self.addresses.len - 1];
+        if (address -% first > last - first) return null;
+        return std.sort.binarySearch(usize, self.addresses, address, struct {
+            fn order(wanted: usize, item: usize) std.math.Order {
+                return std.math.order(wanted, item);
             }
         }.order);
     }
@@ -731,13 +737,13 @@ const TimerConns = struct {
     /// Record that `c` exists. True if it is in the set and was not marked yet.
     fn mark(self: *TimerConns, c: *const conn_mod.Connection) bool {
         const i = self.find(c) orelse return false;
-        if (self.live[i]) return false;
-        self.live[i] = true;
+        if (self.live.isSet(i)) return false;
+        self.live.set(i);
         return true;
     }
 
     fn isLive(self: *const TimerConns, c: *const conn_mod.Connection) bool {
-        return self.live[self.find(c) orelse return false];
+        return self.live.isSet(self.find(c) orelse return false);
     }
 };
 
@@ -3375,9 +3381,9 @@ pub const Endpoint = struct {
     /// timers too, so a search for each timer would let them slow down all
     /// workers. Caller holds mu.
     fn markLive(self: *Endpoint, set: *TimerConns) void {
-        if (set.len == 0) return;
+        if (set.addresses.len == 0) return;
         self.timer_conn_searches += 1;
-        var missing = set.len;
+        var missing = set.addresses.len;
         var it = self.conns.valueIterator();
         while (it.next()) |c| {
             missing -= @intFromBool(set.mark(c.*));
@@ -3440,7 +3446,8 @@ pub const Endpoint = struct {
         // Dead connections produce a no-op; live ones still PTO-expire.
         // The result holds until the end of this function: a connection is
         // freed only by destroyConnections, which takes mu.
-        var conns = TimerConns.init(expired_buf[0..expired_count]);
+        var conn_buf: [max_expired_timers_per_call]usize = undefined;
+        var conns = TimerConns.init(&conn_buf, expired_buf[0..expired_count]);
         self.markLive(&conns);
         //
         // #165 + #183 closure: collect paced sends into a sendBatch buffer
