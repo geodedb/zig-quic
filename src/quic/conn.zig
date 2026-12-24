@@ -2625,6 +2625,7 @@ pub const Connection = struct {
     pub const canSendCrypto = methods_crypto.canSendCrypto;
     pub const handshakeProbeBlocked = methods_crypto.handshakeProbeBlocked;
     pub const handshakePtoDeadlineNs = methods_crypto.handshakePtoDeadlineNs;
+    pub const handshakePtoDeadlineLazy = methods_crypto.handshakePtoDeadlineLazy;
     pub const noteCryptoSent = methods_crypto.noteCryptoSent;
     pub const adoptFlight = methods_crypto.adoptFlight;
     pub const unsentCrypto = methods_crypto.unsentCrypto;

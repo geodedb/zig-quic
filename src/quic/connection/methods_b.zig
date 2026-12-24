@@ -1536,7 +1536,10 @@ pub fn bind(comptime Connection: type) type {
         /// As ptoDelayMs, but the Initial and Handshake spaces may also need a
         /// probe with nothing in flight. Caller holds endpoint_rx_serial_mu.
         fn handshakeDelayMs(self: *Connection, space: recovery.PacketNumberSpace) ?u32 {
-            return deadlineDelayMs(self.handshakePtoDeadlineNs(space, nowNs()) orelse return null);
+            // One value for the start of the wait and for the delay.
+            var now_ns: ?u64 = null;
+            const deadline = self.handshakePtoDeadlineLazy(space, &now_ns) orelse return null;
+            return if (now_ns) |now| delayMsFrom(now, deadline) else deadlineDelayMs(deadline);
         }
 
         /// Arm the timers that `self` needs now. Caller holds Connection.mu.
@@ -1557,10 +1560,6 @@ pub fn bind(comptime Connection: type) type {
                 self.computeAndMaybeArmPtoHandshake(ep);
             }
             self.computeAndMaybeArmPto(ep);
-        }
-
-        fn nowNs() u64 {
-            return @intCast(@max(0, compat.nanoTimestamp()));
         }
 
         /// Loss deadlines take priority over PTO (RFC 9002 A.8). Called with
@@ -1623,7 +1622,10 @@ pub fn bind(comptime Connection: type) type {
         }
 
         fn deadlineDelayMs(deadline: u64) u32 {
-            const now: u64 = @intCast(@max(0, compat.nanoTimestamp()));
+            return delayMsFrom(@intCast(@max(0, compat.nanoTimestamp())), deadline);
+        }
+
+        fn delayMsFrom(now: u64, deadline: u64) u32 {
             const ms = std.time.ns_per_ms;
             const target = deadline / ms + @as(u64, @intFromBool(deadline % ms != 0));
             return @intCast(std.math.clamp(target -| (now / ms), 1, std.math.maxInt(u32)));

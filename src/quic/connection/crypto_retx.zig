@@ -18,6 +18,7 @@
 //! flights to `deinit`.
 
 const std = @import("std");
+const compat = @import("compat");
 const frame = @import("quic_frame");
 const ks = @import("quic_tls");
 const logger = @import("quic_logger");
@@ -448,6 +449,14 @@ pub fn bind(comptime Connection: type) type {
         /// When the PTO of the Initial or Handshake space expires. Caller holds
         /// endpoint_rx_serial_mu.
         pub fn handshakePtoDeadlineNs(self: *Connection, space: Space, now_ns: u64) ?u64 {
+            var now: ?u64 = now_ns;
+            return handshakePtoDeadlineLazy(self, space, &now);
+        }
+
+        /// As above. If `now_ns` is null, the clock is read when a space begins
+        /// to need a probe and the value is left there. Most calls find no
+        /// deadline and do not need the time.
+        pub fn handshakePtoDeadlineLazy(self: *Connection, space: Space, now_ns: *?u64) ?u64 {
             // RFC 9002 §6.2.2.1: no timer while the server may not send. The
             // next datagram from the client arms it again.
             if (handshakeProbeBlocked(self)) return null;
@@ -460,7 +469,10 @@ pub fn bind(comptime Connection: type) type {
                 since.* = 0;
                 return null;
             }
-            if (since.* == 0) since.* = now_ns;
+            if (since.* == 0) {
+                if (now_ns.* == null) now_ns.* = @intCast(@max(0, compat.nanoTimestamp()));
+                since.* = now_ns.*.?;
+            }
             return since.* +| self.rec.rtt.computePtoNsWithBackoff(self.rec.pto_count, self.rec.timer_granularity_ns);
         }
 

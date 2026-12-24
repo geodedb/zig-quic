@@ -538,6 +538,40 @@ test "PTO arming skips spaces with no ack-eliciting packet in flight" {
     try std.testing.expectEqual(@as(usize, 0), ep.timers.items.len);
 }
 
+test "a client that waits for the server arms one full PTO from now" {
+    var gpa = std.heap.page_allocator;
+    const cfg = api.QuicConfig{ .alpn = &[_][]const u8{"h3"} };
+    const ep = try api.endpointInit(&gpa, "127.0.0.1:0", &cfg);
+    defer api.endpointDeinit(ep);
+
+    var conn: conn_mod.Connection = undefined;
+    conn.init(&gpa, .Client, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
+    defer conn.deinit();
+
+    // Nothing is in flight, but a probe may have to follow (RFC 9002 §6.2.2.1).
+    conn.pn_initial_tx = 1;
+    const pto_ns = conn.rec.rtt.computePtoNsWithBackoff(0, conn.rec.timer_granularity_ns);
+    const before: u64 = @intCast(compat.nanoTimestamp());
+    conn.computeAndMaybeArmPtoInitial(ep);
+    conn.computeAndMaybeArmPtoHandshake(ep);
+    const after: u64 = @intCast(compat.nanoTimestamp());
+
+    try std.testing.expect(conn.pto_initial_active);
+    try std.testing.expect(!conn.pto_handshake_active);
+    try std.testing.expectEqual(@as(usize, 1), ep.timers.items.len);
+    const ms = std.time.ns_per_ms;
+    const fires_ms: u64 = @intCast(ep.timers.items[0].deadline_ms);
+    try std.testing.expect(fires_ms >= (before + pto_ns) / ms);
+    try std.testing.expect(fires_ms <= (after + pto_ns) / ms + 2);
+    try std.testing.expect(!conn.handshakePtoDue(.Initial, after));
+
+    // The wait keeps its start: a new look does not postpone the probe.
+    const deadline = conn.handshakePtoDeadlineNs(.Initial, after).?;
+    try std.testing.expect(deadline >= before + pto_ns and deadline <= after + pto_ns);
+    try std.testing.expectEqual(deadline, conn.handshakePtoDeadlineNs(.Initial, after + pto_ns).?);
+    try std.testing.expect(conn.handshakePtoDue(.Initial, deadline));
+}
+
 test "closed connection notification prunes only closed connections" {
     var gpa = std.heap.page_allocator;
     const cfg = api.QuicConfig{ .alpn = &[_][]const u8{"h3"} };
