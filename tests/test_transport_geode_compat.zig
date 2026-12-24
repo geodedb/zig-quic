@@ -485,6 +485,7 @@ test "transport geode compat: waitForAccepted returns null on timeout" {
     const start = milliTimestamp();
     const result = qt.waitForAccepted(50);
     const elapsed = milliTimestamp() - start;
+    errdefer std.debug.print("waitForAccepted(50) returned after {d} ms\n", .{elapsed});
 
     try testing.expect(result == null);
     // Should block for roughly the timeout period (plus/minus 30ms for scheduling).

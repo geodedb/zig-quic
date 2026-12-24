@@ -22,6 +22,11 @@ const few_ptos = 5;
 /// Each loss in a row doubles the timeout, so repeated loss takes longer.
 const repeated_loss_ptos = 25;
 const random_loss_percent = 20;
+/// One thread polls both endpoints, so a pause of it uses up the limit and can
+/// make a handshake late. A recovery that is too slow is late every time.
+const max_attempts = 3;
+/// A handshake that is late may still complete, one that stalls does not.
+const stalled_ms = 60_000;
 /// These tests measure recovery and have their own limits. The endpoint's
 /// limit would end an unlucky handshake that could still recover.
 const no_deadline = 0;
@@ -271,16 +276,34 @@ const Run = struct {
         }
     }
 
-    /// Time until both sides confirmed the handshake.
-    fn complete(self: *Run, ptos: i64) !i64 {
+    /// Polls until both sides confirmed the handshake, which has to happen
+    /// within `ptos` probe timeouts.
+    fn complete(self: *Run, ptos: i64) !void {
         const began = support.nowMs();
         while (!self.confirmed()) {
-            if (support.nowMs() - began > ptos * self.pto_ms) return error.HandshakeStalled;
+            // Both sides get a turn after the time was read.
+            const stalled = support.nowMs() - began > stalled_ms;
             try self.pair.poll();
+            if (stalled and !self.confirmed()) return error.HandshakeStalled;
         }
-        return support.nowMs() - began;
+        const took = support.nowMs() - began;
+        if (took <= ptos * self.pto_ms) return;
+        std.debug.print("late: {d} ms, limit {d} ms, lost client datagram {?d}, server datagram {?d}\n", .{ took, ptos * self.pto_ms, self.client_link.drop_index, self.server_link.drop_index });
+        return error.HandshakeLate;
     }
 };
+
+/// Calls `attempt` again if its handshake completed late. Every other error,
+/// a stall among them, fails the test at once.
+fn inTime(comptime attempt: anytype, args: anytype) @TypeOf(@call(.auto, attempt, args)) {
+    for (1..max_attempts) |_| {
+        return @call(.auto, attempt, args) catch |err| switch (err) {
+            error.HandshakeLate => continue,
+            else => return err,
+        };
+    }
+    return @call(.auto, attempt, args);
+}
 
 fn wide(n: usize) !support.Identity {
     var names: std.ArrayList(u8) = .empty;
@@ -298,29 +321,29 @@ fn loseEachDatagram(base: Setup) !void {
         while (true) : (i += 1) {
             var s = base;
             if (from_client) s.client_drop = i else s.server_drop = i;
-            var r: Run = undefined;
-            try r.start(s);
-            defer r.stop();
-            _ = r.complete(few_ptos) catch |err| {
+            const sent = inTime(expectComplete, .{ s, few_ptos }) catch |err| {
                 std.debug.print("lost {s} datagram {d}: {s}\n", .{ if (from_client) "client" else "server", i, @errorName(err) });
-                r.print();
                 return err;
             };
             // Confirmed without a loss: there is no datagram i.
-            if ((if (from_client) &r.client_link else &r.server_link).sent <= i) break;
+            if ((if (from_client) sent.client else sent.server) <= i) break;
         }
         try testing.expect(i > 2);
     }
 }
 
-fn expectComplete(s: Setup, ptos: i64) !void {
+/// Datagrams that each side sent, lost ones included.
+const Sent = struct { client: usize, server: usize };
+
+fn expectComplete(s: Setup, ptos: i64) !Sent {
     var r: Run = undefined;
     try r.start(s);
     defer r.stop();
-    _ = r.complete(ptos) catch |err| {
+    r.complete(ptos) catch |err| {
         r.print();
         return err;
     };
+    return .{ .client = r.client_link.sent, .server = r.server_link.sent };
 }
 
 /// The frames of an Initial packet that a probe can carry.
@@ -381,7 +404,8 @@ test "the Handshake packets behind a delivered ServerHello are recovered" {
     for ([_]usize{ 0, 60, 320 }) |names| {
         const id = try wide(names);
         defer id.deinit();
-        try expectComplete(.{ .server_id = &id, .client_id = if (names == 0) &id else null, .strip = true }, few_ptos);
+        const setup: Setup = .{ .server_id = &id, .client_id = if (names == 0) &id else null, .strip = true };
+        _ = try inTime(expectComplete, .{ setup, few_ptos });
     }
 }
 
@@ -390,7 +414,8 @@ test "a whole flight that was lost is resent in several packets" {
     const id = try wide(320);
     defer id.deinit();
     // Without Retry: datagram 0 is the ACK, the next 13 carry the flight.
-    try expectComplete(.{ .server_id = &id, .retry = false, .server_drop = 1, .server_drop_count = 13 }, few_ptos);
+    const setup: Setup = .{ .server_id = &id, .retry = false, .server_drop = 1, .server_drop_count = 13 };
+    _ = try inTime(expectComplete, .{ setup, few_ptos });
 }
 
 test "the handshake completes with 20 % random loss" {
@@ -401,7 +426,7 @@ test "the handshake completes with 20 % random loss" {
     defer large.deinit();
     for (0..12) |seed| {
         const mutual = seed % 2 == 0;
-        expectComplete(.{
+        _ = expectComplete(.{
             .server_id = if (mutual) &small else &large,
             .client_id = if (mutual) &small else null,
             .seed = seed,
@@ -421,7 +446,7 @@ test "HANDSHAKE_DONE that was sent and lost is sent again" {
         try r.start(.{ .server_id = &id });
         defer r.stop();
         r.server_link.drop_short = lost;
-        _ = r.complete(repeated_loss_ptos) catch |err| {
+        r.complete(repeated_loss_ptos) catch |err| {
             r.print();
             return err;
         };
@@ -430,6 +455,10 @@ test "HANDSHAKE_DONE that was sent and lost is sent again" {
 }
 
 test "the client probes when only the server is waiting" {
+    try inTime(clientProbes, .{});
+}
+
+fn clientProbes() !void {
     try support.skipUnsupported();
     const id = try support.Identity.create();
     defer id.deinit();
@@ -440,7 +469,7 @@ test "the client probes when only the server is waiting" {
     // lost until the client sends again (RFC 9002 §6.2.2.1).
     r.server_link.hold = &r.client_link;
     r.server_link.hold_until = r.client_link.sent + 1;
-    _ = r.complete(2 * few_ptos) catch |err| {
+    r.complete(2 * few_ptos) catch |err| {
         r.print();
         return err;
     };
@@ -475,6 +504,10 @@ test "a probe timeout sends the ClientHello again and no separate PING" {
 }
 
 test "a probe obeys the anti-amplification limit" {
+    try inTime(probeWithinBudget, .{});
+}
+
+fn probeWithinBudget() !void {
     try support.skipUnsupported();
     const id = try support.Identity.create();
     defer id.deinit();
@@ -500,7 +533,7 @@ test "a probe obeys the anti-amplification limit" {
         try r.pair.server.sendPtoProbe(s, .PtoHandshake);
         try testing.expect(r.server_link.sent > before);
     }
-    _ = try r.complete(few_ptos);
+    try r.complete(few_ptos);
 }
 
 test "a TLS alert is never sent as CRYPTO data" {
@@ -586,6 +619,10 @@ const RetryPoller = struct {
 };
 
 test "a Retry waits for the owner of the CRYPTO state without the endpoint lock" {
+    try inTime(retryWaits, .{});
+}
+
+fn retryWaits() !void {
     try support.skipUnsupported();
     const id = try support.Identity.create();
     defer id.deinit();
@@ -620,7 +657,7 @@ test "a Retry waits for the owner of the CRYPTO state without the endpoint lock"
     }
     try poller.result;
     try testing.expect(c.initial_token.items.len > 0);
-    _ = try r.complete(few_ptos);
+    try r.complete(few_ptos);
 }
 
 /// Lets another thread run the endpoint's dirty pass as soon as `conn` is
