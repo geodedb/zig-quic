@@ -488,6 +488,10 @@ pub fn writeStream(conn: *Connection, stream_id: QuicStreamId, data: []const u8,
 /// After `error.WouldBlock`, wait with a time limit and read again: nothing wakes
 /// the caller when the last packet of a closed connection brings no data.
 /// `error.ConnectionClosed` is final.
+///
+/// A reset by the peer is reported like a normal end: 0 once the data received
+/// before it is read. A protocol that must detect a cut-off message has to
+/// check its length.
 pub fn readStream(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !usize {
     return conn.readStream(stream_id, buffer);
 }
@@ -498,7 +502,8 @@ pub fn readStream(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !usi
 /// whether the peer's FIN has been received, not whether we have sent ours.
 /// It is true once all data before the FIN has arrived, also if some of it has
 /// not been read yet: `readStream` returns 0 at the end. Other threads may poll
-/// or use the connection meanwhile.
+/// or use the connection meanwhile. It is also true after a reset by the peer;
+/// see `readStream`.
 pub fn isStreamFinished(conn: *Connection, stream_id: QuicStreamId) bool {
     // One section for the whole answer: the stream can be retired at any time.
     const io = std.Io.Threaded.global_single_threaded.io();
