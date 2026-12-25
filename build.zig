@@ -3304,6 +3304,21 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-transport-params", "Verify that the peer's transport parameters limit what is sent").dependOn(&run_peer_tp.step);
     if (filter == null) test_step.dependOn(&run_peer_tp.step);
 
+    const datagram_delivery_tests = addTst(b, testlog_mod, compat_mod, "tests/test_datagram_delivery.zig", target, optimize);
+    datagram_delivery_tests.root_module.addImport("quic_api", quic_api_mod);
+    datagram_delivery_tests.root_module.addImport("quic_config", quic_config_mod);
+    datagram_delivery_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    datagram_delivery_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    datagram_delivery_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    datagram_delivery_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    datagram_delivery_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    datagram_delivery_tests.root_module.addImport("h3_server", h3_server_mod);
+    datagram_delivery_tests.root_module.addImport("test_certs", test_certs_mod);
+    datagram_delivery_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_datagram_delivery = b.addRunArtifact(datagram_delivery_tests);
+    b.step("test-datagram-delivery", "Verify that a received DATAGRAM is delivered once and not sent back").dependOn(&run_datagram_delivery.step);
+    if (filter == null) test_step.dependOn(&run_datagram_delivery.step);
+
     const stream_limit_tests = addTst(b, testlog_mod, compat_mod, "tests/test_peer_stream_limits.zig", target, optimize);
     stream_limit_tests.root_module.addImport("quic_api", quic_api_mod);
     stream_limit_tests.root_module.addImport("quic_config", quic_config_mod);

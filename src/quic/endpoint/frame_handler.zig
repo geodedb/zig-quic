@@ -20,7 +20,6 @@ const std = @import("std");
 const logger = @import("quic_logger");
 const conn_mod = @import("quic_conn");
 const frame = @import("frame");
-const packet = @import("packet");
 const cfg = @import("config");
 
 // PacketNumberSpace is defined in conn.zig via re-export from connection/types.zig
@@ -98,7 +97,7 @@ pub const FrameContext = struct {
     peer: conn_mod.SockAddr,
     /// Packet number space for this frame
     space: PacketNumberSpace,
-    /// Endpoint configuration (for DATAGRAM echo, etc.)
+    /// Endpoint configuration. No frame handler reads it now.
     cfg: *const cfg.QuicConfig,
     /// Endpoint reference for onPathValidated callback
     endpoint: ?*anyopaque = null,
@@ -241,7 +240,8 @@ pub fn handleStream(
 }
 
 /// Handle DATAGRAM frame (RFC 9221).
-/// Delivers unreliable datagram data and optionally echoes it back.
+/// Queues the data for the application. Only the application sends DATAGRAM
+/// frames; the peer gets nothing but the acknowledgement.
 ///
 /// RFC 9221 §4: "A DATAGRAM frame contains application data in an unreliable
 /// manner."
@@ -259,47 +259,6 @@ pub fn handleDatagram(
     ctx.conn.pushDatagram(d.data) catch |err| {
         logger.warn("pushDatagram failed: {s}", .{@errorName(err)});
     };
-
-    // Optional DATAGRAM echo response (test/debugging feature)
-    if (ctx.cfg.enable_datagram) {
-        // Every 1-RTT packet is sent under Connection.mu (SONNY-4379).
-        ctx.conn.lockForEndpoint();
-        defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        // The peer may send DATAGRAM frames and still not accept any.
-        const echo_fits = if (ctx.conn.checkDatagramSize(d.data.len)) |_| true else |_| false;
-        if (!echo_fits) return .{ .saw_ack_eliciting = true };
-        if (ctx.conn.app_tx_keys) |txk| {
-            var fb: std.ArrayList(u8) = .empty;
-            defer fb.deinit(ctx.allocator.*);
-            const w = @import("compat").arrayListWriter(&fb, ctx.allocator.*);
-            _ = (frame.Frame{ .datagram = .{ .data = d.data } }).write(w) catch 0;
-
-            const dcid_sh = if (ctx.conn.peer_initial_scid.len > 0)
-                ctx.conn.peer_initial_scid.bytes[0..ctx.conn.peer_initial_scid.len]
-            else
-                &[_]u8{};
-
-            const packet_storage = try ctx.conn.packet_pool.checkout();
-            defer ctx.conn.packet_pool.release(packet_storage);
-            const pkt_len = packet.encodeShortProtectedInto(
-                packet_storage,
-                dcid_sh,
-                ctx.conn.pn_app_tx,
-                ctx.conn.appPacketNumberLen(ctx.conn.pn_app_tx),
-                fb.items,
-                txk,
-                ctx.conn.tx_key_phase,
-            ) catch 0;
-
-            if (pkt_len != 0) {
-                const pkt = packet_storage[0..pkt_len];
-                _ = ctx.conn.sendDirect(ctx.send_fn, ctx.conn.peer, pkt) catch |err| {
-                    logger.warn("DATAGRAM echo send failed: {s}", .{@errorName(err)});
-                };
-                ctx.conn.onShortHeaderPacketSent(pkt.len, true);
-            }
-        }
-    }
 
     // RFC 9221 §5.2: "DATAGRAM frames are ack-eliciting" (they are not
     // retransmitted on loss, but they do elicit an acknowledgement).

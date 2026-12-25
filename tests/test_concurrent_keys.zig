@@ -42,7 +42,13 @@ const patience_ms = 60_000;
 /// machine, so without an update for so long the connection is stuck.
 const max_update_gap_ms = 20_000;
 const births = 3;
-const max_datagrams = 20;
+/// Between two datagrams of one side. Both sides send all the time, so that
+/// DATAGRAM packets are under way during every key update. The sanitizer makes
+/// everything slower; at the faster rate hardly any stream data gets out.
+const datagram_pause_us = if (sanitizer) 15_000 else 2_000;
+/// The stream writers use up max_in_flight, so datagrams may exceed it by
+/// this: about 16 of them.
+const datagram_reserve = 4 * 1024;
 
 fn nowMs() i64 {
     return @intCast(@divTrunc(compat.nanoTimestamp(), std.time.ns_per_ms));
@@ -300,13 +306,14 @@ const App = struct {
 
     fn datagramWriter(self: *App) void {
         const data: [200]u8 = @splat(0xa5);
-        // An endpoint with enable_datagram echoes each DATAGRAM frame
-        // (handleDatagram), so between two of them one datagram goes back and
-        // forth until a packet is lost. More would starve everything else.
-        while (!self.done.load(.acquire) and self.datagrams.load(.monotonic) < max_datagrams) {
+        while (!self.done.load(.acquire)) {
+            if (self.conn.rec.bytesInFlightSnapshot() >= max_in_flight + datagram_reserve) {
+                pause(200);
+                continue;
+            }
             if (api.sendDatagram(self.conn, &data)) |_| {
                 _ = self.datagrams.fetchAdd(1, .monotonic);
-                pause(20_000);
+                pause(datagram_pause_us);
             } else |_| pause(50);
         }
     }

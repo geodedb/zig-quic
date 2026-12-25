@@ -90,20 +90,9 @@ pub const H3Server = struct {
             if (ready.connection_closed) break;
             try own.advance(conn);
 
-            // QUIC-H3-002: Drain any queued datagrams (echo back to peer).
-            if (ready.has_datagram) {
-                var dgram_buf: [1500]u8 = undefined;
-                while (true) {
-                    const dgram_len = api.recvDatagram(conn, dgram_buf[0..]) catch break;
-                    if (dgram_len == 0) break;
-                    _ = api.sendDatagram(conn, dgram_buf[0..dgram_len]) catch |err| switch (err) {
-                        // DATAGRAM is unreliable: what the client does not
-                        // take is dropped and its requests go on.
-                        error.DatagramNotSupported, error.DatagramTooLarge => std.log.debug("datagram echo dropped: {s}", .{@errorName(err)}),
-                        else => return err,
-                    };
-                }
-            }
+            // QUIC-H3-002: This server has no use for datagrams. Drop them, so
+            // that they do not stay in the connection's queue.
+            if (ready.has_datagram) try dropDatagrams(conn);
             const got = readAny(conn, tmp[0..]) catch |err| switch (err) {
                 error.WouldBlock => null,
                 else => return err,
@@ -167,6 +156,17 @@ pub const H3Server = struct {
                     }
                 }
             }
+        }
+    }
+
+    fn dropDatagrams(conn: *api.QuicConnection) !void {
+        // What does not fit is cut off.
+        var buf: [1]u8 = undefined;
+        while (true) {
+            _ = api.recvDatagram(conn, &buf) catch |err| switch (err) {
+                error.WouldBlock => return,
+                else => return err,
+            };
         }
     }
 

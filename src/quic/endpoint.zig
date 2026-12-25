@@ -7,8 +7,12 @@
 //!
 //! **IMPORTANT**: This implementation uses the following threading model:
 //!
-//! 1. **I/O Thread**: A single thread should call `poll()` and process incoming packets.
-//!    This thread handles packet decryption, frame parsing, and state updates.
+//! 1. **I/O Threads**: One or more threads call `poll()`, on a client or a server
+//!    endpoint. They decrypt packets, parse frames and update state. Packets of
+//!    different connections are processed at the same time. Those of one
+//!    connection are decrypted one after the other, under the connection's
+//!    `endpoint_rx_serial_mu`, which is also held while their frames are
+//!    processed, except for 1-RTT packets with only STREAM, ACK and PADDING.
 //!
 //! 2. **Application Threads**: Multiple threads may safely call:
 //!    - `accept()` - Accept new incoming connections

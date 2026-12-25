@@ -1119,7 +1119,7 @@ test "SONNY-4379 no two server packets share a packet number while FINs race the
     // (RFC 9001 §5.3). The application thread sends STREAM data and FINs
     // under Connection.mu (closeStream, writeStream), but some packets the
     // receive path sends did not take it: answering a PATH_CHALLENGE, a
-    // DATA_BLOCKED, a late Handshake packet, a DATAGRAM echo. Each read
+    // DATA_BLOCKED, a late Handshake packet, the former DATAGRAM echo. Each read
     // pn_app_tx while a FIN was being sent with the same one: two packets,
     // one packet number, and the peer drops the second as a duplicate (a
     // geode server lost response pages and its client stalled). Here the
