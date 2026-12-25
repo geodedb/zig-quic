@@ -3386,19 +3386,18 @@ pub const Endpoint = struct {
 
         // Fire callbacks under mu only (already held by caller).
         //
-        // UAF guard: a Timer captures a raw `*Connection`. If the connection
-        // was freed between schedule and fire (e.g. client goes silent
-        // mid-handshake and the server tears down the Connection in a prior
-        // poll cycle), dereferencing `t.conn` would be a use-after-free.
-        // Validate the pointer against the live connection set (`conns`) and
-        // the retired-but-not-destroyed list (`retired`) before touching it.
-        // Dead connections produce a no-op; live ones still PTO-expire.
-        // The result holds until the end of this function: a connection is
-        // freed only by destroyConnections, which takes mu.
+        // A timer holds the address of its connection. destroyConnections
+        // removes the timers of a connection before it frees it. The check
+        // here guards against a use after free if a connection is ever freed
+        // in another way: a timer whose connection is in neither `conns` nor
+        // `retired` does nothing. It costs one walk over both for each call
+        // that has such timers, so for up to max_expired_timers_per_call of
+        // them, and ends early once it has found all their connections. The
+        // result holds until the end of this function, because `mu` is held.
         var conn_buf: [max_expired_timers_per_call]usize = undefined;
         var conns = TimerConns.init(&conn_buf, expired_buf[0..expired_count]);
         self.markLive(&conns);
-        //
+
         // #165 + #183 closure: collect paced sends into a sendBatch buffer
         // so a single `sendmmsg` syscall flushes up to UdpBatchCap packets at
         // once (Linux).
