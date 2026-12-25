@@ -1055,7 +1055,6 @@ test "an endpoint with a server certificate follows a Retry for a connection tha
     // one, which has to ignore it.
     for ([_]*Connection{ accepted, pair.conn }) |c| try injectRetry(both, c.peer, &(.{0x77} ** 8));
     try injectRetry(both, accepted.peer, accepted.our_scid.bytes[0..accepted.our_scid.len]);
-    try testing.expectEqual(@as(usize, 0), both.retry_conn_searches);
     for ([_]*Connection{ accepted, pair.conn }) |c| {
         try testing.expectEqual(@as(u32, 0), c.retry_packets_observed);
         try testing.expect(!c.retry_received);
@@ -1067,7 +1066,50 @@ test "an endpoint with a server certificate follows a Retry for a connection tha
     try completeHandshake(&pair);
     try testing.expect(pair.conn.retry_received);
     try testing.expect(!accepted.retry_received);
-    try testing.expectEqual(@as(usize, 0), both.retry_conn_searches);
+}
+
+test "a Retry for a connection ID that is not in the table reaches no connection" {
+    try support.skipUnsupported();
+    const cfg = support.cfg.QuicConfig{ .alpn = &support.alpn };
+    var ep = try Endpoint.init(a, "127.0.0.1:0", &cfg);
+    defer ep.deinit();
+    ep.test_capture_enabled = true;
+    defer ep.captureClear();
+    const c = try ep.connectClient("127.0.0.1:9");
+    const id = c.our_scid.bytes[0..c.our_scid.len];
+    try injectRetry(&ep, c.peer, &(.{0x77} ** 8));
+    try testing.expectEqual(@as(u32, 0), c.retry_packets_observed);
+    try injectRetry(&ep, c.peer, id);
+    try testing.expectEqual(@as(u32, 1), c.retry_packets_observed);
+
+    // Only a search through the table could find the connection now, by the
+    // entry for the server's connection ID.
+    var entries = ep.conns.iterator();
+    const key = while (entries.next()) |entry| {
+        if (entry.key_ptr.dcid_hash == std.hash.Wyhash.hash(0, id)) break entry.key_ptr.*;
+    } else return error.NoEntry;
+    try testing.expect(ep.conns.remove(key));
+    try injectRetry(&ep, c.peer, id);
+    try testing.expectEqual(@as(u32, 1), c.retry_packets_observed);
+}
+
+test "a Handshake packet without a connection ID reaches only a connection that chose none" {
+    try support.skipUnsupported();
+    const cfg = support.cfg.QuicConfig{ .alpn = &support.alpn };
+    var ep = try Endpoint.init(a, "127.0.0.1:0", &cfg);
+    defer ep.deinit();
+    ep.test_capture_enabled = true;
+    defer ep.captureClear();
+    const c = try ep.connectClient("127.0.0.1:9");
+    c.hs_rx_keys = .{ .key = .{1} ** 16, .iv = .{2} ** 12, .hp = .{3} ** 16 };
+    // Version 1, both connection IDs empty, 40 bytes that do not authenticate.
+    const bytes = [_]u8{ 0xe0, 0, 0, 0, 1, 0, 0, 40 } ++ [_]u8{0x5a} ** 40;
+    ep.testInject(c.peer, &bytes);
+    try testing.expectEqual(@as(u64, 0), c.aead_rx_invalid_count);
+
+    try @import("quic_endpoint").testing_hooks.replaceInitialCid(&ep, c, "");
+    ep.testInject(c.peer, &bytes);
+    try testing.expectEqual(@as(u64, 1), c.aead_rx_invalid_count);
 }
 
 test "a first packet with a frame that is not allowed creates no connection" {

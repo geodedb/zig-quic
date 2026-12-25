@@ -866,8 +866,6 @@ pub const Endpoint = struct {
     undelivered_due: std.atomic.Value(bool) = .init(false),
     // How often expired timers searched the connection table. (protected by mu)
     timer_conn_searches: usize = 0,
-    // How often a Retry searched the connection table. (protected by mu)
-    retry_conn_searches: usize = 0,
     // How often a destroy searched the whole route cache. (protected by mu)
     route_cache_searches: usize = 0,
 
@@ -1581,20 +1579,8 @@ pub const Endpoint = struct {
 
             const ph = hashSockaddr(&norm_peer.storage, norm_peer.len);
             const key = Key{ .peer_hash = ph, .dcid_hash = hashBytes(header.dcid) };
-            var conn_opt: ?*conn_mod.Connection = null;
-            if (self.conns.getPtr(key)) |entry| {
-                conn_opt = entry.*;
-            } else if (header.dcid.len == 0) {
-                var iter = self.conns.iterator();
-                while (iter.next()) |entry| {
-                    if (entry.key_ptr.peer_hash == ph) {
-                        conn_opt = entry.value_ptr.*;
-                        break;
-                    }
-                }
-            }
-
-            const c = conn_opt orelse return;
+            // An empty ID has an entry too, if the connection chose it.
+            const c = self.conns.get(key) orelse return;
             if (!c.acquireEndpointRxRef()) return;
             break :blk c;
         };
@@ -2816,36 +2802,15 @@ pub const Endpoint = struct {
     }
 
     /// The client connection whose Initial packets carried `retry_dcid` as
-    /// source connection ID. A connection that this endpoint accepted never
-    /// matches: only servers send Retry (RFC 9000 §17.2.5). Caller holds `mu`.
+    /// source connection ID: connectClient registers each under it. A connection
+    /// that this endpoint accepted never matches: only servers send Retry
+    /// (RFC 9000 §17.2.5). Caller holds `mu`.
     fn findRetryConnection(self: *Endpoint, peer: conn_mod.SockAddr, retry_dcid: []const u8) ?*conn_mod.Connection {
-        const matches = struct {
-            fn matches(candidate: *const conn_mod.Connection, dcid: []const u8) bool {
-                return candidate.role == .Client and
-                    std.mem.eql(u8, candidate.our_scid.bytes[0..candidate.our_scid.len], dcid);
-            }
-        }.matches;
-        // Client connections are keyed by peer+our_scid when created, so
-        // normal Retry routing is one hash lookup even during very large
-        // fan-out.
-        const ph = hashSockaddr(&peer.storage, peer.len);
-        if (retry_dcid.len > 0) {
-            if (self.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(retry_dcid) })) |candidate| {
-                if (matches(candidate, retry_dcid)) return candidate;
-            }
-        }
-        // A server may have opened connections too, but connectClient registers
-        // each under its ID. Anybody can send a Retry with an unknown ID, so
-        // that must not search the connections of all clients.
-        if (self.role == .Server) return null;
-        // Fallback to same-peer candidates if an older or test-only path failed
-        // to register the client's SCID key.
-        self.retry_conn_searches += 1;
-        var it = self.conns.iterator();
-        while (it.next()) |e| {
-            if (e.key_ptr.peer_hash == ph and matches(e.value_ptr.*, retry_dcid)) return e.value_ptr.*;
-        }
-        return null;
+        const key = Key{ .peer_hash = hashSockaddr(&peer.storage, peer.len), .dcid_hash = hashBytes(retry_dcid) };
+        const c = self.conns.get(key) orelse return null;
+        // The entry can also be that of the server's connection ID.
+        const own = std.mem.eql(u8, c.our_scid.bytes[0..c.our_scid.len], retry_dcid);
+        return if (c.role == .Client and own) c else null;
     }
 
     /// Restart the handshake with the server's token. Caller holds

@@ -1250,12 +1250,11 @@ fn sendInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: anytype, versi
 /// the Handshake packet protection keys."
 ///
 /// This function:
-/// 1. Looks up existing connection by peer + DCID
-/// 2. Decrypts using Handshake keys (hs_rx_keys)
-/// 3. Processes CRYPTO frames to advance TLS state machine
-/// 4. Processes ACK frames to cancel PTO timers
-/// 5. Validates client address (server-side only)
-/// 6. Sends CRYPTO and ACK responses
+/// 1. Decrypts using Handshake keys (hs_rx_keys)
+/// 2. Processes CRYPTO frames to advance TLS state machine
+/// 3. Processes ACK frames to cancel PTO timers
+/// 4. Validates client address (server-side only)
+/// 5. Sends CRYPTO and ACK responses
 ///
 /// Parameters:
 /// - ctx: RxContext with endpoint state, allocator, send_fn
@@ -1264,10 +1263,10 @@ fn sendInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: anytype, versi
 /// - version: QUIC version
 /// - ecn_bits: Optional ECN bits from IP header
 /// - send_fn: Function to send UDP datagrams
+/// - conn: The connection, which the endpoint has looked up and referenced
 ///
 /// RFC 9000 §8.1: "Successfully processing any message encrypted with Handshake
 /// keys confirms that the peer successfully processed an Initial packet."
-pub const processHandshake = incoming_b.processHandshake;
 pub const processHandshakeResolved = incoming_b.processHandshakeResolved;
 pub const HandshakeHeader = incoming_b.HandshakeHeader;
 pub const parseHandshakeHeader = incoming_b.parseHandshakeHeader;
