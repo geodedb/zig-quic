@@ -259,3 +259,19 @@ test "a connection ID that is in use is not given to another connection" {
     var buf: [8]Cid = undefined;
     for (activeIds(c, &buf)) |id| try testing.expectEqual(c, client.find(c.peer, &id));
 }
+
+test "a short header needs 21 bytes to be looked up" {
+    try support.skipUnsupported();
+    var client = Client{};
+    try client.start();
+    defer client.stop();
+    const c = try client.connect(1);
+    // The endpoint remembers the connection in its route cache right after the
+    // lookup, before it reads anything else of the packet.
+    var bytes = [_]u8{0x40} ++ [_]u8{0x5a} ** 20;
+    @memcpy(bytes[1..9], c.our_scid.bytes[0..8]);
+    client.ep.testInject(c.peer, bytes[0..20]);
+    try testing.expect(!c.in_route_cache.load(.acquire));
+    client.ep.testInject(c.peer, bytes[0..21]);
+    try testing.expect(c.in_route_cache.load(.acquire));
+}
