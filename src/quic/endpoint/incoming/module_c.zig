@@ -89,6 +89,7 @@ pub fn processShortHeader(
 ) void {
     if (!@import("builtin").is_test) @compileError("tests only: use processShortHeaderResolved with a reference");
     const lookup_result = lookup.findConnectionByDcid(
+        ctx.local_cids,
         ctx.conns,
         peer,
         bytes,

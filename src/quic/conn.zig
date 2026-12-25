@@ -39,6 +39,7 @@ pub const AckRange = frame.AckRange;
 pub const AckError = @import("connection/methods_b.zig").AckError;
 pub const ackErrorCloseCode = @import("connection/methods_b.zig").ackErrorCloseCode;
 pub const PmtudState = pmtud_mod.PmtudState;
+pub const LocalCidIndex = @import("connection/local_cid_index.zig").LocalCidIndex(Connection);
 
 /// PATH_CHALLENGE frames for one path: one per PTO within the time limit of
 /// three PTOs (RFC 9000 §8.2.4).
@@ -1123,6 +1124,9 @@ pub const Connection = struct {
     /// Active locally issued Connection IDs currently valid for use by peer (sequence space starts at 0).
     /// Index 0 corresponds to the original Source Connection ID (our_scid) used in Initial.
     local_cids: [8]LocalCid = [_]LocalCid{.{}} ** 8,
+    /// Where the endpoint finds this connection by its `local_cids`, while they
+    /// are registered there. Protected by `mu`, as they are.
+    local_cid_index: ?*LocalCidIndex = null,
     /// Peer-advertised destination Connection IDs received via NEW_CONNECTION_ID.
     peer_cids: [8]PeerCid = [_]PeerCid{.{}} ** 8,
     /// Number of entries in local_cids that are considered active (<= active_connection_id_limit, <= local_cids.len).
@@ -1585,6 +1589,7 @@ pub const Connection = struct {
         self.app_echo_sent = false;
         // Initialize connection ID management
         self.local_cids = [_]LocalCid{.{}} ** 8;
+        self.local_cid_index = null;
         self.peer_cids = [_]PeerCid{.{}} ** 8;
         self.active_local_cids = 1;
         self.active_peer_cid_sequence = null;
@@ -1709,6 +1714,9 @@ pub const Connection = struct {
     pub fn deinit(self: *Connection) void {
         if (self.deinit_called) return;
         self.deinit_called = true;
+        // The endpoint has done this already, unless it failed to set the
+        // connection up. An entry must not outlive its connection.
+        self.unregisterLocalCids();
         // Not earlier: until here a closed connection holds its memory.
         self.releaseUnvalidatedSlot();
         self.releaseOpenSlot();
@@ -2175,7 +2183,10 @@ pub const Connection = struct {
     /// Peers can later retire sequence 0 and switch to CIDs we advertise with
     /// NEW_CONNECTION_ID. Keeping sequence 0 in the same inventory as later
     /// local CIDs lets lookup and lifecycle code reason over one active set.
+    ///
+    /// Call it before `registerLocalCids`.
     pub fn installInitialLocalCid(self: *Connection) void {
+        std.debug.assert(self.local_cid_index == null);
         self.local_cids[0] = .{};
         self.local_cids[0].in_use = true;
         self.local_cids[0].sequence = 0;
@@ -2189,6 +2200,33 @@ pub const Connection = struct {
         self.active_local_cids = @max(self.active_local_cids, 1);
         self.next_cid_sequence = @max(self.next_cid_sequence, 1);
         self.issued_cids = @max(self.issued_cids, 1);
+    }
+
+    /// Let `index` lead to this connection by each of its connection IDs, those
+    /// that it issues later included. On failure none of them is registered.
+    /// Caller holds `mu`, or nobody else has the connection yet.
+    pub fn registerLocalCids(self: *Connection, index: *LocalCidIndex) !void {
+        std.debug.assert(self.local_cid_index == null);
+        for (&self.local_cids, 0..) |*local, i| {
+            if (!local.in_use) continue;
+            index.add(local.cid.bytes[0..local.cid.len], self) catch |err| {
+                for (self.local_cids[0..i]) |*added| {
+                    if (added.in_use) index.remove(added.cid.bytes[0..added.cid.len], self);
+                }
+                return err;
+            };
+        }
+        self.local_cid_index = index;
+    }
+
+    /// Undo `registerLocalCids`. IDs that are issued from now on are not
+    /// registered either. Repeatable; caller as there.
+    pub fn unregisterLocalCids(self: *Connection) void {
+        const index = self.local_cid_index orelse return;
+        self.local_cid_index = null;
+        for (&self.local_cids) |*local| {
+            if (local.in_use) index.remove(local.cid.bytes[0..local.cid.len], self);
+        }
     }
 
     /// Return the DCID length if a short-header packet targets any active local

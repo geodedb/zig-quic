@@ -283,8 +283,7 @@ test "icmp ptb spoof-check: only applies when DCID matches known connection" {
     // Seed minimal 1-RTT TX keys and DCID for short header
     c.app_tx_keys = .{ .key = .{0} ** 16, .iv = .{0} ** 12, .hp = .{0} ** 16 };
     c.peer_finished_verified = true;
-    c.our_scid.len = 4;
-    std.mem.copyForwards(u8, c.our_scid.bytes[0..4], "DCID");
+    try endpoint_mod.testing_hooks.replaceInitialCid(&ep, c, "DCID");
     // Set peer_initial_scid so DCID is included in short header packets
     c.peer_initial_scid.len = 4;
     std.mem.copyForwards(u8, c.peer_initial_scid.bytes[0..4], "PEER");
@@ -312,8 +311,7 @@ test "icmp ptb spoof corner: quoted header too short is ignored" {
     var ep = try endpoint_mod.Endpoint.init(alloc, "127.0.0.1:0", &cfg);
     defer ep.deinit();
     var c = try ep.connectClient("127.0.0.1:9");
-    c.our_scid.len = 4;
-    std.mem.copyForwards(u8, c.our_scid.bytes[0..4], "DCID");
+    try endpoint_mod.testing_hooks.replaceInitialCid(&ep, c, "DCID");
     // Set peer_initial_scid so DCID is included in short header packets
     c.peer_initial_scid.len = 4;
     std.mem.copyForwards(u8, c.peer_initial_scid.bytes[0..4], "PEER");
@@ -394,8 +392,7 @@ test "icmp ptb ipv6 minimal quote length required" {
     var ep = try endpoint_mod.Endpoint.init(alloc, "127.0.0.1:0", &cfg);
     defer ep.deinit();
     var c = try ep.connectClient("127.0.0.1:9");
-    c.our_scid.len = 4;
-    std.mem.copyForwards(u8, c.our_scid.bytes[0..4], "V6ID");
+    try endpoint_mod.testing_hooks.replaceInitialCid(&ep, c, "V6ID");
     // Set peer_initial_scid so DCID is included in short header packets
     c.peer_initial_scid.len = 4;
     std.mem.copyForwards(u8, c.peer_initial_scid.bytes[0..4], "PEER");
@@ -414,8 +411,7 @@ test "icmp ptb ipv6 EH offset scan: accept DCID match beyond base header" {
     var ep = try endpoint_mod.Endpoint.init(alloc, "127.0.0.1:0", &cfg);
     defer ep.deinit();
     var c = try ep.connectClient("127.0.0.1:9");
-    c.our_scid.len = 4;
-    std.mem.copyForwards(u8, c.our_scid.bytes[0..4], "V6EH");
+    try endpoint_mod.testing_hooks.replaceInitialCid(&ep, c, "V6EH");
     // Set peer_initial_scid so DCID is included in short header packets
     c.peer_initial_scid.len = 4;
     std.mem.copyForwards(u8, c.peer_initial_scid.bytes[0..4], "PEER");

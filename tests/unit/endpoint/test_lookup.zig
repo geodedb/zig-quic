@@ -335,10 +335,17 @@ fn createMockConnection(
     c.issued_cids = 1;
     c.next_cid_sequence = 1;
     c.pending_new_cid = std.bit_set.IntegerBitSet(8).initEmpty();
+    c.local_cid_index = null;
     c.installInitialLocalCid();
     c.app_rx_keys = if (has_app_rx) dummy_keys else null;
     c.app_tx_keys = if (has_app_tx) dummy_keys else null;
     return c;
+}
+
+/// Put a mock connection at `peer` into the index, by all of its IDs.
+fn register(cids: *conn_mod.LocalCidIndex, connection: *conn_mod.Connection, peer: conn_mod.SockAddr) !void {
+    connection.peer = peer;
+    try connection.registerLocalCids(cids);
 }
 
 /// Hash helper for tests
@@ -411,6 +418,8 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Phase 1 match with peer_hash 
     // Create connection table
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
 
     // Insert connection with matching peer_hash + DCID
     const peer = makeTestAddr(1234);
@@ -420,6 +429,7 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Phase 1 match with peer_hash 
         .dcid_hash = hashBytes(&dcid),
     };
     try conns.put(key, connection);
+    try register(&cids, connection, peer);
 
     // Create packet with matching DCID
     const pkt_buf = try makeShortHeaderPacket(allocator, &dcid);
@@ -429,7 +439,7 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Phase 1 match with peer_hash 
     path_change_state = .{};
 
     // Lookup should find connection via Phase 1
-    const result = lookup.findConnectionByDcid(&conns, peer, pkt_buf, mockPathChangedFn);
+    const result = lookup.findConnectionByDcid(&cids, &conns, peer, pkt_buf, mockPathChangedFn);
 
     try testing.expect(result.conn != null);
     try testing.expectEqual(connection, result.conn.?);
@@ -455,6 +465,8 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Server prioritization (both k
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
 
     const peer = makeTestAddr(5678);
     const peer_h = hashSockaddr(&peer.storage, peer.len);
@@ -462,7 +474,9 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Server prioritization (both k
     const key1 = endpoint_types.Key{ .peer_hash = peer_h, .dcid_hash = hashBytes(&dcid1) };
     const key2 = endpoint_types.Key{ .peer_hash = peer_h, .dcid_hash = hashBytes(&dcid2) };
     try conns.put(key1, conn1);
+    try register(&cids, conn1, peer);
     try conns.put(key2, conn2);
+    try register(&cids, conn2, peer);
 
     // Create packet that matches dcid2 (conn2 with both keys)
     const pkt_buf = try makeShortHeaderPacket(allocator, &dcid2);
@@ -470,7 +484,7 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Server prioritization (both k
 
     path_change_state = .{};
 
-    const result = lookup.findConnectionByDcid(&conns, peer, pkt_buf, mockPathChangedFn);
+    const result = lookup.findConnectionByDcid(&cids, &conns, peer, pkt_buf, mockPathChangedFn);
 
     try testing.expect(result.conn != null);
     try testing.expectEqual(conn2, result.conn.?); // Should select conn2 (has both keys)
@@ -487,6 +501,8 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Phase 2 NAT rebinding fallbac
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
 
     // Insert connection with DIFFERENT peer_hash than we'll query with
     const original_peer = makeTestAddr(1111);
@@ -496,6 +512,7 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Phase 2 NAT rebinding fallbac
         .dcid_hash = hashBytes(&dcid),
     };
     try conns.put(key, connection);
+    try register(&cids, connection, original_peer);
 
     // Query with DIFFERENT peer address (simulates NAT rebinding)
     const new_peer = makeTestAddr(9999);
@@ -505,7 +522,7 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Phase 2 NAT rebinding fallbac
     path_change_state = .{};
 
     // Lookup should trigger Phase 2 NAT rebinding fallback
-    const result = lookup.findConnectionByDcid(&conns, new_peer, pkt_buf, mockPathChangedFn);
+    const result = lookup.findConnectionByDcid(&cids, &conns, new_peer, pkt_buf, mockPathChangedFn);
 
     try testing.expect(result.conn != null);
     try testing.expectEqual(connection, result.conn.?);
@@ -521,6 +538,8 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: No match returns null" {
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
 
     // Empty connection table
     const peer = makeTestAddr(1234);
@@ -530,7 +549,7 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: No match returns null" {
 
     path_change_state = .{};
 
-    const result = lookup.findConnectionByDcid(&conns, peer, pkt_buf, mockPathChangedFn);
+    const result = lookup.findConnectionByDcid(&cids, &conns, peer, pkt_buf, mockPathChangedFn);
 
     try testing.expect(result.conn == null);
     try testing.expectEqual(@as(usize, 0), result.dcid_len);
@@ -548,6 +567,8 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Zero-length DCID matches exac
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
 
     const peer = makeTestAddr(1234);
     const peer_h = hashSockaddr(&peer.storage, peer.len);
@@ -556,13 +577,14 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Zero-length DCID matches exac
         .dcid_hash = hashBytes(&[_]u8{}),
     };
     try conns.put(key, connection);
+    try register(&cids, connection, peer);
 
     const pkt_buf = try makeShortHeaderPacket(allocator, &[_]u8{});
     defer allocator.free(pkt_buf);
 
     path_change_state = .{};
 
-    const result = lookup.findConnectionByDcid(&conns, peer, pkt_buf, mockPathChangedFn);
+    const result = lookup.findConnectionByDcid(&cids, &conns, peer, pkt_buf, mockPathChangedFn);
 
     try testing.expect(result.conn != null);
     try testing.expectEqual(connection, result.conn.?);
@@ -578,6 +600,8 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Zero-length DCID does not NAT
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
 
     const original_peer = makeTestAddr(1234);
     const original_peer_h = hashSockaddr(&original_peer.storage, original_peer.len);
@@ -586,6 +610,7 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Zero-length DCID does not NAT
         .dcid_hash = hashBytes(&[_]u8{}),
     };
     try conns.put(key, connection);
+    try register(&cids, connection, original_peer);
 
     const rebound_peer = makeTestAddr(4321);
     const pkt_buf = try makeShortHeaderPacket(allocator, &[_]u8{});
@@ -593,7 +618,7 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Zero-length DCID does not NAT
 
     path_change_state = .{};
 
-    const result = lookup.findConnectionByDcid(&conns, rebound_peer, pkt_buf, mockPathChangedFn);
+    const result = lookup.findConnectionByDcid(&cids, &conns, rebound_peer, pkt_buf, mockPathChangedFn);
 
     try testing.expect(result.conn == null);
     try testing.expectEqual(@as(usize, 0), result.dcid_len);
@@ -620,6 +645,8 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: matches advertised local CID"
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
 
     const peer = makeTestAddr(1234);
     const peer_h = hashSockaddr(&peer.storage, peer.len);
@@ -628,13 +655,14 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: matches advertised local CID"
         .dcid_hash = hashBytes(&initial_dcid),
     };
     try conns.put(key, connection);
+    try register(&cids, connection, peer);
 
     const pkt_buf = try makeShortHeaderPacket(allocator, &issued_dcid);
     defer allocator.free(pkt_buf);
 
     path_change_state = .{};
 
-    const result = lookup.findConnectionByDcid(&conns, peer, pkt_buf, mockPathChangedFn);
+    const result = lookup.findConnectionByDcid(&cids, &conns, peer, pkt_buf, mockPathChangedFn);
 
     try testing.expect(result.conn != null);
     try testing.expectEqual(connection, result.conn.?);
@@ -657,6 +685,8 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Longer DCID wins tie-break" {
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
 
     const peer = makeTestAddr(1234);
     const peer_h = hashSockaddr(&peer.storage, peer.len);
@@ -671,7 +701,9 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Longer DCID wins tie-break" {
     };
 
     try conns.put(key_short, conn_short);
+    try register(&cids, conn_short, peer);
     try conns.put(key_long, conn_long);
+    try register(&cids, conn_long, peer);
 
     // Create packet with long DCID prefix (matches both, but long should win)
     const pkt_buf = try makeShortHeaderPacket(allocator, &dcid_long);
@@ -679,7 +711,7 @@ test "Phase 4b.5 Session 3 - findConnectionByDcid: Longer DCID wins tie-break" {
 
     path_change_state = .{};
 
-    const result = lookup.findConnectionByDcid(&conns, peer, pkt_buf, mockPathChangedFn);
+    const result = lookup.findConnectionByDcid(&cids, &conns, peer, pkt_buf, mockPathChangedFn);
 
     try testing.expect(result.conn != null);
     try testing.expectEqual(conn_long, result.conn.?); // Longer DCID wins

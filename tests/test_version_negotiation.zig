@@ -79,6 +79,8 @@ test "endpoint compatible VN switches version and sends a fresh Initial probe" {
     var allocator = std.testing.allocator;
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
     var accepted: std.ArrayList(*conn_mod.Connection) = .empty;
     defer accepted.deinit(allocator);
 
@@ -105,6 +107,7 @@ test "endpoint compatible VN switches version and sends a fresh Initial probe" {
     var ctx = incoming.RxContext{
         .allocator = &allocator,
         .conns = &conns,
+        .local_cids = &cids,
         .accepted = &accepted,
         .cfg = &cfg,
         .send_fn = sendFn,
@@ -128,6 +131,8 @@ test "endpoint VN rejects downgrade and disabled compatible VN" {
     var allocator = std.testing.allocator;
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(allocator);
+    defer cids.deinit();
     var accepted: std.ArrayList(*conn_mod.Connection) = .empty;
     defer accepted.deinit(allocator);
 
@@ -153,6 +158,7 @@ test "endpoint VN rejects downgrade and disabled compatible VN" {
     var ctx = incoming.RxContext{
         .allocator = &allocator,
         .conns = &conns,
+        .local_cids = &cids,
         .accepted = &accepted,
         .cfg = &cfg,
         .send_fn = sendFn,
@@ -224,6 +230,7 @@ test "compatible VN retries with selected version and completes full handshake" 
     var ctx = incoming.RxContext{
         .allocator = &alloc,
         .conns = &ep_client.conns,
+        .local_cids = &ep_client.local_cids,
         .accepted = &ep_client.accepted,
         .cfg = &cli_cfg,
         .send_fn = sendFn,

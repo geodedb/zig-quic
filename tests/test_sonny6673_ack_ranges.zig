@@ -76,12 +76,15 @@ test "SONNY-6673 an ACK with a gap received on the 1-RTT path keeps the gap's ST
     var alloc = testing.allocator;
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(testing.allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(testing.allocator);
+    defer cids.deinit();
     var accepted: std.ArrayList(*conn_mod.Connection) = .empty;
     defer accepted.deinit(testing.allocator);
     var test_cfg = cfg.QuicConfig{ .alpn = &[_][]const u8{"test"} };
     var ctx: incoming.RxContext = .{
         .allocator = &alloc,
         .conns = &conns,
+        .local_cids = &cids,
         .accepted = &accepted,
         .cfg = &test_cfg,
         .send_fn = noSend,

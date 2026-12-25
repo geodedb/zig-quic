@@ -1932,6 +1932,8 @@ pub fn build(b: *std.Build) void {
         test_endpoint_lookup.root_module.addImport("quic_packet", quic_packet_legacy_mod);
         const run_test_endpoint_lookup = b.addRunArtifact(test_endpoint_lookup);
         test_step.dependOn(&run_test_endpoint_lookup.step);
+        const endpoint_lookup_step = b.step("test-endpoint-lookup", "Unit tests of the lookup of a connection by its connection ID");
+        endpoint_lookup_step.dependOn(&run_test_endpoint_lookup.step);
 
         const test_endpoint_lifecycle = addTst(b, testlog_mod, compat_mod, "tests/unit/endpoint/test_lifecycle.zig", target, optimize);
         test_endpoint_lifecycle.root_module.addImport("lifecycle", endpoint_lifecycle_mod);
@@ -1990,6 +1992,7 @@ pub fn build(b: *std.Build) void {
         test_incoming_session3.root_module.addImport("packet", quic_packet_legacy_mod);
         const run_test_incoming_session3 = b.addRunArtifact(test_incoming_session3);
         test_step.dependOn(&run_test_incoming_session3.step);
+        endpoint_lookup_step.dependOn(&run_test_incoming_session3.step);
 
         const test_endpoint_handshake_integration = addTst(b, testlog_mod, compat_mod, "tests/unit/endpoint/test_handshake_integration.zig", target, optimize);
         test_endpoint_handshake_integration.root_module.addImport("quic_endpoint_handshake_integration", endpoint_handshake_integration_mod);
@@ -3331,6 +3334,18 @@ pub fn build(b: *std.Build) void {
     const run_migration = b.addRunArtifact(migration_tests);
     b.step("test-authenticated-migration", "Verify that a connection moves only to an address that sent an authenticated packet").dependOn(&run_migration.step);
     if (filter == null) test_step.dependOn(&run_migration.step);
+
+    const cid_index_tests = addTst(b, testlog_mod, compat_mod, "tests/test_connection_id_index.zig", target, optimize);
+    cid_index_tests.root_module.addImport("quic_api", quic_api_mod);
+    cid_index_tests.root_module.addImport("quic_config", quic_config_mod);
+    cid_index_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    cid_index_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    cid_index_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    cid_index_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    cid_index_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_cid_index = b.addRunArtifact(cid_index_tests);
+    b.step("test-connection-id-index", "Verify that a connection is found by every connection ID that it issued, and by no other").dependOn(&run_cid_index.step);
+    if (filter == null) test_step.dependOn(&run_cid_index.step);
 
     const insecure_gate_tests = addTst(b, testlog_mod, compat_mod, "tests/test_insecure_testing_gate.zig", target, optimize);
     insecure_gate_tests.root_module.addImport("quic_api", quic_api_mod);

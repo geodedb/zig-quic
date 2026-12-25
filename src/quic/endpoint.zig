@@ -688,6 +688,11 @@ const max_undelivered_frees_per_poll_cycle: usize = 64;
 /// then, but this one can only be read, and its memory must come back.
 const undelivered_timeout_ms: u64 = 30_000;
 
+/// The shortest packet with a short header that can be read: the first byte, an
+/// empty connection ID, and the sample for header protection, which starts 4
+/// bytes after the ID and has 16 (RFC 9001 §5.4.2).
+const min_short_header_len: usize = 1 + 4 + 16;
+
 /// A PING frame (RFC 9000 §19.2).
 const ping_frame: u8 = 0x01;
 
@@ -759,6 +764,7 @@ pub const Endpoint = struct {
     //              leaf lock: it is released before timer callbacks run)
     //       mu -> {closed_conn_mu, pto_dirty_mu, pending_hs_send_mu,
     //              short-header route-cache slot mu}   (leaf locks)
+    //       connection.mu -> local_cids.mu   (leaf lock, also taken under mu)
     //       connection.endpoint_rx_serial_mu -> mu   (onAuthenticatedPeerMoved);
     //       under mu only tryLock it, as the timers do
     //
@@ -797,6 +803,9 @@ pub const Endpoint = struct {
 
     // Connection Management Map (protected by mu)
     conns: std.AutoHashMap(Key, *conn_mod.Connection),
+    /// Finds a connection by any connection ID that it issued. It has its own
+    /// lock, see there.
+    local_cids: conn_mod.LocalCidIndex,
     // CANARY: REQ=REQ-QUIC-HC-098; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ShortHeaderRouteCache; STATUS=IMPL; TEST=test-quic-high-concurrency-e2e; OWNER=transport; UPDATED=2026-05-27
     //
     // Established 1-RTT packets dominate high-fanout workloads. Cache resolved
@@ -993,6 +1002,7 @@ pub const Endpoint = struct {
             .timers = .empty,
             .timer_index = std.AutoHashMap(u64, usize).init(alloc),
             .conns = std.AutoHashMap(Key, *conn_mod.Connection).init(alloc),
+            .local_cids = .init(alloc),
             .short_header_route_cache = short_route_cache,
             .short_header_timing_enabled = envFlag("GEODE_QUIC_SHORT_HEADER_TIMING"),
             .pto_dirty_set = std.AutoHashMap(*conn_mod.Connection, void).init(alloc),
@@ -1066,6 +1076,7 @@ pub const Endpoint = struct {
             .timers = .empty,
             .timer_index = std.AutoHashMap(u64, usize).init(alloc.*),
             .conns = std.AutoHashMap(Key, *conn_mod.Connection).init(alloc.*),
+            .local_cids = .init(alloc.*),
             .short_header_route_cache = short_route_cache,
             .short_header_timing_enabled = envFlag("GEODE_QUIC_SHORT_HEADER_TIMING"),
             .pto_dirty_set = std.AutoHashMap(*conn_mod.Connection, void).init(alloc.*),
@@ -1178,6 +1189,7 @@ pub const Endpoint = struct {
         self.retired.deinit(self.allocator);
         self.allocator.free(self.short_header_route_cache);
         self.conns.deinit();
+        self.local_cids.deinit();
         self.pto_dirty_set.deinit();
         self.pending_hs_send_set.deinit();
         self.closed_conn_set.deinit();
@@ -1417,6 +1429,7 @@ pub const Endpoint = struct {
         var rx_ctx = incoming.RxContext{
             .allocator = &self.allocator,
             .conns = &self.conns,
+            .local_cids = &self.local_cids,
             .accepted = &self.accepted,
             .cfg = &self.cfg,
             .send_fn = struct {
@@ -1517,6 +1530,7 @@ pub const Endpoint = struct {
         var rx_ctx = incoming.RxContext{
             .allocator = &self.allocator,
             .conns = &self.conns,
+            .local_cids = &self.local_cids,
             .accepted = &self.accepted,
             .cfg = &self.cfg,
             .send_fn = struct {
@@ -1760,9 +1774,17 @@ pub const Endpoint = struct {
     /// Remove every map/list entry owned by a connection that is being
     /// destroyed. Caller holds `mu`.
     fn detachDestroyingConnections(self: *Endpoint, batch: []const *conn_mod.Connection) void {
+        for (batch) |conn| unregisterLocalCids(conn);
         self.sweepDestroyingFromConnMap(batch);
         dropDestroyingFromConnList(&self.accepted);
         dropDestroyingFromConnList(&self.retired);
+    }
+
+    /// No connection ID leads to `conn` any more. Caller holds `mu`.
+    fn unregisterLocalCids(conn: *conn_mod.Connection) void {
+        conn.lockForEndpoint();
+        defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        conn.unregisterLocalCids();
     }
 
     /// Drop `conn` from the closed / PTO-dirty / pending-handshake side sets,
@@ -1844,7 +1866,7 @@ pub const Endpoint = struct {
         ecn_bits: ?u8,
     ) incoming.ShortHeaderTimingStats {
         var timing = incoming.ShortHeaderTimingStats{};
-        if (bytes.len == 0 or (bytes[0] & 0x80) != 0) return timing;
+        if (bytes.len < min_short_header_len or (bytes[0] & 0x80) != 0) return timing;
 
         const detailed_timing = self.short_header_timing_enabled;
         const norm_peer = normalizeAddr(&peer.storage, peer.len);
@@ -1866,7 +1888,7 @@ pub const Endpoint = struct {
 
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
 
-            lookup_result = lookup.findConnectionByDcid(&self.conns, norm_peer, bytes, null);
+            lookup_result = lookup.findConnectionByDcid(&self.local_cids, &self.conns, norm_peer, bytes, null);
             if (lookup_result.conn == null) {
                 self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                 if (shortHeaderDiagnosticsEnabled()) {
@@ -1905,6 +1927,7 @@ pub const Endpoint = struct {
         var rx_ctx = incoming.RxContext{
             .allocator = &self.allocator,
             .conns = &self.conns,
+            .local_cids = &self.local_cids,
             .accepted = &self.accepted,
             .cfg = &self.cfg,
             .send_fn = struct {
@@ -1987,6 +2010,7 @@ pub const Endpoint = struct {
             self.cfg,
             version,
             &self.conns,
+            &self.local_cids,
             ph,
         );
 
@@ -2048,7 +2072,7 @@ pub const Endpoint = struct {
         if (!already_pending) _ = self.pending_hs_send_count.fetchAdd(1, .release);
     }
 
-    /// Look up a connection by peer address + short-header packet bytes.
+    /// Look up a connection by the connection ID in a short-header packet.
     ///
     /// Thin public wrapper over `endpoint/lookup.findConnectionByDcid` that
     /// exposes the connection-table routing path (RFC 9000 §5.1 / §5.2) for
@@ -2072,7 +2096,7 @@ pub const Endpoint = struct {
         peer: conn_mod.SockAddr,
         packet_bytes: []const u8,
     ) ?*conn_mod.Connection {
-        return lookup.findConnectionByDcid(&self.conns, peer, packet_bytes, null).conn;
+        return lookup.findConnectionByDcid(&self.local_cids, &self.conns, peer, packet_bytes, null).conn;
     }
 
     /// Transmit minimal Initial packet (PING) to elicit Version Negotiation or SH.
@@ -2704,30 +2728,19 @@ pub const Endpoint = struct {
         current_io_endpoint = null;
     }
 
-    /// appears in a plausible short-header QUIC at some reasonable offset.
-    /// Takes `mu`, so that no connection is freed during the search.
+    /// Lower the MTU of the connection to `peer` whose ID appears after a byte
+    /// that can start a short header, near the start of `quoted_udp_payload`.
+    /// Takes `mu`, so that no connection is freed meanwhile.
     fn handleIcmpPtb(self: *Endpoint, peer: conn_mod.SockAddr, quoted_udp_payload: []const u8, reported_mtu: u16) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        const ph = hashSockaddr(&peer.storage, peer.len);
-        var it = self.conns.iterator();
-        while (it.next()) |e| {
-            const c = e.value_ptr.*;
-            if (e.key_ptr.*.peer_hash != ph) continue;
-            const dcid_len: usize = c.our_scid.len;
-            if (dcid_len == 0 or quoted_udp_payload.len < 1 + dcid_len) continue;
-            // Scan first 64 bytes for a plausible short header match
-            const scan_max: usize = @min(quoted_udp_payload.len, 64);
-            var off: usize = 0;
-            while (off + 1 + dcid_len <= scan_max) : (off += 1) {
-                const first = quoted_udp_payload[off];
-                if ((first & 0x80) != 0) continue; // not short header
-                if (std.mem.eql(u8, c.our_scid.bytes[0..dcid_len], quoted_udp_payload[off + 1 .. off + 1 + dcid_len])) {
-                    c.onIcmpPacketTooBig(reported_mtu);
-                    return;
-                }
-            }
+        // The quote may begin with IP headers.
+        const quoted = quoted_udp_payload[0..@min(quoted_udp_payload.len, 64)];
+        for (quoted, 1..) |first, dcid_off| {
+            if ((first & 0x80) != 0) continue; // not short header
+            const c = (self.local_cids.find(quoted[dcid_off..]) orelse continue).conn;
+            if (conn_mod.SockAddr.eq(&c.peer, &peer)) return c.onIcmpPacketTooBig(reported_mtu);
         }
     }
 
@@ -3040,6 +3053,7 @@ pub const Endpoint = struct {
         var rx_ctx = incoming.RxContext{
             .allocator = &self.allocator,
             .conns = &self.conns,
+            .local_cids = &self.local_cids,
             .accepted = &self.accepted,
             .cfg = &self.cfg,
             .send_fn = struct {
@@ -3949,7 +3963,9 @@ pub const Endpoint = struct {
         if (closed_snapshot.items.len == 0) return;
 
         for (closed_snapshot.items) |conn| {
-            if (conn.closed) closed_set.putAssumeCapacity(conn, {});
+            if (!conn.closed) continue;
+            closed_set.putAssumeCapacity(conn, {});
+            unregisterLocalCids(conn);
         }
         if (closed_set.count() == 0) return;
 
@@ -4103,6 +4119,23 @@ pub const testing_hooks = struct {
     pub fn sweepConnections(ep: *Endpoint, now_ns: i64) void {
         ep.reapDeadConnections(now_ns);
         ep.freeUndelivered(now_ns);
+    }
+
+    /// Replace the connection ID that `c` chose for its handshake, everywhere.
+    pub fn replaceInitialCid(ep: *Endpoint, c: *conn_mod.Connection, cid: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        ep.mu.lockUncancelable(io);
+        defer ep.mu.unlock(io);
+        c.lockForEndpoint();
+        defer c.mu.unlock(io);
+        const peer_hash = hashSockaddr(&c.peer.storage, c.peer.len);
+        _ = ep.conns.remove(.{ .peer_hash = peer_hash, .dcid_hash = hashBytes(c.our_scid.bytes[0..c.our_scid.len]) });
+        c.unregisterLocalCids();
+        c.our_scid = .{ .len = @intCast(cid.len) };
+        @memcpy(c.our_scid.bytes[0..cid.len], cid);
+        c.installInitialLocalCid();
+        try c.registerLocalCids(&ep.local_cids);
+        try ep.conns.put(.{ .peer_hash = peer_hash, .dcid_hash = hashBytes(cid) }, c);
     }
 };
 

@@ -973,13 +973,9 @@ test "a client whose own connection ID is empty completes the handshake" {
 
     // connect always chooses 8 bytes. Nothing has reached the server yet.
     const c = pair.conn;
-    c.our_scid.len = 0;
-    c.installInitialLocalCid();
     a.free(c.local_transport_params_raw.?);
     c.local_transport_params_raw = null;
-    var keys = pair.client.conns.keyIterator();
-    const peer_hash = keys.next().?.peer_hash;
-    try pair.client.conns.put(.{ .peer_hash = peer_hash, .dcid_hash = std.hash.Wyhash.hash(0, "") }, c);
+    try @import("quic_endpoint").testing_hooks.replaceInitialCid(&pair.client, c, "");
     pair.client.forceExpireAllTimers();
 
     try completeHandshake(&pair);

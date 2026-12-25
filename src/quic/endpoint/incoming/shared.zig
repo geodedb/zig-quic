@@ -31,6 +31,8 @@ pub const PathValidatedFn = *const fn (endpoint_ctx: *anyopaque, conn: *conn_mod
 pub const RxContext = struct {
     allocator: *std.mem.Allocator,
     conns: *std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection),
+    /// Endpoint.local_cids. A new connection is registered there.
+    local_cids: *conn_mod.LocalCidIndex,
     accepted: *std.ArrayList(*conn_mod.Connection),
     cfg: *const cfg.QuicConfig,
     send_fn: SendFn,

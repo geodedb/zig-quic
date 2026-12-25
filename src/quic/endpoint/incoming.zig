@@ -625,6 +625,14 @@ pub fn prepareInitialConnection(
             return .consumed;
         };
 
+        // First, because deinit undoes it if a later step fails.
+        c_new.registerLocalCids(ctx.local_cids) catch |err| {
+            logger.warn("connection refused: its ID cannot be registered: {s}", .{@errorName(err)});
+            c_new.deinit();
+            ctx.allocator.destroy(c_new);
+            return .consumed;
+        };
+
         // Register connection in map by peer + client DCID (reusing ph and key from outer scope)
         _ = ctx.conns.put(key, c_new) catch {
             c_new.deinit();

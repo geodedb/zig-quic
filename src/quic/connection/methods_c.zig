@@ -651,6 +651,7 @@ pub fn bind(comptime Connection: type) type {
         /// advertisement, and return its sequence number.
         pub fn issueNewConnectionId(self: *Connection) !u64 {
             try self.onIssuedNewConnectionId();
+            errdefer self.issued_cids -= 1;
             // Allocate new CID slot and mark pending for advertisement.
             const alloc = try self.acquireLocalCid();
             self.markPendingNewCid(alloc.idx);
@@ -713,8 +714,7 @@ pub fn bind(comptime Connection: type) type {
             var i: usize = 0;
             while (i < self.local_cids.len) : (i += 1) {
                 if (self.local_cids[i].in_use and self.local_cids[i].sequence == sequence) {
-                    self.local_cids[i].in_use = false;
-                    self.pending_new_cid.unset(@intCast(i));
+                    dropLocalCid(self, i);
                     retired = true;
                     // Decrement active issued count (sequence 0 initial SCID still counts until retired by policy).
                     if (self.issued_cids > 0 and sequence != 0) {
@@ -744,6 +744,14 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
+        /// Free slot `i` of `local_cids`. Its ID no longer leads here.
+        fn dropLocalCid(self: *Connection, i: usize) void {
+            const local = &self.local_cids[i];
+            if (self.local_cid_index) |index| index.remove(local.cid.bytes[0..local.cid.len], self);
+            local.in_use = false;
+            self.pending_new_cid.unset(@intCast(i));
+        }
+
         const deriveStatelessResetToken = reset_token_mod.deriveStatelessResetToken;
 
         fn ensureStatelessResetBase(self: *Connection) !void {
@@ -771,6 +779,8 @@ pub fn bind(comptime Connection: type) type {
         /// derived token, return slot index and sequence. CID bytes come straight
         /// from the OS CSPRNG (QC-04) rather than a 64-bit-seeded Xoshiro PRNG, so
         /// advertised CIDs are unpredictable and unlinkable (RFC 9000 §5.1).
+        /// The endpoint finds the connection by the new CID from here on. On
+        /// failure nothing has changed. Caller holds Connection.mu.
         pub fn acquireLocalCid(self: *Connection) !struct { idx: u8, sequence: u64 } {
             if (self.active_local_cids >= self.local_cids.len and self.pending_new_cid.count() != 0) {
                 return error.ConnectionIdInventoryFull;
@@ -783,12 +793,13 @@ pub fn bind(comptime Connection: type) type {
             var cid_bytes: [8]u8 = undefined;
             try @import("compat").secureRandomBytes(&cid_bytes);
             const seq: u64 = self.next_cid_sequence;
+            try ensureStatelessResetBase(self);
+            const reset_token = try deriveStatelessResetToken(&self.stateless_reset_base, seq, cid_bytes[0..]);
+            if (self.local_cid_index) |index| try index.add(&cid_bytes, self);
             self.next_cid_sequence += 1;
             const lc = &self.local_cids[i];
-            lc.* = .{ .in_use = true, .sequence = seq, .cid = .{ .len = cid_bytes.len, .bytes = undefined }, .reset_token = undefined };
+            lc.* = .{ .in_use = true, .sequence = seq, .cid = .{ .len = cid_bytes.len }, .reset_token = reset_token };
             @memcpy(lc.cid.bytes[0..cid_bytes.len], &cid_bytes);
-            try ensureStatelessResetBase(self);
-            lc.reset_token = try deriveStatelessResetToken(&self.stateless_reset_base, seq, cid_bytes[0..]);
             if (i + 1 > self.active_local_cids) self.active_local_cids = @intCast(i + 1);
             return .{ .idx = @intCast(i), .sequence = seq };
         }
@@ -810,8 +821,7 @@ pub fn bind(comptime Connection: type) type {
                 }
             }
             if (oldest_idx) |oi| {
-                self.local_cids[oi].in_use = false;
-                self.pending_new_cid.unset(@intCast(oi));
+                dropLocalCid(self, oi);
                 if (oldest_seq + 1 > self.retired_prior_to) self.retired_prior_to = oldest_seq + 1;
                 if (self.issued_cids > 0) self.issued_cids -= 1;
             } else {
