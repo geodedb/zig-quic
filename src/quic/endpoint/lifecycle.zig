@@ -5,9 +5,7 @@
 //!
 //! This module handles connection lifecycle operations:
 //! - Stale connection detection and closure
-//! - Closed connection pruning from tables
-//! - Connection retirement and cleanup
-//! - Timer and CID table cleanup
+//! - Expiry of idle and half-open connections
 //!
 //! RFC References:
 //! - RFC 9000 §10: Connection Termination
@@ -23,41 +21,6 @@ const conn_mod = @import("quic_conn");
 const types = @import("types");
 const idle_mod = conn_mod.idle_mod;
 
-// Use canonical Timer from types.zig (endpoint/types.zig)
-const Timer = types.Timer;
-
-fn timerBefore(a: Timer, b: Timer) bool {
-    if (a.deadline_ms != b.deadline_ms) return a.deadline_ms < b.deadline_ms;
-    if (a.deadline_ns_extra != b.deadline_ns_extra) return a.deadline_ns_extra < b.deadline_ns_extra;
-    return a.id < b.id;
-}
-
-fn timerHeapifyDown(timers: *std.ArrayList(Timer), start_idx: usize) void {
-    var idx = start_idx;
-    while (true) {
-        const len = timers.items.len;
-        const left = 2 * idx + 1;
-        const right = left + 1;
-        var smallest = idx;
-
-        if (left < len and timerBefore(timers.items[left], timers.items[smallest])) smallest = left;
-        if (right < len and timerBefore(timers.items[right], timers.items[smallest])) smallest = right;
-        if (smallest == idx) break;
-
-        std.mem.swap(Timer, &timers.items[idx], &timers.items[smallest]);
-        idx = smallest;
-    }
-}
-
-fn timerHeapifyAll(timers: *std.ArrayList(Timer)) void {
-    if (timers.items.len <= 1) return;
-    var idx = timers.items.len / 2;
-    while (idx > 0) {
-        idx -= 1;
-        timerHeapifyDown(timers, idx);
-    }
-}
-
 /// Context for lifecycle operations.
 /// Focused context pattern - only includes what's needed for lifecycle management.
 pub const LifecycleContext = struct {
@@ -65,15 +28,8 @@ pub const LifecycleContext = struct {
     allocator: std.mem.Allocator,
     /// Connection table (key -> connection)
     conns: *std.AutoHashMap(types.Key, *conn_mod.Connection),
-    /// Timer queue (uses generic ArrayList pointer to avoid type conflicts)
-    timers: *anyopaque,
     /// Retired connections list
     retired: *std.ArrayList(*conn_mod.Connection),
-
-    /// Helper to get timers as the correct type
-    fn getTimers(self: *const LifecycleContext) *std.ArrayList(Timer) {
-        return @ptrCast(@alignCast(self.timers));
-    }
 };
 
 // =============================================================================
@@ -244,147 +200,8 @@ pub fn closeStaleConnectionsForPeer(ctx: *LifecycleContext, new_conn: *conn_mod.
 }
 
 // =============================================================================
-// Connection Pruning (RFC 9000 §10)
+// Connection Destruction
 // =============================================================================
-
-/// Prune closed connections from connection table and timer queue.
-/// Extracted from endpoint.zig:2787-2840 (Phase 10).
-///
-/// RFC 9000 §10: After a connection is closed, it should be removed from active
-/// connection tables and timer queues, but retained temporarily to handle any
-/// late-arriving packets.
-///
-/// This function:
-/// 1. Collects all closed connections
-/// 2. Removes them from the connection table (conns HashMap)
-/// 3. Cancels their pending timers
-/// 4. Moves them to the retired list for deferred cleanup
-///
-/// Retired connections are kept for a draining period before final deallocation.
-pub fn pruneClosed(ctx: *LifecycleContext) void {
-    // Collect keys referencing closed connections
-    var keys: std.ArrayList(types.Key) = .empty;
-    defer keys.deinit(ctx.allocator);
-
-    var closed_set = std.AutoHashMap(*conn_mod.Connection, void).init(ctx.allocator);
-    defer closed_set.deinit();
-
-    // Find all closed connections
-    var it = ctx.conns.iterator();
-    while (it.next()) |e| {
-        const c = e.value_ptr.*;
-        if (c.closed) {
-            closed_set.put(c, {}) catch continue;
-            keys.append(ctx.allocator, e.key_ptr.*) catch |err| {
-                logger.err("pruneClosedConnections: keys.append failed (OOM): {s}", .{@errorName(err)});
-            };
-        }
-    }
-
-    if (closed_set.count() == 0) return;
-
-    // Remove from connection table
-    for (keys.items) |k| {
-        _ = ctx.conns.remove(k);
-    }
-
-    // Cancel timers for closed connections
-    const timers = ctx.getTimers();
-    var ti: usize = 0;
-    while (ti < timers.items.len) {
-        const t = timers.items[ti];
-        if (t.conn) |tc| {
-            if (closed_set.contains(tc)) {
-                // Free paced packet payload if present
-                if (t.paced) {
-                    if (t.payload) |p| ctx.allocator.free(p);
-                }
-                _ = timers.swapRemove(ti);
-                continue; // Don't increment ti, check same index again
-            }
-        }
-        ti += 1;
-    }
-    timerHeapifyAll(timers);
-
-    // Move to retired list for draining period
-    var cit = closed_set.iterator();
-    while (cit.next()) |ce| {
-        const cptr = ce.key_ptr.*;
-
-        // Check if already retired (avoid duplicates)
-        var already = false;
-        for (ctx.retired.items) |r| {
-            if (r == cptr) {
-                already = true;
-                break;
-            }
-        }
-
-        if (!already) {
-            ctx.retired.append(ctx.allocator, cptr) catch |err| {
-                logger.err("retired.append failed (OOM): {s}", .{@errorName(err)});
-            };
-        }
-    }
-}
-
-// =============================================================================
-// Connection Retirement and Destruction
-// =============================================================================
-
-/// Retire a single connection immediately.
-/// Moves a connection from active to retired state without waiting for pruning.
-///
-/// Use this when you need immediate retirement, e.g., during graceful shutdown.
-pub fn retireConnection(ctx: *LifecycleContext, conn: *conn_mod.Connection) void {
-    // Mark as closed if not already
-    if (!conn.closed) {
-        conn.markClosed();
-    }
-
-    // Remove from connection table
-    var it = ctx.conns.iterator();
-    while (it.next()) |e| {
-        if (e.value_ptr.* == conn) {
-            _ = ctx.conns.remove(e.key_ptr.*);
-            break;
-        }
-    }
-
-    // Cancel timers
-    const timers = ctx.getTimers();
-    var ti: usize = 0;
-    while (ti < timers.items.len) {
-        const t = timers.items[ti];
-        if (t.conn) |tc| {
-            if (tc == conn) {
-                if (t.paced) {
-                    if (t.payload) |p| ctx.allocator.free(p);
-                }
-                _ = timers.swapRemove(ti);
-                continue;
-            }
-        }
-        ti += 1;
-    }
-    timerHeapifyAll(timers);
-
-    // Add to retired list
-    var already = false;
-    for (ctx.retired.items) |r| {
-        if (r == conn) {
-            already = true;
-            break;
-        }
-    }
-
-    if (!already) {
-        ctx.retired.append(ctx.allocator, conn) catch |err| {
-            logger.err("retireConnection: retired.append failed (OOM): {s}", .{@errorName(err)});
-        };
-    }
-}
 
 /// Destroy a retired connection and free its resources.
 /// Final cleanup step - deallocates the connection struct itself.

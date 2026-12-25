@@ -389,7 +389,7 @@ test "RFC 9000 §14.2 - ICMP PTB MTU values" {
 // =============================================================================
 
 // Note: sendTo and recvFrom functions require actual socket file descriptors.
-// drainReadable, drainErrorQueue, and poll backends require system calls.
+// drainReadable and the poll backends require system calls.
 // Comprehensive integration tests for these functions are in:
 // - tests/integration/test_udp_io.zig (UDP socket operations)
 // - tests/integration/test_ecn.zig (ECN marking)

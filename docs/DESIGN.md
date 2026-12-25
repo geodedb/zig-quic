@@ -82,9 +82,9 @@ Implementation status: the stack is under active development. Core QUIC transpor
 - Probing: Connection can generate MTU probes as exact-size UDP payloads using PING + PADDING. A pending probe records PN and size.
 - Validation:
   - ACK-driven: when the probe PN is ACKed in Application space, path_mtu is raised to the probe size.
-  - ICMP-driven: Endpoint drains the Linux error queue for IPv4 Frag Needed / IPv6 Packet Too Big. Quoted packets are parsed and spoof-checked (short header DCID must match a known connection) before calling `Connection.onIcmpPacketTooBig(mtu)` to clamp path_mtu.
+  - ICMP-driven: not implemented. The endpoint does not receive ICMP Packet Too Big messages. A probe that is too large is lost like any other packet, and path_mtu stays as it is.
 - State machine: A basic DPLPMTUD state machine (ProbeStart/ProbeSearch) runs via endpoint timers (TimerKind.Pmtud). ACK progression hooks drive searches forward.
-- Safety: ICMP processing is optional and guarded; spoof checks prevent off-path PTB from affecting path_mtu. Minimum QUIC datagram size (1200 bytes) is enforced.
+- Safety: Minimum QUIC datagram size (1200 bytes) is enforced.
 
 ## Connection ID Lifecycle & Rotation
 

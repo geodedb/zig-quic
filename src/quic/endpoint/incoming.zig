@@ -103,7 +103,6 @@ fn addDcidCandidate(len: u8, list: []u8, count: *usize, max_len: u8) void {
 ///   - Processes expired timers (PTO, PMTUD, generic)
 ///   - Waits for socket readability (epoll/kqueue/IOCP)
 ///   - Drains incoming packets from UDP socket
-///   - Processes ICMP error queue (Linux only)
 ///   - Prunes closed connections
 ///   RFC 9000 §13: Endpoint drives packet I/O and timer processing.
 ///
@@ -127,13 +126,6 @@ fn addDcidCandidate(len: u8, list: []u8, count: *usize, max_len: u8) void {
 ///   - Extracts ECN bits (Linux recvmsg only)
 ///   - Calls processIncomingDatagram for each packet
 ///   - Handles WouldBlock gracefully
-///
-/// **drainErrorQueue**() -> void (Linux only)
-///   Processes ICMP error messages from MSG_ERRQUEUE:
-///   - ICMP Packet Too Big (PTB) for PMTUD
-///   - Matches quoted packet to connection by DCID
-///   - Calls connection's onIcmpPacketTooBig handler
-///   RFC 8899 (DPLPMTUD): Path MTU discovery via ICMP feedback.
 ///
 /// **handleIcmpPtb**(peer: SockAddr, quoted_payload: []const u8, reported_mtu: u16) -> void
 ///   Matches ICMP PTB message to connection:
@@ -168,10 +160,8 @@ fn addDcidCandidate(len: u8, list: []u8, count: *usize, max_len: u8) void {
 ///
 /// Connection Routing:
 ///   Short header packets are routed by:
-///   1. Peer address hash + DCID hash (normal case)
-///   2. Fallback to DCID-only match (NAT rebinding / migration)
-///   3. Prefer connections with both RX and TX app keys installed
-///   4. Tie-break on longer DCID length
+///   1. DCID alone, in the index of the connection IDs that were issued
+///   2. Peer address, if the connection chose an empty connection ID
 ///   RFC 9000 §5.2: "Servers route packets to connections using the DCID."
 ///
 /// Coalesced Packets (RFC 9000 §12.2):
@@ -222,9 +212,6 @@ pub const Interface = struct {
 
     /// Drain all readable packets from socket
     pub const DrainReadableSignature = fn () void;
-
-    /// Process ICMP error queue (Linux only)
-    pub const DrainErrorQueueSignature = fn () void;
 
     /// Handle ICMP Packet Too Big
     pub const HandleIcmpPtbSignature = fn (peer: conn_mod.SockAddr, quoted_payload: []const u8, reported_mtu: u16) void;

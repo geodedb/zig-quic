@@ -2659,36 +2659,6 @@ pub const Endpoint = struct {
         io_mod.drainReadable(&ctx);
     }
 
-    /// Linux-only: drain MSG_ERRQUEUE to handle ICMP PTB and apply DPLPMTUD clamps.
-    fn drainErrorQueue(self: *Endpoint) void {
-        // Delegate to io module using thread-local for self reference
-        current_io_endpoint = self;
-
-        const IcmpWrapper = struct {
-            fn handle(peer: conn_mod.SockAddr, quoted: []const u8, mtu: u16) void {
-                if (current_io_endpoint) |ep| {
-                    ep.handleIcmpPtb(peer, quoted, mtu);
-                }
-            }
-        };
-
-        const ProcessWrapper = struct {
-            fn process(_: conn_mod.SockAddr, _: []const u8, _: ?u8) void {
-                // Not used for error queue
-            }
-        };
-
-        // Phase 8c: Legacy IO path - pass -1 for sock_fd (I/O now via transport)
-        const ctx = io_mod.IoContext{
-            .sock_fd = -1,
-            .process_fn = ProcessWrapper.process,
-            .icmp_ptb_fn = IcmpWrapper.handle,
-            .epoll_fd = self.epoll_fd,
-        };
-        io_mod.drainErrorQueue(&ctx);
-        current_io_endpoint = null;
-    }
-
     /// Lower the MTU of the connection to `peer` whose ID appears after a byte
     /// that can start a short header, near the start of `quoted_udp_payload`.
     /// Takes `mu`, so that no connection is freed meanwhile.
@@ -3696,7 +3666,6 @@ pub const Endpoint = struct {
             // real caller via the dead-connection reaper.)
             .allocator = self.allocator,
             .conns = &self.conns,
-            .timers = &self.timers,
             .retired = &self.retired,
         };
         lifecycle_mod.closeStaleConnectionsForPeer(&ctx, new_conn);
