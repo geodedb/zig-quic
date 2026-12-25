@@ -79,16 +79,18 @@ fn runContentionTest(comptime num_handlers: usize) !ContentionResult {
     var handler_ops = std.atomic.Value(u64).init(0);
     var poll_ops = std.atomic.Value(u64).init(0);
     var stop = std.atomic.Value(bool).init(false);
+    var poll_runs = std.atomic.Value(bool).init(false);
 
     // --- Poll thread: holds ep.mu for Phase 4 receive+process ---
     const poll_thread = try std.Thread.spawn(.{}, struct {
-        fn run(ep_ptr: *Endpoint, p_ops: *std.atomic.Value(u64), s: *std.atomic.Value(bool)) void {
+        fn run(ep_ptr: *Endpoint, p_ops: *std.atomic.Value(u64), s: *std.atomic.Value(bool), runs: *std.atomic.Value(bool)) void {
+            runs.store(true, .release);
             while (!s.load(.acquire)) {
                 ep_ptr.poll(0) catch {};
                 _ = p_ops.fetchAdd(1, .monotonic);
             }
         }
-    }.run, .{ &ep, &poll_ops, &stop });
+    }.run, .{ &ep, &poll_ops, &stop, &poll_runs });
 
     // --- Handler threads: mixed operations that contend with poll ---
     var handler_threads: [num_handlers]std.Thread = undefined;
@@ -135,7 +137,10 @@ fn runContentionTest(comptime num_handlers: usize) !ContentionResult {
         }.run, .{ctx});
     }
 
-    // Run for the fixed test duration.
+    // Run for the fixed test duration. On a loaded host the poll thread can
+    // get its first CPU time after more than that, so wait until it runs.
+    while (!poll_runs.load(.acquire)) std.atomic.spinLoopHint();
+    const ops_before = handler_ops.load(.monotonic);
     const start_ns = compat.nanoTimestamp();
     while (compat.nanoTimestamp() - start_ns < test_duration_ns) {
         std.atomic.spinLoopHint();
@@ -150,7 +155,7 @@ fn runContentionTest(comptime num_handlers: usize) !ContentionResult {
 
     return ContentionResult{
         .concurrency = num_handlers,
-        .handler_ops = handler_ops.load(.monotonic),
+        .handler_ops = handler_ops.load(.monotonic) - ops_before,
         .poll_ops = poll_ops.load(.monotonic),
         .elapsed_ns = elapsed,
     };

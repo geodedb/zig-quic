@@ -58,6 +58,28 @@ pub fn parseCertificate(allocator: std.mem.Allocator, pem_data: []const u8) ![]u
     return decodeBody(allocator, pem_data[content_start..content_end], false);
 }
 
+/// Parse a PEM file of certificates only. There must be at least one, and
+/// each block must decode, so that none is left out unnoticed. Text between
+/// the blocks is allowed. The caller owns the list and each certificate.
+pub fn parseCertificates(allocator: std.mem.Allocator, pem_data: []const u8) ![]const []const u8 {
+    const any_begin = "-----BEGIN";
+    const cert_begin = "-----BEGIN CERTIFICATE-----";
+    var ders: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (ders.items) |der| allocator.free(der);
+        ders.deinit(allocator);
+    }
+    var next = std.mem.indexOf(u8, pem_data, any_begin);
+    while (next) |start| {
+        if (!std.mem.startsWith(u8, pem_data[start..], cert_begin)) return error.InvalidPemFormat;
+        try ders.ensureUnusedCapacity(allocator, 1);
+        ders.appendAssumeCapacity(try parseCertificate(allocator, pem_data[start..]));
+        next = std.mem.indexOfPos(u8, pem_data, start + cert_begin.len, any_begin);
+    }
+    if (ders.items.len == 0) return error.NoCertificateFound;
+    return ders.toOwnedSlice(allocator);
+}
+
 /// Parse a PEM-encoded EC private key and return the DER-encoded key
 /// The signature code expects the full DER structure, not just the raw scalar
 pub fn parseECPrivateKey(allocator: std.mem.Allocator, pem_data: []const u8) ![]u8 {

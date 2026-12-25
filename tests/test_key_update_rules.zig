@@ -97,6 +97,7 @@ test "RFC 9001 6.6: sending continues through repeated rotations at the confiden
         try pair.poll();
         received += api.readStream(server, sid, &scratch) catch |err| switch (err) {
             error.WouldBlock, error.InvalidStream => 0,
+            error.ConnectionClosed => return err,
         };
         try testing.expect(!client.closed and !server.closed);
         // The count restarts with each key.

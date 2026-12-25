@@ -183,7 +183,7 @@ test "pending_hs_send_retry_waits_for_rx_serial_mutex" {
     var alloc = testing.allocator;
     conn.init(&alloc, .Server, 0, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
     defer conn.deinit();
-    conn.pending_hs_send = true;
+    conn.pending_hs_send.store(true, .release);
 
     const io = std.Io.Threaded.global_single_threaded.io();
     ep.pending_hs_send_mu.lockUncancelable(io);

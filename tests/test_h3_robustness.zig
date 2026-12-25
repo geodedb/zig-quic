@@ -637,7 +637,7 @@ const Loop = struct {
     /// server asks for more, and raises it only when the test reads.
     fn limitedRequest(self: *Loop, bytes: []const u8, fin: bool) !u64 {
         const id = try self.pair.conn.openStream(true);
-        limits.enforceStreamLimit(self.pair.conn, id, stream_limit);
+        try limits.enforceStreamLimit(self.pair.conn, id, stream_limit);
         try self.write(id, bytes, fin);
         return id;
     }
@@ -706,6 +706,7 @@ const Loop = struct {
             var buf: [2048]u8 = undefined;
             const n = self.pair.conn.readStream(id, &buf) catch |err| switch (err) {
                 error.WouldBlock, error.InvalidStream => continue,
+                error.ConnectionClosed => return err,
             };
             if (n == 0) return reader.finish();
             try reader.feed(buf[0..n]);
@@ -1441,6 +1442,7 @@ const Script = struct {
             var buf: [512]u8 = undefined;
             const n = conn.readStream(id, &buf) catch |err| switch (err) {
                 error.WouldBlock, error.InvalidStream => 0,
+                error.ConnectionClosed => return err,
             };
             if (n == 0) continue;
             answered += 1;

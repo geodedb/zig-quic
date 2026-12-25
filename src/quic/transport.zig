@@ -34,6 +34,7 @@ const compat = @import("compat");
 const logger = @import("quic_logger");
 const builtin = @import("builtin");
 const api = @import("quic_api");
+const tls_files = @import("tls_files.zig");
 /// For defaults that must not differ from those of the endpoint.
 const quic_defaults = api.QuicConfig{ .alpn = &.{} };
 
@@ -65,6 +66,8 @@ pub const QuicError = error{
     AcceptFailed,
     HandshakeFailed,
     HandshakeError,
+    /// The handshake reached `handshake_timeout_ms`.
+    HandshakeTimeout,
     Timeout,
     WouldBlock,
     Closed,
@@ -202,14 +205,11 @@ const stream_ops = struct {
             .finished => return 0,
             .reset => return QuicError.StreamReset,
         }
-        // Look first: what arrived before the close must still be read.
-        const closed = api.isDrained(qc);
         const result = api.readStreamResult(qc, sid, buf) catch |err| switch (err) {
             error.StreamReset => {
                 stream.recv_end = .reset;
                 return QuicError.StreamReset;
             },
-            error.WouldBlock => return if (closed) QuicError.ConnectionClosed else err,
             else => return err,
         };
         if (result.fin) stream.recv_end = .finished;
@@ -411,23 +411,42 @@ pub const QuicTransport = struct {
         // of QuicConfig.
         max_stream_data: u64 = quic_defaults.max_stream_data,
         max_data: u64 = quic_defaults.max_data,
+        /// See QuicConfig.handshake_timeout_ms; 0 = no limit.
+        handshake_timeout_ms: u32 = quic_defaults.handshake_timeout_ms,
+        /// See QuicConfig.max_half_open_connections; 0 = no limit.
+        max_half_open_connections: usize = quic_defaults.max_half_open_connections,
+        /// See QuicConfig.keep_alive_interval_ms; 0 = no keep-alives.
+        keep_alive_interval_ms: u32 = 0,
         /// Path to the TLS certificate file.
         /// Required for secure server operation.
         cert_path: ?[]const u8 = null,
         /// Path to the TLS private key file.
         /// Required for secure server operation.
         key_path: ?[]const u8 = null,
-        /// Optional path to CA certificate for client authentication (RFC 9001 §4.4.2).
+        /// Path to a PEM file with the CA certificates that are trusted for
+        /// client certificates, and no others. Needs `require_client_cert`:
+        /// `listen` fails with error.CaPathWithoutRequireClientCert without it,
+        /// and with error.CertificateError if the file cannot be used.
         ca_path: ?[]const u8 = null,
         /// Controls TLS certificate validation only. When true, self-signed and
         /// expired certificates are accepted. Does NOT affect Retry integrity
         /// verification, connection ID matching, or amplification protection.
         /// For development and testing only — never enable in production.
+        /// Refused with error.InsecureTestingNotEnabled unless the build sets
+        /// `-Dtls-insecure-testing=true`.
         allow_insecure: bool = false,
         /// Auto-generate a self-signed certificate if cert/key are missing. Off by default.
         auto_generate_certs: bool = false,
         /// Require client certificate authentication (mTLS). Server only.
+        /// `ca_path` names the trusted CAs. Without it, the process-wide trust
+        /// store decides, which trusts nothing unless the application sets it.
         require_client_cert: bool = false,
+        /// Validate each client's address with a Retry packet before keeping
+        /// state for it (RFC 9000 §8.1.2). Off by default, because it adds a
+        /// round trip to every handshake. Without it a spoofed ClientHello
+        /// costs a connection, and draws up to three times its size in
+        /// answers (§8.1). Turn it on for servers that face untrusted networks.
+        enable_retry: bool = false,
     };
 
     /// Initializes a new QUIC transport with the given configuration.
@@ -472,13 +491,7 @@ pub const QuicTransport = struct {
             self.endpoint = null;
         }
         if (self.quic_config) |cfg| {
-            // Free any loaded certificate data
-            if (cfg.inline_server_cert_der) |cert| {
-                self.allocator.free(cert);
-            }
-            if (cfg.inline_server_priv_p256) |key| {
-                self.allocator.free(key);
-            }
+            tls_files.freeCredentials(self.allocator, cfg);
             self.allocator.destroy(cfg);
             self.quic_config = null;
         }
@@ -492,6 +505,7 @@ pub const QuicTransport = struct {
     /// loading adheres to RFC 9001 §4.4 expectations for TLS server endpoints.
     pub fn listen(self: *QuicTransport) !void {
         // CANARY: REQ=REQ-GQL-074; FEATURE="Network Transport"; ASPECT=QUICListener; STATUS=TESTED; TEST=e2e_quic_startup; OWNER=wire; UPDATED=2025-09-25
+        if (self.endpoint != null) return error.AlreadyListening;
 
         const cert_path = self.cert_path orelse {
             logger.debugPrint("{{\"component\":\"transport\",\"error\":\"missing certificate path\"}}\n", .{});
@@ -501,6 +515,13 @@ pub const QuicTransport = struct {
             logger.debugPrint("{{\"component\":\"transport\",\"error\":\"missing private key path\"}}\n", .{});
             return QuicError.CertificateError;
         };
+
+        if (self.config.ca_path != null and !self.config.require_client_cert) {
+            logger.warn("quic_server: ca_path is set but require_client_cert is not: clients would not be authenticated", .{});
+            return error.CaPathWithoutRequireClientCert;
+        }
+        const client_ca = if (self.config.ca_path) |path| try tls_files.loadCertificates(self.allocator, path) else null;
+        errdefer if (client_ca) |ders| tls_files.freeCertificates(self.allocator, ders);
 
         // Check if certificates exist
         var cert_exists = true;
@@ -538,7 +559,9 @@ pub const QuicTransport = struct {
 
         // Load certificate files (TLS required)
         var inline_cert_der: ?[]u8 = null;
+        errdefer if (inline_cert_der) |cert| self.allocator.free(cert);
         var inline_priv_key: ?[]u8 = null;
+        errdefer if (inline_priv_key) |key| tls_files.freeKey(self.allocator, key);
         logger.debugPrint("{{\"level\":\"DEBUG\",\"component\":\"quic_server\",\"msg\":\"loading certificate files\",\"cert_path\":\"{s}\",\"key_path\":\"{s}\"}}\n", .{ cert_path, key_path });
 
         const tls_io = std.Io.Threaded.global_single_threaded.io();
@@ -562,7 +585,6 @@ pub const QuicTransport = struct {
 
         const key_file = std.Io.Dir.cwd().openFile(tls_io, key_path, .{}) catch |err| {
             logger.debugPrint("{{\"level\":\"ERROR\",\"component\":\"quic_server\",\"msg\":\"failed to open private key file\",\"path\":\"{s}\",\"error\":\"{}\"}}\n", .{ key_path, err });
-            if (inline_cert_der) |cert| self.allocator.free(cert);
             return QuicError.CertificateError;
         };
         defer key_file.close(tls_io);
@@ -570,18 +592,18 @@ pub const QuicTransport = struct {
         const key_stat = try key_file.stat(tls_io);
         const key_size = key_stat.size;
         const key_pem = try self.allocator.alloc(u8, key_size);
-        defer self.allocator.free(key_pem);
+        defer tls_files.freeKey(self.allocator, key_pem);
         _ = try key_file.readPositionalAll(tls_io, key_pem, 0);
         logger.debugPrint("{{\"level\":\"DEBUG\",\"component\":\"quic_server\",\"msg\":\"loaded private key\",\"size\":{}}}\n", .{key_size});
 
         inline_priv_key = api.pem.parsePrivateKey(self.allocator, key_pem) catch |err| {
             logger.debugPrint("{{\"level\":\"ERROR\",\"component\":\"quic_server\",\"msg\":\"failed to parse private key\",\"path\":\"{s}\",\"error\":\"{}\"}}\n", .{ key_path, err });
-            if (inline_cert_der) |cert| self.allocator.free(cert);
             return QuicError.CertificateError;
         };
 
         // Initialize QUIC with TLS
         const cfg = try self.allocator.create(api.QuicConfig);
+        errdefer self.allocator.destroy(cfg);
         cfg.* = .{
             .version = .v1,
             .allow_insecure = self.config.allow_insecure,
@@ -591,7 +613,7 @@ pub const QuicTransport = struct {
             .enable_spin_bit = false,
             .grease = true,
             .compatible_vn = false,
-            .enable_retry = false,
+            .enable_retry = self.config.enable_retry,
             .token_secret = null,
             .token_expiry_ms = 60000,
             .enable_pacing = false,
@@ -599,6 +621,9 @@ pub const QuicTransport = struct {
             .max_data = self.config.max_data,
             .max_stream_data = self.config.max_stream_data,
             .max_idle_timeout_ms = @intCast(self.config.idle_timeout_ms),
+            .handshake_timeout_ms = self.config.handshake_timeout_ms,
+            .max_half_open_connections = self.config.max_half_open_connections,
+            .keep_alive_interval_ms = self.config.keep_alive_interval_ms,
             .max_udp_payload = 1350,
             .cert_path = cert_path,
             .key_path = key_path,
@@ -609,14 +634,16 @@ pub const QuicTransport = struct {
             .inline_server_cert_der = inline_cert_der,
             .inline_server_priv_p256 = inline_priv_key,
             .require_client_cert = self.config.require_client_cert,
+            .inline_client_ca_der = client_ca,
         };
 
         logger.debugPrint("{{\"level\":\"DEBUG\",\"component\":\"quic_server\",\"msg\":\"initializing endpoint\",\"bind_addr\":\"{s}\"}}\n", .{bind_addr});
         self.endpoint = try api.endpointInit(&self.allocator, bind_addr, cfg);
+        self.quic_config = cfg;
         logger.debugPrint("{{\"level\":\"DEBUG\",\"component\":\"quic_server\",\"msg\":\"endpoint initialized successfully\"}}\n", .{});
 
         // Print startup log in JSON format
-        if (self.config.ca_path != null) {
+        if (self.config.require_client_cert) {
             logger.debugPrint("{{\"level\":\"INFO\",\"msg\":\"mTLS: client certs required\"}}\n", .{});
         }
         logger.debugPrint("{{\"component\":\"transport\",\"transport\":\"quic\",\"tls\":\"true\",\"port\":{d}}}\n", .{self.config.port});
@@ -837,6 +864,10 @@ pub const QuicTransport = struct {
     /// must ensure poll() is called on a separate thread so that incoming
     /// packets are processed and the handshake completes.  Uses a condition
     /// variable internally so idle CPU is near zero.
+    ///
+    /// The connection may still be in its handshake. Every call must have
+    /// returned before the transport is closed: closing it does not wake a
+    /// waiting thread.
     pub fn waitForAccepted(self: *QuicTransport, timeout_ms: u32) ?*QuicConnection {
         const ep = self.endpoint orelse return null;
         const qc = api.waitForAccepted(ep, timeout_ms) orelse return null;
@@ -880,7 +911,11 @@ pub const QuicTransport = struct {
     /// Several threads may poll. Polls and stream calls take turns: a call
     /// waits for the polls that run, new polls wait for the call. So a long
     /// `timeout_ms` delays stream calls of other threads by up to that time.
+    ///
+    /// Also frees the connections given to `destroyConnection`, so that a
+    /// server which polls and uses tryAccept() does not collect them.
     pub fn poll(self: *QuicTransport, timeout_ms: u32) !void {
+        self.drainPendingDestroy();
         if (self.endpoint) |ep| {
             const timeout_i32: i32 = if (timeout_ms > std.math.maxInt(i32))
                 std.math.maxInt(i32)
@@ -1062,8 +1097,11 @@ pub const QuicConnection = struct {
     /// is destroyed, also after it is closed. Copy them to keep them longer.
     pub fn getPeerCertificateDer(self: *QuicConnection) ?[]const u8 {
         const qc = self.quic_connection orelse return null;
-        if (!qc.peer_finished_verified) return null;
-        return qc.peer_leaf_cert;
+        // One section for both: see Connection.peer_finished_verified.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        qc.mu.lockUncancelable(io);
+        defer qc.mu.unlock(io);
+        return if (qc.peer_finished_verified) qc.peer_leaf_cert else null;
     }
 
     fn untrackStream(self: *QuicConnection, stream: *QuicStream) bool {
@@ -1247,6 +1285,14 @@ pub const QuicClient = struct {
     /// Streams that the application did not deinit.
     streams: std.ArrayList(*QuicClientStream) = .empty,
     streams_mutex: std.Io.Mutex = .init,
+    // Set these before connecting.
+    /// See QuicConfig.max_idle_timeout_ms.
+    idle_timeout_ms: u32 = 300000,
+    /// See QuicConfig.handshake_timeout_ms; 0 = no limit. `waitForHandshake`
+    /// cannot wait longer than this.
+    handshake_timeout_ms: u32 = quic_defaults.handshake_timeout_ms,
+    /// See QuicConfig.keep_alive_interval_ms.
+    keep_alive_interval_ms: u32 = 0,
 
     /// Initializes a new QUIC client.
     pub fn init(allocator: std.mem.Allocator) QuicClient {
@@ -1271,17 +1317,20 @@ pub const QuicClient = struct {
             self.endpoint = null;
         }
         if (self.quic_config) |cfg| {
+            tls_files.freeCredentials(self.allocator, cfg);
             self.allocator.destroy(cfg);
             self.quic_config = null;
         }
     }
 
     /// Connects to a QUIC server at the specified address and port.
+    /// Connecting again, even after a close, needs `deinit` first.
     pub fn connect(self: *QuicClient, address: []const u8, port: u16) !void {
         return self.connectInsecure(address, port, false);
     }
 
     /// Connects to a QUIC server with optional insecure mode (allows self-signed certificates).
+    /// Connecting again, even after a close, needs `deinit` first.
     pub fn connectInsecure(self: *QuicClient, address: []const u8, port: u16, allow_insecure: bool) !void {
         const normalized_address = if (std.mem.eql(u8, address, "localhost"))
             "127.0.0.1"
@@ -1291,8 +1340,7 @@ pub const QuicClient = struct {
         const server_addr_str = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ normalized_address, port });
         defer self.allocator.free(server_addr_str);
 
-        const cfg = try self.allocator.create(api.QuicConfig);
-        cfg.* = .{
+        const config: api.QuicConfig = .{
             .version = .v1,
             .alpn = &[_][]const u8{"quic-zig/1"},
             .cc = .newreno,
@@ -1305,7 +1353,9 @@ pub const QuicClient = struct {
             .token_expiry_ms = 60000,
             .enable_pacing = false,
             .max_datagram_size = 1200,
-            .max_idle_timeout_ms = 300000,
+            .max_idle_timeout_ms = self.idle_timeout_ms,
+            .handshake_timeout_ms = self.handshake_timeout_ms,
+            .keep_alive_interval_ms = self.keep_alive_interval_ms,
             .max_udp_payload = 1350,
             .cert_path = null,
             .key_path = null,
@@ -1316,22 +1366,21 @@ pub const QuicClient = struct {
             .inline_server_cert_der = null,
             .inline_server_priv_p256 = null,
         };
-        self.quic_config = cfg;
-
-        // Create client endpoint
-        const bind_addr = "0.0.0.0:0";
-        self.endpoint = try api.endpointInit(&self.allocator, bind_addr, cfg);
 
         // With insecure mode, use localhost SNI to match self-signed CN defaults.
         const sni = if (allow_insecure) "localhost" else normalized_address;
-        self.quic_connection = try api.connect(self.endpoint.?, server_addr_str, sni);
-
-        self.is_quic = true;
+        try self.dial(config, server_addr_str, sni);
         self.server_addr = normalized_address;
         self.server_port = port;
     }
 
-    /// Extended connection with custom CA, certificate, and key paths for mutual TLS authentication.
+    /// Connect with certificate validation. The paths name PEM files. `ca` is
+    /// mandatory: only the CAs in it are trusted for this connection, not the
+    /// process-wide trust store. `cert` and `key` go together: the client then
+    /// proves its identity with the first certificate in `cert`; others in that
+    /// file are not sent. A file that cannot be used, or only one of `cert` and
+    /// `key`, is error.CertificateError.
+    /// Connecting again, even after a close, needs `deinit` first.
     pub fn connectEx(self: *QuicClient, address: []const u8, port: u16, ca: ?[]const u8, cert: ?[]const u8, key: ?[]const u8) !void {
         const normalized_address = if (std.mem.eql(u8, address, "localhost"))
             "127.0.0.1"
@@ -1341,8 +1390,6 @@ pub const QuicClient = struct {
         const server_addr_str = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ normalized_address, port });
         defer self.allocator.free(server_addr_str);
 
-        const cfg = try self.allocator.create(api.QuicConfig);
-        errdefer self.allocator.destroy(cfg);
         const has_ca = ca != null;
         if (!has_ca) {
             // Fail closed: do not implicitly disable certificate verification.
@@ -1360,7 +1407,11 @@ pub const QuicClient = struct {
             logger.warn("quic_client: connectEx requires a CA certificate (use connectInsecure for insecure testing)", .{});
             return QuicError.CertificateError;
         }
-        cfg.* = .{
+        if ((cert == null) != (key == null)) {
+            logger.warn("quic_client: a client certificate and its private key go together", .{});
+            return QuicError.CertificateError;
+        }
+        var config: api.QuicConfig = .{
             .version = .v1,
             .alpn = &[_][]const u8{"quic-zig/1"},
             .cc = .newreno,
@@ -1373,10 +1424,13 @@ pub const QuicClient = struct {
             .token_expiry_ms = 60000,
             .enable_pacing = false,
             .max_datagram_size = 1200,
-            .max_idle_timeout_ms = 300000,
+            .max_idle_timeout_ms = self.idle_timeout_ms,
+            .handshake_timeout_ms = self.handshake_timeout_ms,
+            .keep_alive_interval_ms = self.keep_alive_interval_ms,
             .max_udp_payload = 1350,
-            .cert_path = if (cert) |p| p else null,
-            .key_path = if (key) |p| p else null,
+            // A cert_path here would make the endpoint a server.
+            .cert_path = null,
+            .key_path = null,
             .ca_path = ca.?,
             .allow_insecure = false,
             .aead_confidentiality_limit_override = null,
@@ -1384,22 +1438,42 @@ pub const QuicClient = struct {
             .inline_server_cert_der = null,
             .inline_server_priv_p256 = null,
         };
-        self.quic_config = cfg;
 
-        // Create client endpoint
-        const bind_addr = "0.0.0.0:0";
-        self.endpoint = try api.endpointInit(&self.allocator, bind_addr, cfg);
+        // After dial they belong to self.quic_config.
+        errdefer tls_files.freeCredentials(self.allocator, &config);
+        config.inline_ca_chain_der = try tls_files.loadCertificates(self.allocator, ca.?);
+        if (cert) |path| config.inline_client_cert_der = try tls_files.loadCertificate(self.allocator, path);
+        if (key) |path| config.inline_client_priv_key = try tls_files.loadKey(self.allocator, path);
 
-        self.quic_connection = try api.connect(self.endpoint.?, server_addr_str, normalized_address);
-
-        self.is_quic = true;
+        try self.dial(config, server_addr_str, normalized_address);
         self.server_addr = normalized_address;
         self.server_port = port;
     }
 
+    /// Create the endpoint and connect. On failure `self` is unchanged and
+    /// everything is freed, so the caller can connect again. After a success
+    /// it needs `deinit` first: streams may still use the old connection.
+    fn dial(self: *QuicClient, config: api.QuicConfig, server_addr: []const u8, sni: []const u8) !void {
+        if (self.endpoint != null) return error.AlreadyConnected;
+        const cfg = try self.allocator.create(api.QuicConfig);
+        errdefer self.allocator.destroy(cfg);
+        cfg.* = config;
+
+        // The endpoint uses cfg, so it is freed first.
+        const ep = try api.endpointInit(&self.allocator, "0.0.0.0:0", cfg);
+        errdefer api.endpointDeinit(ep);
+        const conn = try api.connect(ep, server_addr, sni);
+
+        self.quic_config = cfg;
+        self.endpoint = ep;
+        self.quic_connection = conn;
+        self.is_quic = true;
+    }
+
     /// Waits for the TLS handshake to complete with a timeout.
-    /// Returns HandshakeFailed at once when the connection is closed, and
-    /// HandshakeError when the time is up.
+    /// Returns HandshakeError after `timeout_secs`, HandshakeTimeout when
+    /// `handshake_timeout_ms` ends the handshake before that, and
+    /// HandshakeFailed at once when it ends for another reason.
     pub fn waitForHandshake(self: *QuicClient, timeout_secs: u32) !void {
         if (!self.is_quic or self.quic_connection == null) {
             return QuicError.InvalidState;
@@ -1410,7 +1484,11 @@ pub const QuicClient = struct {
         while (nanoTimestampCompat() - start < timeout_ns) {
             // poll(10) blocks on epoll/kqueue for up to 10ms — no additional sleep needed (PAR-007)
             try self.endpoint.?.poll(10);
-            if (api.isDrained(self.quic_connection.?)) return QuicError.HandshakeFailed;
+            if (api.isDrained(self.quic_connection.?)) {
+                if (api.closeReason(self.quic_connection.?) != .handshake_timeout) return QuicError.HandshakeFailed;
+                logger.warn("quic_client: no handshake within handshake_timeout_ms = {d}", .{self.handshake_timeout_ms});
+                return QuicError.HandshakeTimeout;
+            }
             if (api.isHandshakeConfirmed(self.quic_connection.?)) return;
         }
         return QuicError.HandshakeError;

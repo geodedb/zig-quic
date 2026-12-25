@@ -89,8 +89,12 @@ pub fn connect(ep: *QuicEndpoint, server_addr: []const u8, server_name: []const 
         // timers, PTO-dirty and pending-handshake sets). Freeing it directly
         // left those entries pointing at freed memory: the next poll or
         // endpoint deinit used it after free. Tear it down through the
-        // endpoint, under its mutex like api.destroy.
+        // endpoint, under its mutex like api.destroy. A poll on another thread
+        // may be working through the PTO-dirty set: pto_lifetime_mu keeps the
+        // connection until that is done (lock order pto_lifetime_mu -> mu).
         const io = std.Io.Threaded.global_single_threaded.io();
+        ep.pto_lifetime_mu.lockUncancelable(io);
+        defer ep.pto_lifetime_mu.unlock(io);
         ep.mu.lockUncancelable(io);
         defer ep.mu.unlock(io);
         ep.destroyConnections(&[_]*Connection{conn});
@@ -124,6 +128,10 @@ pub fn tryAccept(ep: *QuicEndpoint) ?*Connection {
 /// Block until a connection is available or timeout expires.
 /// Returns the accepted connection, or null on timeout.
 /// Caller must ensure poll() is driven on another thread so packets are processed.
+///
+/// The connection may still be in its handshake, unless
+/// `defer_accept_until_stream` is set. Every call must have returned before the
+/// endpoint is closed: closing it does not wake a waiting thread.
 pub fn waitForAccepted(ep: *QuicEndpoint, timeout_ms: u32) ?*Connection {
     const conn = ep.waitForAccepted(timeout_ms) orelse return null;
     startServerSpanIfNeeded(conn);
@@ -263,7 +271,7 @@ pub fn handshakeDoneSeen(conn: *Connection) bool {
 /// and verified the peer's Finished message. This is distinct from handshake
 /// confirmation (§4.1.2) which additionally requires key confirmation.
 pub fn handshakeComplete(conn: *Connection) bool {
-    return conn.peer_finished_verified;
+    return @atomicLoad(bool, &conn.peer_finished_verified, .acquire);
 }
 
 /// Determine if 1-RTT keys are confirmed per QUIC handshake rules.
@@ -279,10 +287,34 @@ pub fn isDrained(conn: *Connection) bool {
     return conn.closed;
 }
 
+/// The error that ended the handshake of a closed connection, or null.
+pub fn handshakeError(conn: *Connection) ?anyerror {
+    // An open connection may have dropped a packet and recorded why.
+    return if (conn.closed) conn.last_handshake_error else null;
+}
+
+/// The code with which the peer refused the handshake (RFC 9000 §20), or null.
+pub fn peerCloseCode(conn: *Connection) ?u64 {
+    return if (conn.closed) conn.peer_close_code else null;
+}
+
+pub const CloseReason = conn_mod.CloseReason;
+
+/// Why the connection ended, or null while it is open.
+///
+/// Writes to a connection that ended return `error.ConnectionClosed`. Reads
+/// return what arrived before, and then the same error.
+pub fn closeReason(conn: *const Connection) ?CloseReason {
+    return conn.closeReason();
+}
+
 /// Retrieve the negotiated ALPN protocol string, if any.
 ///
 /// RFC 9001 §4.6 negotiates application protocols via TLS ALPN. QUIC exposes
 /// the negotiated value to applications for post-handshake dispatch decisions.
+///
+/// Call it only after `handshakeComplete` has returned true: before that, the
+/// handshake may still be storing the value.
 pub fn getNegotiatedAlpn(conn: *Connection) ?[]const u8 {
     return conn.getNegotiatedAlpn();
 }
@@ -291,6 +323,9 @@ pub fn getNegotiatedAlpn(conn: *Connection) ?[]const u8 {
 ///
 /// RFC 9000 §7.4.1 transports parameters in the handshake. We provide access to
 /// the encoded blob so advanced consumers can inspect extension values directly.
+///
+/// Call it only after `handshakeComplete` has returned true: before that, the
+/// handshake may still be storing the value.
 pub fn getPeerTransportParams(conn: *Connection) ?[]const u8 {
     return conn.getPeerTransportParams();
 }
@@ -318,6 +353,10 @@ pub fn maxDatagramPayload(conn: *Connection) usize {
 ///
 /// Per RFC 9221 §5, DATAGRAM reception is unreliable and unordered. The helper
 /// exposes this by returning the raw payload length without imposing ordering.
+///
+/// After `error.WouldBlock`, wait with a time limit and read again: nothing wakes
+/// the caller when the last packet of a closed connection brings no data.
+/// `error.ConnectionClosed` is final.
 pub fn recvDatagram(conn: *Connection, buf: []u8) !usize {
     return conn.popDatagram(buf);
 }
@@ -412,6 +451,8 @@ pub fn openUni(conn: *Connection) !QuicStreamId {
 /// This returns a stream again each time more data has arrived on it. Look the
 /// id up before you start work for it, or use `acceptNewStream`. Do not use
 /// both on one connection: see there.
+///
+/// After `error.WouldBlock`, wait with a time limit and call again; see `readStream`.
 pub fn acceptStream(conn: *Connection) !QuicStreamId {
     return conn.acceptStream();
 }
@@ -436,8 +477,15 @@ pub fn hasIncomingStreams(conn: *const Connection) bool {
     return conn.hasIncomingStreams();
 }
 
-/// Return the lowest numbered stream still open on the connection.
+/// Return a stream that the peer opened and that still has state, or null.
+///
+/// It is the first one in the order of the map, which is not the order of the
+/// stream IDs and can change with each new stream. Other threads may poll or
+/// use the connection meanwhile.
 pub fn getFirstStream(conn: *Connection) ?QuicStreamId {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
     return conn.getFirstStream();
 }
 
@@ -456,6 +504,10 @@ pub fn writeStream(conn: *Connection, stream_id: QuicStreamId, data: []const u8,
 ///
 /// 0 means that no more data will come: the peer finished the stream or reset
 /// it. Use `readStreamResult` where cut-off data must not pass for complete.
+///
+/// After `error.WouldBlock`, wait with a time limit and read again: nothing wakes
+/// the caller when the last packet of a closed connection brings no data.
+/// `error.ConnectionClosed` is final.
 pub fn readStream(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !usize {
     return conn.readStream(stream_id, buffer);
 }
@@ -490,7 +542,15 @@ pub fn readStreamResult(conn: *Connection, stream_id: QuicStreamId, buffer: []u8
 ///
 /// RFC 9000 §3.1 defines half-close semantics using FIN bits. This checks
 /// whether the peer's FIN has been received, not whether we have sent ours.
+/// It is true once all data before the FIN has arrived, also if some of it has
+/// not been read yet: `readStream` returns 0 at the end. Other threads may poll
+/// or use the connection meanwhile. It is also true after a reset by the peer;
+/// see `readStream`.
 pub fn isStreamFinished(conn: *Connection, stream_id: QuicStreamId) bool {
+    // One section for the whole answer: the stream can be retired at any time.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    conn.mu.lockUncancelable(io);
+    defer conn.mu.unlock(io);
     return conn.isStreamFinished(stream_id);
 }
 
@@ -531,13 +591,16 @@ pub fn resetStream(conn: *Connection, stream_id: QuicStreamId, app_error_code: u
 
 /// Remove a connection from all endpoint bookkeeping and free it.
 ///
-/// Locking: when other threads poll `ep`, the caller MUST hold `ep.mu` (and,
-/// like geode, should take `ep.pto_lifetime_mu` first). If a poll worker still
-/// pins the connection, `ep.mu` is released while waiting for that worker and
-/// re-acquired before return (see the lock order on `Endpoint.mu`), so state
-/// read under `ep.mu` before the call must be re-validated after it.
+/// Locking: when other threads poll `ep`, the caller MUST hold
+/// `ep.pto_lifetime_mu` and `ep.mu`, taken in this order. Without the first, a
+/// poll could still be using the connection to recompute its timers. If a poll
+/// worker still pins the connection, `ep.mu` is released while waiting for that
+/// worker and re-acquired before return (see the lock order on `Endpoint.mu`),
+/// so state read under `ep.mu` before the call must be re-validated after it.
 /// Single-threaded callers that poll and destroy on one thread never hold a
 /// pin at this point and need no lock.
+///
+/// All other calls of the application on `conn` must have returned before.
 pub fn destroy(ep: *QuicEndpoint, conn: *Connection) void {
     // Single-element batch — identical teardown to the historical inline body
     // (mark + route-cache clear → remove from accepted/retired/conns → timers →
@@ -548,8 +611,8 @@ pub fn destroy(ep: *QuicEndpoint, conn: *Connection) void {
 /// Tear down many connections in one sweep of the endpoint connection map
 /// instead of one O(map) scan per connection. The server drain loop uses this to
 /// bound the `mu` hold while freeing a connection-churn backlog (acceptor-wedge
-/// fix). Caller MUST hold the endpoint mutex, exactly as for `destroy`; the
-/// mutex may be released and re-acquired inside (see `destroy`).
+/// fix). Caller MUST hold the same two mutexes as for `destroy`; `ep.mu` may be
+/// released and re-acquired inside (see `destroy`).
 pub fn destroyBatch(ep: *QuicEndpoint, conns: []const *Connection) void {
     ep.destroyConnections(conns);
 }

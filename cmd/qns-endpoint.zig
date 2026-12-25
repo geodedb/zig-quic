@@ -422,6 +422,7 @@ fn readResponseStream(
 
         const n = api.readStream(conn, stream_id, tmp[0..]) catch |err| switch (err) {
             error.WouldBlock, error.InvalidStream => 0,
+            error.ConnectionClosed => return false,
         };
         if (n == 0) {
             // readStream returns 0 when FIN is reached and the receive buffer is empty.
@@ -1492,7 +1493,7 @@ pub fn main(init: std.process.Init) !void {
             while (idx < inflight.items.len) {
                 var req = &inflight.items[idx];
                 const n = api.readStream(conn, req.stream_id, tmp[0..]) catch |err| switch (err) {
-                    error.WouldBlock, error.InvalidStream => 0,
+                    error.WouldBlock, error.InvalidStream, error.ConnectionClosed => 0,
                 };
                 if (n > 0) {
                     try req.file_bytes.appendSlice(alloc, tmp[0..n]);

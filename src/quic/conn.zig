@@ -31,6 +31,7 @@ const byteorder = @import("byteorder");
 const reset_token = @import("connection/reset_token.zig");
 const anti_replay = @import("anti_replay.zig");
 const pmtud_mod = @import("connection/pmtud.zig");
+pub const idle_mod = @import("connection/idle.zig");
 const CryptoBuffer = @import("connection/crypto_buffer.zig").CryptoBuffer;
 pub const handshake_order = @import("endpoint/handshake_order.zig");
 
@@ -38,6 +39,14 @@ pub const AckRange = frame.AckRange;
 pub const AckError = @import("connection/methods_b.zig").AckError;
 pub const ackErrorCloseCode = @import("connection/methods_b.zig").ackErrorCloseCode;
 pub const PmtudState = pmtud_mod.PmtudState;
+
+/// PATH_CHALLENGE frames for one path: one per PTO within the time limit of
+/// three PTOs (RFC 9000 §8.2.4).
+pub const max_path_challenges = 3;
+
+/// An address of the peer, and the hash of the connection ID in the map entry
+/// that a change to it added.
+pub const PeerPath = struct { peer: SockAddr, dcid_hash: ?u64 };
 
 pub const ResetTokenEntry = struct {
     sequence: u64,
@@ -60,6 +69,21 @@ pub const ResetTokenEntry = struct {
 
 /// Role of this endpoint for a connection.
 pub const Role = enum { Client, Server };
+
+/// Why a connection ended.
+pub const CloseReason = enum(u8) {
+    /// The peer sent CONNECTION_CLOSE or a stateless reset.
+    closed_by_peer,
+    /// The application closed it, or this endpoint did because of an error; an
+    /// error in the handshake is in `Connection.last_handshake_error`.
+    closed_locally,
+    /// Nothing from the peer for the idle timeout (RFC 9000 §10.1).
+    idle_timeout,
+    /// The handshake took longer than `QuicConfig.handshake_timeout_ms`.
+    handshake_timeout,
+    /// Nothing from the peer for `QuicConfig.dead_conn_reap_ms`.
+    peer_silent,
+};
 
 /// Portable socket address wrapper used by endpoint/connection.
 pub const SockAddr = struct {
@@ -159,6 +183,15 @@ const PnWindow = struct {
     max: u64 = 0,
     have_any: bool = false,
     win: std.bit_set.IntegerBitSet(256) = std.bit_set.IntegerBitSet(256).initEmpty(),
+
+    /// Whether `pn` was not received before. False when it is too old to tell
+    /// (RFC 9000 §12.3).
+    fn isNew(this: *const PnWindow, pn: u64) bool {
+        if (!this.have_any or pn > this.max) return true;
+        const span: u64 = 256;
+        const base: u64 = if (this.max + 1 >= span) this.max + 1 - span else 0;
+        return pn >= base and !this.win.isSet(@intCast(pn - base));
+    }
 
     fn track(this: *PnWindow, pn: u64) void {
         const span: u64 = 256;
@@ -285,6 +318,9 @@ const stream_retire = @import("connection/stream_retire.zig");
 const stream_discard = @import("connection/stream_discard.zig");
 pub const max_remembered_ends = stream_retire.max_remembered_ends;
 pub const StreamRead = @import("connection/stream.zig").StreamRead;
+/// The size of a full handshake datagram, see crypto_retx.zig.
+pub const handshake_datagram_size = crypto_retx.datagram_size;
+pub const max_retry_token = crypto_retx.max_retry_token;
 pub const retx_diag = @import("connection/retx_diag.zig");
 const Segment = stream_mod.Segment;
 pub const StreamRx = stream_mod.StreamRx;
@@ -444,7 +480,7 @@ test "connection init resets default-backed runtime fields from allocator fill b
     try std.testing.expect(c.zero_rtt_keys == null);
     try std.testing.expect(!c.zero_rtt_enabled);
     try std.testing.expect(!c.handshake_done_seen);
-    try std.testing.expect(!c.pending_hs_send);
+    try std.testing.expect(!c.pending_hs_send.load(.acquire));
     try std.testing.expect(!c.packet_pool.in_use[0]);
 }
 
@@ -479,7 +515,7 @@ pub const Connection = struct {
     // completes the handshake sends 1-RTT packets under connection.mu while
     // TLS holds tls_context_mu (SONNY-6654), so nothing that holds
     // connection.mu may wait for tls_context_mu or endpoint_rx_serial_mu
-    // (the Initial/Handshake PTO timer only tries the latter).
+    // (the timers of the handshake only try the latter).
     mu: std.Io.Mutex = std.Io.Mutex.init,
     /// Endpoint threads waiting in `lockForEndpoint` (SONNY-6673).
     mu_endpoint_waiters: std.atomic.Value(u32) = .init(0),
@@ -525,7 +561,9 @@ pub const Connection = struct {
     /// Peer-provided QUIC transport parameters (encoded) cached after validation.
     peer_transport_params_raw: ?[]u8 = null,
     /// The peer's leaf certificate (DER), set when the peer's Finished has
-    /// proven it. Null in test mode, which verifies nothing.
+    /// proven it. Null in test mode, which verifies nothing. Written before
+    /// peer_finished_verified, and unchanged after it: another thread reads it
+    /// only after it saw that flag under `mu`.
     peer_leaf_cert: ?[]u8 = null,
     // Optional pacing flag (from endpoint cfg)
     enable_pacing: bool = false,
@@ -554,7 +592,8 @@ pub const Connection = struct {
     // Cached QUIC Handshake keys for RX/TX once derived
     hs_rx_keys: ?packet.InitialKeys = null,
     hs_tx_keys: ?packet.InitialKeys = null,
-    // 1-RTT application keys
+    // 1-RTT application keys. The send keys, their secret and key phase change
+    // under `mu`, and senders look at them only after peer_finished_verified.
     app_rx_keys: ?packet.AeadKeys = null,
     app_tx_keys: ?packet.AeadKeys = null,
     // Track current TLS application traffic secrets for RX/TX to support Key Update
@@ -621,21 +660,38 @@ pub const Connection = struct {
     /// Installing packet protection keys from a TLS secret failed. TLS has
     /// consumed the message by then, so the handshake cannot continue.
     key_install_error: ?anyerror = null,
+    /// TLS, or what QUIC does with its results, has failed for good: the
+    /// handshake cannot continue. Unlike `last_handshake_error`, not set for
+    /// input that QUIC refuses before TLS sees it.
+    handshake_failed: bool = false,
+    /// Code of the CONNECTION_CLOSE with which the peer ended the handshake.
+    peer_close_code: ?u64 = null,
     /// Deferred handshake output. A client sets it while its Finished waits in
     /// pending_hs_messages, a server while HANDSHAKE_DONE could not be sent.
-    /// On the server, also set when `processInitial`
-    /// calls `sendHandshakePackets` and gets `error.NoHandshakeKeys` — i.e.,
-    /// `pollCrypto(.Handshake)` did not derive `hs_tx_keys` in time. The
-    /// endpoint poll loop drains this flag on subsequent ticks (after the TLS
-    /// state machine has had more cycles via the next inbound CRYPTO frame or
-    /// a follow-up `pollCrypto`) and retries the flush. Without this retry,
-    /// a transient first-tick race strands the connection until the QUIC
-    /// idle timeout expires (the production msft-graph --workers 16
-    /// reproducer that surfaced this bug).
-    pending_hs_send: bool = false,
+    /// On the server, also set when `flushServerFlight` could not send the
+    /// flight because the socket or an allocator was short of buffers. The
+    /// endpoint poll loop then tries again on each poll, and sleeps for a few
+    /// milliseconds at most meanwhile. So it is not set for a connection that
+    /// waits for the peer.
+    ///
+    /// Written under endpoint_rx_serial_mu, and set by an expired HandshakeSend
+    /// timer, which holds Connection.mu instead. An atomic is enough: the timer
+    /// can only lose its `true` to a flush that runs at the same moment, and
+    /// that flush sends the output or defers it again itself.
+    pending_hs_send: std.atomic.Value(bool) = .init(false),
+    /// A lasting socket error held back handshake output, which waits for its
+    /// timer. See `deferHandshakeSend`.
+    hs_send_deferred: std.atomic.Value(bool) = .init(false),
+    /// How many of these timers expired since such output last went out.
+    hs_send_timeouts: std.atomic.Value(u32) = .init(0),
+    /// The timer for it runs. Guarded by Connection.mu.
+    hs_send_timer_armed: bool = false,
     // Temporary demo flag: whether server auto-echo response on stream 0 was sent
     app_echo_sent: bool = false,
     /// Tracks when the TLS engine has verified the peer's Finished, enabling short-header traffic.
+    /// Set under `mu` with a release store, after the 1-RTT keys and
+    /// peer_leaf_cert. Another thread that sees it under `mu`, or with an
+    /// acquire load, also sees what was written before it.
     peer_finished_verified: bool = false,
     server_hello_sent: bool = false,
     /// Track whether we've sent at least one Handshake packet (for key drop timing)
@@ -655,18 +711,36 @@ pub const Connection = struct {
     resumption_secret: ?[32]u8 = null,
     // Connection close state
     closed: bool = false,
-    // Dead-connection reaper (RFC 9000 §10.1/§10.2), opt-in via
-    // QuicConfig.dead_conn_reap_ms. `last_rx_ns` is the monotonic timestamp of the
-    // last inbound packet routed to this connection (0 = none received yet);
-    // stamped on the steady-state short-header RX path. The endpoint reap sweep
-    // closes a connection silent past the budget so a vanished/churned peer's
-    // connection does not linger forever. `stale_swept` is a once-per-connection
-    // latch so a freshly-established server connection sweeps older same-peer
-    // connections exactly once (a churned pod reconnecting from a recycled IP).
-    last_rx_ns: i128 = 0,
+    /// Set before `closed`, and only once: what follows a close is not its
+    /// reason. See `closeReason`.
+    close_reason: std.atomic.Value(u8) = .init(no_close_reason),
+    /// Read by the endpoint's connection sweep: handshake deadline, idle
+    /// timeout (RFC 9000 §10.1) and QuicConfig.dead_conn_reap_ms.
+    idle: idle_mod.IdleTimer = .{},
+    /// Once-per-connection latch: with dead_conn_reap_ms, a freshly
+    /// established server connection closes older connections of the same
+    /// peer address exactly once (a churned pod on a recycled IP).
     stale_swept: bool = false,
+    /// The application holds a pointer (from accept or connect) and frees the
+    /// connection with api.destroy. Otherwise the endpoint frees it.
+    /// Protected by Endpoint.mu.
+    app_owned: bool = false,
+    /// In Endpoint.retired. Protected by Endpoint.mu.
+    retired: bool = false,
+    /// The endpoint's count of half-open connections, while this one is
+    /// counted in it; see `releaseHalfOpenSlot`.
+    half_open_slot: std.atomic.Value(?*std.atomic.Value(u32)) = .init(null),
     // Server-side: whether this connection has been enqueued for accept()
     accepted_enqueued: bool = false,
+    /// The endpoint's count of connections with an unvalidated address, while
+    /// this one is counted in it; see `releaseUnvalidatedSlot`.
+    unvalidated_slot: std.atomic.Value(?*std.atomic.Value(u32)) = .init(null),
+    /// The endpoint's count of open server connections, while this one is
+    /// counted in it. A closed one is not: see `releaseOpenSlot`.
+    open_slot: std.atomic.Value(?*std.atomic.Value(u32)) = .init(null),
+    /// Set when the endpoint's route cache stored this connection, so that
+    /// destroying one that it never stored need not search the cache.
+    in_route_cache: std.atomic.Value(bool) = .init(false),
     // Guard flag to keep deinit idempotent across layered cleanup paths.
     deinit_called: bool = false,
     // Observability span tracking the connection lifetime. When
@@ -726,8 +800,16 @@ pub const Connection = struct {
     rtt_app: recovery.RttState = .{},
     // PTO state
     timer_granularity_ns: u64 = std.time.ns_per_ms,
+    // The fields of the Initial and Handshake timers change under
+    // endpoint_rx_serial_mu, as the keys and the credit that decide about them.
     pto_initial_active: bool = false,
     pto_handshake_active: bool = false,
+    /// The timer expired while another thread held endpoint_rx_serial_mu.
+    pto_initial_missed: std.atomic.Value(bool) = .init(false),
+    pto_handshake_missed: std.atomic.Value(bool) = .init(false),
+    /// The keys and the recovery state of both handshake spaces are gone for
+    /// good: their timers need no further look, and no endpoint_rx_serial_mu.
+    handshake_spaces_discarded: std.atomic.Value(bool) = .init(false),
     pto_app_active: bool = false,
     /// Dirty bit for event-driven PTO arming. Set by packet send/ACK/timer
     /// progress so the endpoint poll loop can skip clean connections.
@@ -885,16 +967,28 @@ pub const Connection = struct {
     address_validated: bool = false,
     bytes_rx_unvalidated: u64 = 0,
     bytes_tx_unvalidated: u64 = 0,
+    /// The anti-amplification limit held back a datagram. The next datagram
+    /// from the client sends what is missing. Atomic: a sender may hold
+    /// Connection.mu or endpoint_rx_serial_mu.
+    amplification_blocked: std.atomic.Value(bool) = .init(false),
+    /// Initial packets still to be answered, once per datagram: with an ACK,
+    /// and on a server with its flight. endpoint_rx_serial_mu.
+    initial_ack_owed: bool = false,
+    initial_flight_owed: bool = false,
     // Retry token buffer - use .empty for safe default (Zig 0.15 ArrayListUnmanaged)
     initial_token: std.ArrayList(u8) = .empty,
     // Retry tracking (RFC 9000 §7.4.1 / RFC 9001 §5.8).
     retry_sent: bool = false,
     retry_received: bool = false,
+    /// Client: a Version Negotiation packet has chosen the version.
+    version_negotiated: bool = false,
     retry_packets_observed: u32 = 0,
     retry_apply_count: u32 = 0,
     retry_reject_integrity: u32 = 0,
     retry_reject_post_handshake: u32 = 0,
     retry_reject_duplicate: u32 = 0,
+    /// Own destination connection ID, or another version.
+    retry_reject_invalid: u32 = 0,
     // Simple path validation & tokens
     /// PATH_CHALLENGE validation state per RFC 9000 §9; true until a matching
     /// PATH_RESPONSE arrives for the outstanding challenge data.
@@ -905,14 +999,29 @@ pub const Connection = struct {
     peer_disable_active_migration: bool = false,
     /// Last PATH_CHALLENGE payload issued (8 bytes, §19.17).
     path_challenge_data: [8]u8 = .{0} ** 8,
+    /// All challenges sent for the current path. A response to any of them
+    /// validates it (RFC 9000 §8.2.3); the first path_validation_attempts
+    /// entries are in use.
+    path_challenges: [max_path_challenges][8]u8 = .{.{0} ** 8} ** max_path_challenges,
     /// Number of PATH_CHALLENGE probes sent for the current validation attempt.
     path_validation_attempts: u8 = 0,
-    /// Maximum PATH_CHALLENGE probes before marking validation failed.
-    path_validation_max_attempts: u8 = 3,
+    /// Maximum PATH_CHALLENGE probes, at most max_path_challenges.
+    path_validation_max_attempts: u8 = max_path_challenges,
     /// Absolute retry/failure deadline in nanoseconds for the outstanding challenge.
     path_validation_deadline_ns: u64 = 0,
+    /// When validation of the current path fails, whatever was sent.
+    path_validation_limit_ns: u64 = 0,
+    /// The endpoint's timer for path_validation_deadline_ns, or 0.
+    path_validation_timer_id: u64 = 0,
     /// True after retries are exhausted without a matching PATH_RESPONSE.
     path_validation_failed: bool = false,
+    /// Hash of the connection ID in the map entry that the last address
+    /// change added for `peer`; null while `peer` is the first address.
+    peer_dcid_hash: ?u64 = null,
+    /// The address to return to while `peer` is not validated (RFC 9000
+    /// §9.3.2). Written like `peer`: under endpoint_rx_serial_mu, Endpoint.mu
+    /// and `mu`.
+    last_validated_path: ?PeerPath = null,
     // Stateless reset tokens advertised by peer via NEW_CONNECTION_ID
     /// Peer-advertised stateless reset tokens (RFC 9000 §10.3, §19.15).
     reset_tokens: std.ArrayList(ResetTokenEntry) = .empty,
@@ -944,9 +1053,12 @@ pub const Connection = struct {
     /// Which bytes of these flights are in flight or acknowledged.
     crypto_recovery: crypto_retx.State = .{},
 
-    // Pending Handshake-level TLS messages (EncryptedExtensions, Certificate, Finished)
-    // popped from TLS but not sent yet (waiting for keys or client send capacity).
+    // Client: Handshake-level TLS messages popped from TLS but not sent yet
+    // (waiting for keys or send capacity). A server keeps its flight in
+    // crypto_retx_initial and crypto_retx_handshake from the start.
     pending_hs_messages: ?[]u8 = null,
+    /// How many bytes of `pending_hs_messages` have been sent.
+    pending_hs_sent: usize = 0,
 
     // Pending Initial packet for coalescing with Handshake packet (RFC 9000 §12.2)
     pending_initial_packet: ?[]u8 = null,
@@ -1137,17 +1249,28 @@ pub const Connection = struct {
     /// RFC 9000 §13.2 requires endpoints to maintain separate ACK tracking for
     /// each packet number space; this feeds the Initial-space ACK encoder.
     pub fn trackRecvPnInitial(self: *Connection, pn_full: u64) void {
-        self.pn_initial.track(pn_full);
+        self.trackRecvPn(&self.pn_initial, pn_full);
     }
     /// Track a received PN in Handshake space for ACK generation. See RFC 9000
     /// §13.2 for per-space ACK maintenance rules.
     pub fn trackRecvPnHandshake(self: *Connection, pn_full: u64) void {
-        self.pn_handshake.track(pn_full);
+        self.trackRecvPn(&self.pn_handshake, pn_full);
+    }
+    /// Whether this 1-RTT packet number is received for the first time.
+    pub fn isNewPnApp(self: *const Connection, pn_full: u64) bool {
+        return self.pn_app.isNew(pn_full);
     }
     /// Track a received PN in App space for ACK generation. RFC 9000 §13.2
     /// requires independent ACK state for the Application packet number space.
     pub fn trackRecvPnApp(self: *Connection, pn_full: u64) void {
-        self.pn_app.track(pn_full);
+        self.trackRecvPn(&self.pn_app, pn_full);
+    }
+
+    /// The callers have authenticated the packet. A replayed one proves
+    /// nothing about the peer, so it does not restart the idle timer.
+    fn trackRecvPn(self: *Connection, window: *PnWindow, pn_full: u64) void {
+        if (window.isNew(pn_full)) self.idle.onReceive(idle_mod.nowNs());
+        window.track(pn_full);
     }
 
     /// Build ACK descriptor (largest + ranges) for Initial space using sliding window.
@@ -1167,6 +1290,7 @@ pub const Connection = struct {
     }
 
     /// Return true when the receive side of the stream has reached FIN.
+    /// The caller holds `mu`.
     pub fn isStreamFinished(self: *Connection, id: u64) bool {
         if (self.streams_rx_init) {
             if (self.streams_rx.getPtr(id)) |rx| return rx.isFinished();
@@ -1307,6 +1431,9 @@ pub const Connection = struct {
         // Initialize PTO state deterministically
         self.pto_initial_active = false;
         self.pto_handshake_active = false;
+        self.pto_initial_missed = .init(false);
+        self.pto_handshake_missed = .init(false);
+        self.handshake_spaces_discarded = .init(false);
         self.pto_app_active = false;
         self.pto_dirty = std.atomic.Value(bool).init(true);
         self.pto_initial_id = 0;
@@ -1367,9 +1494,13 @@ pub const Connection = struct {
         self.peer_disable_active_migration = false;
         self.path_challenge_data = .{0} ** 8;
         self.path_validation_attempts = 0;
-        self.path_validation_max_attempts = 3;
+        self.path_validation_max_attempts = max_path_challenges;
         self.path_validation_deadline_ns = 0;
+        self.path_validation_limit_ns = 0;
+        self.path_validation_timer_id = 0;
         self.path_validation_failed = false;
+        self.peer_dcid_hash = null;
+        self.last_validated_path = null;
         self.reset_tokens = .empty;
         // CC default to NewReno; endpoint can flip use_cubic.
         self.use_cubic = false;
@@ -1382,6 +1513,7 @@ pub const Connection = struct {
         self.crypto_retx_handshake = null;
         self.crypto_recovery = .{};
         self.pending_hs_messages = null;
+        self.pending_hs_sent = 0;
         self.pending_initial_packet = null;
         // Initialize ack_ranges_buf array
         self.ack_ranges_buf = undefined;
@@ -1420,9 +1552,14 @@ pub const Connection = struct {
         self.handshake_done_sent = false;
         self.handshake_done_pn = null;
         self.handshake_done_seen = false;
-        self.pending_hs_send = false;
+        self.pending_hs_send.store(false, .release);
+        self.hs_send_deferred = .init(false);
+        self.hs_send_timeouts = .init(0);
+        self.hs_send_timer_armed = false;
         self.last_handshake_error = null;
         self.key_install_error = null;
+        self.handshake_failed = false;
+        self.peer_close_code = null;
         self.session_ticket_sent = false;
         self.zero_rtt_keys = null;
         self.zero_rtt_enabled = false;
@@ -1434,9 +1571,16 @@ pub const Connection = struct {
         self.server_hello_sent = false;
         self.handshake_packet_sent = false;
         self.closed = false;
-        self.last_rx_ns = 0;
+        self.close_reason = .init(no_close_reason);
+        self.idle = .init(idle_mod.nowNs());
         self.stale_swept = false;
+        self.app_owned = false;
+        self.retired = false;
+        self.half_open_slot = .init(null);
         self.accepted_enqueued = false;
+        self.unvalidated_slot = .init(null);
+        self.open_slot = .init(null);
+        self.in_route_cache = .init(false);
         self.deinit_called = false;
         self.app_echo_sent = false;
         // Initialize connection ID management
@@ -1483,13 +1627,18 @@ pub const Connection = struct {
         self.address_validated = (role == .Client); // Clients don't need address validation
         self.bytes_rx_unvalidated = 0;
         self.bytes_tx_unvalidated = 0;
+        self.amplification_blocked = .init(false);
+        self.initial_ack_owed = false;
+        self.initial_flight_owed = false;
         self.retry_sent = false;
         self.retry_received = false;
+        self.version_negotiated = false;
         self.retry_packets_observed = 0;
         self.retry_apply_count = 0;
         self.retry_reject_integrity = 0;
         self.retry_reject_post_handshake = 0;
         self.retry_reject_duplicate = 0;
+        self.retry_reject_invalid = 0;
         // Initialize crypto offsets
         self.crypto_tx_off_initial = 0;
         self.crypto_tx_off_handshake = 0;
@@ -1560,6 +1709,10 @@ pub const Connection = struct {
     pub fn deinit(self: *Connection) void {
         if (self.deinit_called) return;
         self.deinit_called = true;
+        // Not earlier: until here a closed connection holds its memory.
+        self.releaseUnvalidatedSlot();
+        self.releaseOpenSlot();
+        self.releaseHalfOpenSlot();
 
         // Observability: if a span is still active when the connection is
         // torn down without an explicit close (caller dropped on the
@@ -1730,15 +1883,22 @@ pub const Connection = struct {
         self.crypto_order = .init(if (self.role == .Client) .client else .server);
     }
 
+    /// Pin the connection for a poll worker; false once a destroy has started.
+    /// The caller knows from a lock that it is alive: Endpoint.mu, or the lock
+    /// of a route cache slot or side set that holds it.
+    ///
+    /// Destroying is the reverse: set `endpoint_destroying`, then read the
+    /// refs. Both sides are sequentially consistent, so at least one sees the
+    /// other. With acquire and release alone, both could miss it.
     pub fn acquireEndpointRxRef(self: *Connection) bool {
         while (true) {
             if (self.endpoint_destroying.load(.acquire)) return false;
             const refs = self.endpoint_rx_refs.load(.acquire);
             if (refs == std.math.maxInt(u32)) return false;
-            if (self.endpoint_rx_refs.cmpxchgWeak(refs, refs + 1, .acq_rel, .acquire)) |_| {
+            if (self.endpoint_rx_refs.cmpxchgWeak(refs, refs + 1, .seq_cst, .acquire)) |_| {
                 continue;
             }
-            if (self.endpoint_destroying.load(.acquire)) {
+            if (self.endpoint_destroying.load(.seq_cst)) {
                 self.releaseEndpointRxRef();
                 return false;
             }
@@ -1769,7 +1929,7 @@ pub const Connection = struct {
     /// Refuse new endpoint RX refs from now on. Non-blocking; safe under
     /// `Endpoint.mu`.
     pub fn markEndpointDestroying(self: *Connection) void {
-        self.endpoint_destroying.store(true, .release);
+        self.endpoint_destroying.store(true, .seq_cst);
     }
 
     /// How long `lockForSend` defers to a waiting endpoint thread: at most
@@ -1821,23 +1981,29 @@ pub const Connection = struct {
 
     /// True while at least one poll worker still pins this connection.
     pub fn hasEndpointRxRefs(self: *const Connection) bool {
-        return self.endpoint_rx_refs.load(.acquire) != 0;
+        return self.endpoint_rx_refs.load(.seq_cst) != 0;
     }
 
     /// Block until no poll worker pins this connection. Call only after
     /// `markEndpointDestroying` (otherwise new refs can keep arriving) and
     /// never while holding `Endpoint.mu`.
+    ///
+    /// The caller frees the connection next, so cancelling its task must not
+    /// end the wait. The cancellation takes effect at the task's next
+    /// cancelation point instead.
     pub fn waitEndpointRxRefsDrained(self: *Connection) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        var canceled = false;
+        defer if (canceled) io.recancel();
         while (true) {
-            const refs = self.endpoint_rx_refs.load(.acquire);
+            const refs = self.endpoint_rx_refs.load(.seq_cst);
             if (refs == 0) return;
             const timeout: std.Io.Timeout = .{ .duration = .{
                 .raw = std.Io.Duration.fromNanoseconds(10 * std.time.ns_per_ms),
                 .clock = .awake,
             } };
             io.futexWaitTimeout(u32, &self.endpoint_rx_refs.raw, refs, timeout) catch |err| switch (err) {
-                error.Canceled => return,
+                error.Canceled => canceled = true,
             };
         }
     }
@@ -2158,9 +2324,13 @@ pub const Connection = struct {
     /// Install an optional readable-stream callback. The callback is invoked
     /// after `pushStreamFrame()` releases `Connection.mu`, so it can enqueue
     /// application work without participating in QUIC's connection lock order.
-    /// It runs inside the poll of the endpoint: only hand over the work, and do
-    /// not use the server objects of `transport.zig`, which wait for polls and
-    /// return `error.CalledFromPoll` here.
+    ///
+    /// It runs inside a poll, on a thread that holds a reference to the
+    /// connection: only hand over the work. It must not connect, destroy a
+    /// connection or poll on the same endpoint: that can wait for this thread
+    /// itself. The server objects of `transport.zig` wait for polls and return
+    /// `error.CalledFromPoll` here. `ctx` must outlive the connection, because
+    /// clearRxReadyNotifier does not wait for a callback that is running.
     pub fn setRxReadyNotifier(
         self: *Connection,
         ctx: *anyopaque,
@@ -2191,8 +2361,66 @@ pub const Connection = struct {
         if (self.closed) self.notifyClosed();
     }
 
+    /// Stop counting this connection as one with an unvalidated address. Any
+    /// thread, repeatable.
+    pub fn releaseUnvalidatedSlot(self: *Connection) void {
+        const count = self.unvalidated_slot.swap(null, .acq_rel) orelse return;
+        _ = count.fetchSub(1, .acq_rel);
+    }
+
+    /// Stop counting this connection for `max_connections`. Any thread,
+    /// repeatable.
+    ///
+    /// This happens when it closes, not when it is freed: the application
+    /// frees connections in its own time, and must not lock out new clients by
+    /// that. The application bounds the memory of those it holds by destroying
+    /// them; the others count as `Endpoint.unowned_retired`.
+    fn releaseOpenSlot(self: *Connection) void {
+        const count = self.open_slot.swap(null, .acq_rel) orelse return;
+        _ = count.fetchSub(1, .acq_rel);
+    }
+
+    /// Stop counting this connection as half open. Any thread, repeatable.
+    pub fn releaseHalfOpenSlot(self: *Connection) void {
+        const count = self.half_open_slot.swap(null, .acq_rel) orelse return;
+        _ = count.fetchSub(1, .acq_rel);
+    }
+
+    /// The error for a read that finds nothing. Caller holds `mu` since it
+    /// looked, so that nothing was delivered in between.
+    ///
+    /// ConnectionClosed is final. A poll worker may have taken a packet before
+    /// the close and deliver its frames after it, but it holds an RX reference
+    /// until then; workers that come later drop their packet. So the answer is
+    /// WouldBlock while there are references. The add of 0 orders this check
+    /// before the next worker's reference and its look at `closed`.
+    pub fn nothingReceived(self: *Connection) error{ WouldBlock, ConnectionClosed } {
+        if (!self.closed or self.endpoint_rx_refs.fetchAdd(0, .acq_rel) != 0) return error.WouldBlock;
+        return error.ConnectionClosed;
+    }
+
+    const no_close_reason = std.math.maxInt(u8);
+
+    /// Why the connection ended, null while it is open.
+    pub fn closeReason(self: *const Connection) ?CloseReason {
+        if (!self.closed) return null;
+        const reason = self.close_reason.load(.acquire);
+        return if (reason == no_close_reason) .closed_locally else @enumFromInt(reason);
+    }
+
+    /// For a caller that closes right after it.
+    pub fn setCloseReason(self: *Connection, reason: CloseReason) void {
+        _ = self.close_reason.cmpxchgStrong(no_close_reason, @intFromEnum(reason), .acq_rel, .monotonic);
+    }
+
     pub fn markClosed(self: *Connection) void {
+        self.markClosedBecause(.closed_locally);
+    }
+
+    pub fn markClosedBecause(self: *Connection, reason: CloseReason) void {
+        self.setCloseReason(reason);
         self.closed = true;
+        self.releaseOpenSlot();
         self.notifyClosed();
     }
 
@@ -2217,34 +2445,26 @@ pub const Connection = struct {
         if (integ_limit) |v| self.aead_integrity_limit = v;
     }
 
-    /// Return true if anti-amplification budget permits sending (server before validation).
-    /// RFC 9000 §8.1 caps a server's response to three times the amount of data
-    /// received before the client address is validated. Uses division (tx/3 <=
-    /// rx) to avoid overflow for very large counters.
-    ///
-    /// Localhost exemption: when `exempt_localhost` is true (default), loopback
-    /// addresses are always permitted. This mirrors `overAmplification()`.
+    /// Bytes that may still be sent to an address that is not validated: three
+    /// times the bytes received from it, less those sent (RFC 9000 §8.1). No
+    /// limit applies after validation, nor on loopback while
+    /// `exempt_localhost` is set (QuicConfig.exempt_localhost, default true).
+    fn amplificationCredit(self: *const Connection) u64 {
+        if (self.address_validated or (self.exempt_localhost and self.isLocalhost())) return std.math.maxInt(u64);
+        const limit = @as(u128, self.bytes_rx_unvalidated) * 3;
+        return @intCast(@min(limit -| self.bytes_tx_unvalidated, std.math.maxInt(u64)));
+    }
+
+    /// Whether a datagram of `len` bytes stays within the anti-amplification
+    /// limit. Every send checks this in `transmit` (methods_a.zig).
+    pub fn withinAmplification(self: *const Connection, len: usize) bool {
+        return len <= self.amplificationCredit();
+    }
+
+    /// Whether the anti-amplification limit leaves room for any byte. A packet
+    /// may still be too large, so `send` can refuse it nevertheless.
     pub fn canSendUnderAmplification(self: *const Connection) bool {
-        if (self.address_validated) return true;
-
-        // Exempt localhost connections from amplification protection when configured.
-        // Controlled by QuicConfig.exempt_localhost (default true) so operators can
-        // enforce strict RFC 9000 §8.1 even on loopback for conformance testing.
-        const is_local = self.isLocalhost();
-        if (self.exempt_localhost and is_local) return true;
-
-        const result = (self.bytes_tx_unvalidated / 3) <= self.bytes_rx_unvalidated;
-
-        logger.debugPrint("[AMPLIFICATION] validated={} isLocalhost={} rx={} tx={} tx/3={} allow={}\n", .{
-            false,
-            is_local,
-            self.bytes_rx_unvalidated,
-            self.bytes_tx_unvalidated,
-            self.bytes_tx_unvalidated / 3,
-            result,
-        });
-
-        return result;
+        return self.withinAmplification(1);
     }
 
     /// Length in bytes of the packet number field of 1-RTT packet `pn`.
@@ -2307,22 +2527,9 @@ pub const Connection = struct {
         return false;
     }
 
-    /// Return true if we are currently over the anti-amplification limit.
-    /// RFC 9000 §8.1 states that an endpoint must limit the data it sends to
-    /// thrice the amount received until validation, unless exempt (e.g.,
-    /// localhost in our implementation-specific carve-out).
-    /// Return true if currently exceeding allowed 3x amplification limit.
+    /// Whether the anti-amplification limit is used up.
     pub fn overAmplification(self: *const Connection) bool {
-        if (self.address_validated) return false;
-
-        // CANARY: REQ=REQ-TRANSPORT-001; FEATURE="AmplificationProtection"; ASPECT=LocalhostExemption; STATUS=IMPLEMENTED; OWNER=transport; UPDATED=2025-10-15
-        // Exempt localhost connections from amplification protection when configured (#124).
-        // Controlled by QuicConfig.exempt_localhost (default true) so operators can
-        // enforce strict RFC 9000 §8.1 even on loopback for conformance testing.
-        if (self.exempt_localhost and self.isLocalhost()) return false;
-
-        // Apply standard amplification protection for non-localhost connections
-        return (self.bytes_tx_unvalidated / 3) > self.bytes_rx_unvalidated;
+        return !self.canSendUnderAmplification();
     }
 
     /// Saturating add to RX unvalidated counter to avoid wrap.
@@ -2333,9 +2540,8 @@ pub const Connection = struct {
         if (self.address_validated or n == 0) return;
         const max = std.math.maxInt(u64);
         const add: u64 = @intCast(n);
-        // Handshake recovery waits while the budget is spent.
-        const was_over = self.overAmplification();
-        defer if (was_over) self.markPtoDirty();
+        // Handshake recovery waits while the credit is too small for a probe.
+        defer self.markPtoDirty();
         if (self.bytes_rx_unvalidated > max - add) {
             self.bytes_rx_unvalidated = max;
         } else {
@@ -2381,11 +2587,19 @@ pub const Connection = struct {
     pub const sendHandshakeDoneControl = methods_a.sendHandshakeDoneControl;
     pub const storePeerLeafCertificate = methods_a.storePeerLeafCertificate;
     pub const send = methods_a.send;
+    pub const maxCryptoChunk = methods_crypto.maxCryptoChunk;
+    pub const packetOverhead = methods_crypto.packetOverhead;
     pub const sendInitialCrypto = methods_a.sendInitialCrypto;
     pub const sendHandshakeCrypto = methods_a.sendHandshakeCrypto;
     pub const flushClientHandshakeCrypto = methods_a.flushClientHandshakeCrypto;
     pub const pushCrypto = methods_a.pushCrypto;
-    pub const isRetryableSendError = methods_a.isRetryableSendError;
+    pub const SendRetry = methods_a.SendRetry;
+    pub const sendRetry = methods_a.sendRetry;
+    pub const classifiedSendError = methods_a.classifiedSendError;
+    pub const deferHandshakeSend = methods_a.deferHandshakeSend;
+    pub const armHandshakeSendTimer = methods_a.armHandshakeSendTimer;
+    pub const handshakeSendTimerExpired = methods_a.handshakeSendTimerExpired;
+    pub const noteHandshakeSent = methods_a.noteHandshakeSent;
     pub const dropHandshakeKeysAfterDone = methods_a.dropHandshakeKeysAfterDone;
     pub const acceptPeerTransportParameters = methods_a.acceptPeerTransportParameters;
     pub const handleInitialCrypto = methods_a.handleInitialCrypto;
@@ -2408,10 +2622,14 @@ pub const Connection = struct {
     pub const setPtoExpiredInitial = methods_a.setPtoExpiredInitial;
     pub const setPtoExpiredHandshake = methods_a.setPtoExpiredHandshake;
     pub const setPtoExpiredApp = methods_a.setPtoExpiredApp;
+    pub const sendDirect = methods_a.sendDirect;
+    pub const sendThrough = methods_a.sendThrough;
     pub const sendPathChallenge = methods_a.sendPathChallenge;
     pub const sendPathChallengeAt = methods_a.sendPathChallengeAt;
     pub const onPathValidationTimeout = methods_a.onPathValidationTimeout;
     pub const onPathResponse = methods_a.onPathResponse;
+    pub const resetPathValidation = methods_a.resetPathValidation;
+    pub const probePathBeingLeft = methods_a.probePathBeingLeft;
     pub const sendControlFrames = methods_a.sendControlFrames;
     pub const enable0RTT = methods_a.enable0RTT;
     pub const accept0RTT = methods_a.accept0RTT;
@@ -2437,6 +2655,7 @@ pub const Connection = struct {
     pub const teardownStream = methods_b.teardownStream;
     pub const onAckReceived = methods_b.onAckReceived;
     pub const onAckReceivedSpace = methods_b.onAckReceivedSpace;
+    pub const checkAck = methods_b.checkAck;
     pub const trackedPacketLost = methods_b.trackedPacketLost;
     pub const resetPtoBackoffInitial = methods_b.resetPtoBackoffInitial;
     pub const resetPtoBackoffHandshake = methods_b.resetPtoBackoffHandshake;
@@ -2446,7 +2665,7 @@ pub const Connection = struct {
     pub const cancelPtoApp = methods_b.cancelPtoApp;
     pub const discardSpaceRecovery = methods_b.discardSpaceRecovery;
     pub const handshakePtoDue = methods_b.handshakePtoDue;
-    pub const computeAndMaybeArmLossTimer = methods_b.computeAndMaybeArmLossTimer;
+    pub const armRecoveryTimers = methods_b.armRecoveryTimers;
     pub const onLossTimerExpired = methods_b.onLossTimerExpired;
     pub const computeAndMaybeArmPto = methods_b.computeAndMaybeArmPto;
     pub const appPtoDue = methods_b.appPtoDue;
@@ -2461,14 +2680,20 @@ pub const Connection = struct {
     pub const canSendCrypto = methods_crypto.canSendCrypto;
     pub const flushEarlyClose = methods_crypto.flushEarlyClose;
     pub const unlockRxSerial = methods_crypto.unlockRxSerial;
+    pub const handshakeProbeBlocked = methods_crypto.handshakeProbeBlocked;
     pub const handshakePtoDeadlineNs = methods_crypto.handshakePtoDeadlineNs;
+    pub const handshakePtoDeadlineLazy = methods_crypto.handshakePtoDeadlineLazy;
     pub const noteCryptoSent = methods_crypto.noteCryptoSent;
+    pub const adoptFlight = methods_crypto.adoptFlight;
+    pub const unsentCrypto = methods_crypto.unsentCrypto;
+    pub const repeatServerHello = methods_crypto.repeatServerHello;
+    pub const hasUnsentFlight = methods_crypto.hasUnsentFlight;
     pub const notePendingInitialSent = methods_crypto.notePendingInitialSent;
     pub const onAckCrypto = methods_crypto.onAckCrypto;
     pub const pollTlsCrypto = methods_crypto.pollTlsCrypto;
     pub const resendLostCrypto = methods_crypto.resendLostCrypto;
+    pub const sendInitialFlight = methods_crypto.sendInitialFlight;
     pub const resetCryptoRecovery = methods_crypto.resetCryptoRecovery;
-    pub const retainFlight = methods_crypto.retainFlight;
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;
     pub const sendConnectionClose = methods_b.sendConnectionClose;
     pub const closeByApplication = methods_b.closeByApplication;

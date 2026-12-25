@@ -576,6 +576,7 @@ pub fn bind(comptime Connection: type) type {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.lockForSend();
             defer self.mu.unlock(io);
+            if (self.closed) return error.ConnectionClosed;
             if (!self.hasConfirmedAppTxKeys()) return error.KeysNotReady;
             try self.checkDatagramSize(data.len);
             const tx = self.app_tx_keys.?;
@@ -642,6 +643,7 @@ pub fn bind(comptime Connection: type) type {
         /// `max_aborted_local_streams` streams that we tore down; MAX_STREAMS
         /// does not help then, and no STREAMS_BLOCKED is sent.
         pub fn openStreamUnlocked(self: *Connection, bidi: bool) !u64 {
+            if (self.closed) return error.ConnectionClosed;
             if (bidi) {
                 if (self.opened_bidi >= self.peer_max_streams_bidi) {
                     // #163: stack buffer for single STREAMS_BLOCKED_BIDI frame (< 16 bytes).
@@ -758,6 +760,7 @@ pub fn bind(comptime Connection: type) type {
 
         /// Internal unlocked version of writeStream (caller must hold mu)
         pub fn writeStreamUnlocked(self: *Connection, id: u64, data: []const u8, fin: bool) !usize {
+            if (self.closed) return error.ConnectionClosed;
             // Support multi-chunk writes: caller may pass > max_payload; we send one chunk per call.
             // Higher-level loop (server echo) retries remaining bytes.
             trace("DEBUG writeStream: stream_id={}, data_len={}, fin={}\n", .{ id, data.len, fin });
@@ -993,8 +996,8 @@ pub fn bind(comptime Connection: type) type {
             return to_send;
         }
 
-        /// Read from STREAM into buf; returns number of bytes or WouldBlock.
-        /// Read reassembled bytes from a stream into buf; returns number copied or WouldBlock.
+        /// Read reassembled bytes from a stream into buf; returns number copied,
+        /// WouldBlock, or ConnectionClosed when no more can arrive.
         /// GAP-0200: Thread-safe - acquires connection mutex
         pub fn readStream(self: *Connection, id: u64, buf: []u8) !usize {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -1044,7 +1047,7 @@ pub fn bind(comptime Connection: type) type {
             if (s.available() == 0) {
                 // If FIN offset reached and no buffered data remains, surface FIN as 0-length read.
                 if (s.isFinished()) return 0;
-                return error.WouldBlock;
+                return self.nothingReceived();
             }
             const n = s.readInto(buf);
             s.trimInbox(self.allocator.*);
@@ -1098,6 +1101,7 @@ pub fn bind(comptime Connection: type) type {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             _ = app_error_code;
+            if (self.closed) return error.ConnectionClosed;
             if (id == 0) {
                 if (self.isStreamRetired(id) or !self.stream_send_state.canWrite() or self.stream_send_aborted) return error.StreamStopped;
             } else {
@@ -1155,6 +1159,7 @@ pub fn bind(comptime Connection: type) type {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
+            if (self.closed) return error.ConnectionClosed;
             // Validate stream exists
             if (id == 0) {
                 if (self.isStreamRetired(id) or !self.stream_send_state.canWrite() or self.stream_send_aborted) return error.StreamStopped;
@@ -1422,6 +1427,25 @@ pub fn bind(comptime Connection: type) type {
             return self.onAckReceivedSpace(.Application, largest, first_range, ranges, null);
         }
 
+        /// ACK ranges per RFC 9000 §19.3.1, as inclusive intervals. Passing
+        /// ranges (not an enumeration of packet numbers, formerly capped at
+        /// 256) lets recovery acknowledge every packet the frame covers.
+        fn sentIntervals(self: *const Connection, space: recovery.PacketNumberSpace, largest: u64, first_range: u64, ranges: []const frame.AckRange, out: *[frame_ack_max_ranges + 1]AckedInterval) AckError![]AckedInterval {
+            const next_pn = switch (space) {
+                .Initial => self.pn_initial_tx,
+                .Handshake => self.pn_handshake_tx,
+                .Application => self.pn_app_tx,
+            };
+            if (largest >= next_pn) return error.AckOfUnsentPacket;
+            return ackedIntervals(largest, first_range, ranges, out);
+        }
+
+        /// Whether onAckReceivedSpace accepts an ACK frame. Changes nothing.
+        pub fn checkAck(self: *const Connection, space: recovery.PacketNumberSpace, largest: u64, first_range: u64, ranges: []const frame.AckRange) AckError!void {
+            var interval_buf: [frame_ack_max_ranges + 1]AckedInterval = undefined;
+            _ = try sentIntervals(self, space, largest, first_range, ranges, &interval_buf);
+        }
+
         /// Generalized ACK handler that wires through Recovery for the given PN space.
         /// Handle acknowledgment in a specific PN space including RTT update, loss detection,
         /// ECN counters, key update finalization, and PMTUD probe validation.
@@ -1431,17 +1455,8 @@ pub fn bind(comptime Connection: type) type {
         /// packets lost, over and over, and complete a pending key update.
         /// On error the caller closes with ackErrorCloseCode().
         pub fn onAckReceivedSpace(self: *Connection, space: recovery.PacketNumberSpace, largest: u64, first_range: u64, ranges: []const frame.AckRange, ecn: ?frame.EcnCounts) AckError!void {
-            const next_pn = switch (space) {
-                .Initial => self.pn_initial_tx,
-                .Handshake => self.pn_handshake_tx,
-                .Application => self.pn_app_tx,
-            };
-            if (largest >= next_pn) return error.AckOfUnsentPacket;
-            // ACK ranges per RFC 9000 §19.3.1, as inclusive intervals. Passing
-            // ranges (not an enumeration of packet numbers, formerly capped at
-            // 256) lets recovery acknowledge every packet the frame covers.
             var interval_buf: [frame_ack_max_ranges + 1]AckedInterval = undefined;
-            const intervals = try ackedIntervals(largest, first_range, ranges, &interval_buf);
+            const intervals = try sentIntervals(self, space, largest, first_range, ranges, &interval_buf);
             self.markPtoDirty(); // #182: notify endpoint dirty-set
             if (space == .Application) {
                 dropAckedStreamTracking(self, intervals);
@@ -1543,7 +1558,8 @@ pub fn bind(comptime Connection: type) type {
         /// §4.9): drop that space's loss recovery state and stop its PTO
         /// (RFC 9002 §6.4). Without this its packets stayed in flight for
         /// ever, and the PTO backoff their probes raised (shared with the
-        /// application space) was never reset.
+        /// application space) was never reset. The caller has dropped the keys
+        /// and holds endpoint_rx_serial_mu.
         pub fn discardSpaceRecovery(self: *Connection, space: recovery.PacketNumberSpace) void {
             const released = self.rec.discardSpaceAndReportCredit(space);
             switch (space) {
@@ -1557,6 +1573,10 @@ pub fn bind(comptime Connection: type) type {
                 },
                 .Application => unreachable,
             }
+            // Not when the handshake completes: a client keeps its Finished,
+            // and the timer for it, until HANDSHAKE_DONE arrives.
+            if (space == .Handshake and self.initial_keys_dropped and self.hs_rx_keys == null and self.hs_tx_keys == null)
+                self.handshake_spaces_discarded.store(true, .release);
             self.markPtoDirty();
             if (released) wakeCreditWaiters(self);
         }
@@ -1570,32 +1590,40 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// As ptoDelayMs, but the Initial and Handshake spaces may also need a
-        /// probe with nothing in flight. That is decided from state which the
-        /// receive path changes under endpoint_rx_serial_mu. Never wait for it
-        /// here, where Connection.mu is held: try again on the next poll.
+        /// probe with nothing in flight. Caller holds endpoint_rx_serial_mu.
         fn handshakeDelayMs(self: *Connection, space: recovery.PacketNumberSpace) ?u32 {
-            if (self.overAmplification()) return null; // see handshakePtoDeadlineNs
-            if (self.rec.ptoDeadlineNs(space) == null) {
-                if (!self.canSendCrypto(space)) return null;
-                if (!self.endpoint_rx_serial_mu.tryLock()) {
-                    self.markPtoDirty();
-                    return null;
-                }
-                defer self.unlockRxSerial();
-                return deadlineDelayMs(self.handshakePtoDeadlineNs(space, nowNs()) orelse return null);
-            }
-            return ptoDelayMs(self, space);
+            // One value for the start of the wait and for the delay.
+            var now_ns: ?u64 = null;
+            const deadline = self.handshakePtoDeadlineLazy(space, &now_ns) orelse return null;
+            return if (now_ns) |now| delayMsFrom(now, deadline) else deadlineDelayMs(deadline);
         }
 
-        fn nowNs() u64 {
-            return @intCast(@max(0, compat.nanoTimestamp()));
+        /// Arm the timers that `self` needs now. Caller holds Connection.mu.
+        ///
+        /// Until the handshake keys are gone, this is decided from state that
+        /// the receive path changes under endpoint_rx_serial_mu: keys, the
+        /// credit for an address that is not validated, the RTT, and the
+        /// timers of the discarded spaces. Never wait for that mutex here,
+        /// where Connection.mu is held: try again on the next poll.
+        pub fn armRecoveryTimers(self: *Connection, ep: anytype) void {
+            const in_handshake = !self.handshake_spaces_discarded.load(.acquire);
+            if (in_handshake and !self.endpoint_rx_serial_mu.tryLock()) return self.markPtoDirty();
+            defer if (in_handshake) self.unlockRxSerial();
+            self.armHandshakeSendTimer(ep);
+            if (computeAndMaybeArmLossTimer(self, ep, in_handshake)) return;
+            if (in_handshake) {
+                self.computeAndMaybeArmPtoInitial(ep);
+                self.computeAndMaybeArmPtoHandshake(ep);
+            }
+            self.computeAndMaybeArmPto(ep);
         }
 
         /// Loss deadlines take priority over PTO (RFC 9002 A.8). Called with
-        /// Connection.mu held from the endpoint's dirty-connection pass.
+        /// Connection.mu held from the endpoint's dirty-connection pass, and
+        /// with endpoint_rx_serial_mu if `in_handshake`.
         /// Return true while a loss deadline exists, including allocation
         /// failure, so it cannot be misinterpreted as a PTO expiration.
-        pub fn computeAndMaybeArmLossTimer(self: *Connection, ep: anytype) bool {
+        fn computeAndMaybeArmLossTimer(self: *Connection, ep: anytype, in_handshake: bool) bool {
             const earliest = self.rec.earliestLossTime();
             if (earliest == null) {
                 if (self.loss_timer_id != 0) _ = ep.cancelTimer(self.loss_timer_id);
@@ -1606,14 +1634,16 @@ pub fn bind(comptime Connection: type) type {
 
             // Suspending PTO must preserve backoff. The public cancelPto*
             // helpers reset counters and therefore do not apply here.
-            if (self.pto_initial_id != 0) _ = ep.cancelTimer(self.pto_initial_id);
-            if (self.pto_handshake_id != 0) _ = ep.cancelTimer(self.pto_handshake_id);
+            if (in_handshake) {
+                if (self.pto_initial_id != 0) _ = ep.cancelTimer(self.pto_initial_id);
+                if (self.pto_handshake_id != 0) _ = ep.cancelTimer(self.pto_handshake_id);
+                self.pto_initial_active = false;
+                self.pto_handshake_active = false;
+                self.pto_initial_id = 0;
+                self.pto_handshake_id = 0;
+            }
             if (self.pto_app_id != 0) _ = ep.cancelTimer(self.pto_app_id);
-            self.pto_initial_active = false;
-            self.pto_handshake_active = false;
             self.pto_app_active = false;
-            self.pto_initial_id = 0;
-            self.pto_handshake_id = 0;
             self.pto_app_id = 0;
             if (self.loss_timer_id != 0 and self.loss_timer_deadline_ns == earliest) return true;
             if (self.loss_timer_id != 0) _ = ep.cancelTimer(self.loss_timer_id);
@@ -1648,7 +1678,10 @@ pub fn bind(comptime Connection: type) type {
         }
 
         fn deadlineDelayMs(deadline: u64) u32 {
-            const now: u64 = @intCast(@max(0, compat.nanoTimestamp()));
+            return delayMsFrom(@intCast(@max(0, compat.nanoTimestamp())), deadline);
+        }
+
+        fn delayMsFrom(now: u64, deadline: u64) u32 {
             const ms = std.time.ns_per_ms;
             const target = deadline / ms + @as(u64, @intFromBool(deadline % ms != 0));
             return @intCast(std.math.clamp(target -| (now / ms), 1, std.math.maxInt(u32)));
@@ -1751,8 +1784,10 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// Compute PTO for Initial space and arm timer if not active.
-        /// Recompute PTO for Initial space only and arm timer.
+        /// Recompute PTO for Initial space only and arm timer. Caller holds
+        /// endpoint_rx_serial_mu.
         pub fn computeAndMaybeArmPtoInitial(self: *Connection, ep: anytype) void {
+            if (self.pto_initial_missed.swap(false, .acq_rel)) self.pto_initial_active = false;
             // Fast path: skip syscall + computation if already armed or keys dropped
             if (self.pto_initial_active or self.initial_keys_dropped) return;
             const delay_ms = handshakeDelayMs(self, .Initial) orelse return;
@@ -1760,8 +1795,10 @@ pub fn bind(comptime Connection: type) type {
             self.pto_initial_id = ep.scheduleConnPto(self, .PtoInitial, delay_ms) catch 0;
         }
         /// Compute PTO for Handshake space and arm timer if not active.
-        /// Recompute PTO for Handshake space only and arm timer.
+        /// Recompute PTO for Handshake space only and arm timer. Caller holds
+        /// endpoint_rx_serial_mu.
         pub fn computeAndMaybeArmPtoHandshake(self: *Connection, ep: anytype) void {
+            if (self.pto_handshake_missed.swap(false, .acq_rel)) self.pto_handshake_active = false;
             // Fast path: skip syscall + computation if already armed or handshake keys gone
             if (self.closed or self.pto_handshake_active) return;
             // Skip if handshake TX keys are already dropped (connection is established)
@@ -1899,7 +1936,9 @@ pub fn bind(comptime Connection: type) type {
 
         /// Close the connection with an application error code using a 1-RTT CONNECTION_CLOSE.
         /// Build and send CONNECTION_CLOSE (application or transport) with reason string.
+        /// No effect on a connection that ended already.
         pub fn sendConnectionClose(self: *Connection, app_error_code: u64, reason: []const u8) !void {
+            if (self.closed) return;
             logger.debugPrint("DEBUG: sendConnectionClose called with error_code={}, reason=\"{s}\"\n", .{ app_error_code, reason });
             if (!self.hasConfirmedAppTxKeys()) return error.KeysNotReady;
             const tx = self.app_tx_keys.?;
@@ -1990,7 +2029,9 @@ pub fn bind(comptime Connection: type) type {
         /// HANDSHAKE_DONE) from the step that completes the handshake, while
         /// the application may already be writing; every 1-RTT packet number,
         /// and so AEAD nonce, is allocated under the mutex (RFC 9000 §12.3,
-        /// RFC 9001 §5.3; SONNY-6654). Callers hold tls_context_mu or no lock.
+        /// RFC 9001 §5.3; SONNY-6654). Callers hold
+        /// endpoint_rx_serial_mu (see discardSpaceRecovery), and tls_context_mu
+        /// or no other lock.
         pub fn deriveAppKeys(self: *Connection, client_app: ks.Secret, server_app: ks.Secret, version_v2: bool) void {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.lockForEndpoint();

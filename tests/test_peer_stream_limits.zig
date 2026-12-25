@@ -95,6 +95,7 @@ fn awaitData(pair: *Pair, conn: *Connection, id: u64, buf: []u8) !usize {
         try pair.poll();
         return conn.readStream(id, buf) catch |err| switch (err) {
             error.WouldBlock, error.InvalidStream => continue,
+            error.ConnectionClosed => return err,
         };
     }
     return error.DataTimeout;
@@ -379,6 +380,7 @@ fn readFromServer(run: *ServerRun, pair: *Pair, id: u64, buf: []u8, want: usize)
         try pair.pollClient();
         n += pair.conn.readStream(id, buf[n..]) catch |err| switch (err) {
             error.WouldBlock, error.InvalidStream => 0,
+            error.ConnectionClosed => return err,
         };
         if (run.done.load(.acquire)) {
             try run.result;

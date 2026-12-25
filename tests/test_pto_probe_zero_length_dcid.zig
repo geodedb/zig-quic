@@ -7,6 +7,25 @@ const frame = @import("quic_frame");
 const ks = @import("quic_tls");
 const test_certs = @import("test_certs");
 
+/// RFC 9000 §14.1: a client pads the datagram of its Initial to this size.
+const min_initial_datagram = 1200;
+
+/// Take what the server sent. A datagram must start with a long header packet
+/// of `packet_type`; a probe also repeats the data of the other packet number
+/// space (RFC 9002 §6.2.4). No datagram may have a destination connection ID.
+fn expectProbes(ep: *endpoint.Endpoint, alloc: std.mem.Allocator, packet_type: u8) !void {
+    var probed = false;
+    while (ep.capturePop()) |captured| {
+        defer alloc.free(captured.bytes);
+        const first = captured.bytes[0];
+        try std.testing.expect((first & 0x80) != 0); // Long header
+        if ((first >> 4) & 0x03 == packet_type) probed = true;
+        // The length of the ID follows the first byte and the version.
+        try std.testing.expectEqual(@as(u8, 0), captured.bytes[5]);
+    }
+    try std.testing.expect(probed);
+}
+
 // Regression test for TLS Error 266 (0x010a)
 // Verify that the server can send PTO probes for Initial packets when the client
 // uses a zero-length Source Connection ID, per RFC 9000 §12.2.
@@ -46,6 +65,8 @@ test "server sends PTO probe with zero-length DCID" {
     defer crypto_payload.deinit(alloc);
     const w = compat.arrayListWriter(&crypto_payload, alloc);
     _ = try (frame.Frame{ .crypto = .{ .offset = 0, .data = ch_bytes } }).write(w);
+    // PADDING frames; header and AEAD tag come on top.
+    try crypto_payload.appendNTimes(alloc, 0, min_initial_datagram - crypto_payload.items.len);
 
     const initial_pkt = try packet.encodeInitialProtected(
         alloc,
@@ -94,26 +115,7 @@ test "server sends PTO probe with zero-length DCID" {
     // This tests that sendPtoProbe() doesn't early-return for zero-length DCID
     try ep.sendPtoProbe(conn.?, .PtoInitial);
 
-    // Verify that a PTO probe was actually sent (captured)
-    const pto_capture_count = ep.captureLen();
-    try std.testing.expect(pto_capture_count > 0);
-
-    // Pop and verify the PTO probe packet
-    const pto_cap = ep.capturePop();
-    try std.testing.expect(pto_cap != null);
-    const pto_pkt = pto_cap.?;
-    defer alloc.free(pto_pkt.bytes);
-
-    // Verify it's a valid Initial packet with zero-length DCID
-    const first = pto_pkt.bytes[0];
-    try std.testing.expect((first & 0x80) != 0); // Long header
-    const packet_type = (first >> 4) & 0x03;
-    try std.testing.expectEqual(@as(u8, 0), packet_type); // Initial packet (type 0)
-
-    // Parse to verify DCID length is 0
-    const offset: usize = 5; // Skip first byte + version (4 bytes)
-    const dcid_len = pto_pkt.bytes[offset];
-    try std.testing.expectEqual(@as(u8, 0), dcid_len); // DCID must be zero-length
+    try expectProbes(&ep, alloc, 0);
 }
 
 // Test that Handshake PTO probes also work with zero-length DCID
@@ -148,6 +150,8 @@ test "server sends Handshake PTO probe with zero-length DCID" {
     defer crypto_payload.deinit(alloc);
     const w = compat.arrayListWriter(&crypto_payload, alloc);
     _ = try (frame.Frame{ .crypto = .{ .offset = 0, .data = ch_bytes } }).write(w);
+    // PADDING frames; header and AEAD tag come on top.
+    try crypto_payload.appendNTimes(alloc, 0, min_initial_datagram - crypto_payload.items.len);
 
     const initial_pkt = try packet.encodeInitialProtected(
         alloc,
@@ -184,28 +188,10 @@ test "server sends Handshake PTO probe with zero-length DCID" {
         alloc.free(cap.bytes);
     }
 
-    // Only test Handshake PTO if handshake keys are available
-    if (conn.?.hs_tx_keys != null) {
-        try ep.sendPtoProbe(conn.?, .PtoHandshake);
-
-        const pto_capture_count = ep.captureLen();
-        if (pto_capture_count > 0) {
-            const pto_cap = ep.capturePop();
-            try std.testing.expect(pto_cap != null);
-            const pto_pkt = pto_cap.?;
-            defer alloc.free(pto_pkt.bytes);
-
-            // Verify it's a Handshake packet with zero-length DCID
-            const first = pto_pkt.bytes[0];
-            try std.testing.expect((first & 0x80) != 0); // Long header
-            const packet_type = (first >> 4) & 0x03;
-            try std.testing.expectEqual(@as(u8, 2), packet_type); // Handshake packet (type 2)
-
-            const offset: usize = 5; // Skip first byte + version
-            const dcid_len = pto_pkt.bytes[offset];
-            try std.testing.expectEqual(@as(u8, 0), dcid_len); // DCID must be zero-length
-        }
-    }
+    // The flight of the server is out, so it has Handshake keys and data.
+    try std.testing.expect(conn.?.hs_tx_keys != null);
+    try ep.sendPtoProbe(conn.?, .PtoHandshake);
+    try expectProbes(&ep, alloc, 2);
 }
 
 fn buildClientHello(alloc: std.mem.Allocator) ![]u8 {
@@ -276,7 +262,7 @@ fn buildClientHello(alloc: std.mem.Allocator) ![]u8 {
     // Minimal valid transport parameters
     try ext_buf.appendSlice(alloc, &.{
         0x00, 0x39, // Extension type: quic_transport_params
-        0x00, 0x0c, // Extension length (12 bytes)
+        0x00, 0x0e, // Extension length (14 bytes)
         // Initial max data (param 0x04) = 1MB
         0x04, 0x04,
         0x80, 0x10,
@@ -285,6 +271,9 @@ fn buildClientHello(alloc: std.mem.Allocator) ![]u8 {
         0x05, 0x04,
         0x80, 0x04,
         0x00, 0x00,
+        // initial_source_connection_id (param 0x0f): the client's is empty, but
+        // RFC 9000 §7.3 makes the parameter mandatory
+        0x0f, 0x00,
     });
 
     const exts_len: u16 = @intCast(ext_buf.items.len);

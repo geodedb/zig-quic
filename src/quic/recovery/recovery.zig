@@ -272,6 +272,9 @@ pub const Recovery = struct {
     /// RFC 9002 S7.3.2: start of the current congestion recovery period (sent_time of trigger).
     /// cwnd is only reduced once per recovery period.
     congestion_recovery_start_time: ?u64 = null,
+    /// When the current network path was confirmed. Packets sent before say
+    /// nothing about it (RFC 9000 §9.4).
+    path_start_ns: u64 = 0,
     /// Diagnostic counter (SONNY-6434): cumulative sent-packet entries
     /// examined by getPacketDeliveryState(). Guarded by `mutex`.
     delivery_lookup_entries_visited: u64 = 0,
@@ -411,6 +414,9 @@ pub const Recovery = struct {
     /// Packets newly acknowledged by one ACK frame, accumulated while marking.
     const AckMark = struct {
         bytes_acked: usize = 0,
+        /// The part of bytes_acked sent before path_start_ns.
+        bytes_of_old_path: usize = 0,
+        path_start_ns: u64,
         ack_eliciting_acked: bool = false,
         /// Largest acknowledged packet number plus one; 0 while there is
         /// none (from an earlier ACK or marked here). Packet 0 alone used to
@@ -421,14 +427,15 @@ pub const Recovery = struct {
         /// Slot of the previous packet-number-list hit (see findNear).
         hint: usize = std.math.maxInt(usize),
 
-        fn init(largest_acked: ?u64) AckMark {
-            return .{ .largest_plus1 = if (largest_acked) |la| la + 1 else 0 };
+        fn init(largest_acked: ?u64, path_start_ns: u64) AckMark {
+            return .{ .path_start_ns = path_start_ns, .largest_plus1 = if (largest_acked) |la| la + 1 else 0 };
         }
 
         fn add(self: *AckMark, sp: *SentPacket) void {
             if (sp.acked or sp.declared_lost) return;
             sp.acked = true;
             self.bytes_acked = addSaturatingUsize(self.bytes_acked, sp.size);
+            if (sp.time_ns < self.path_start_ns) self.bytes_of_old_path = addSaturatingUsize(self.bytes_of_old_path, sp.size);
             if (sp.ack_eliciting) self.ack_eliciting_acked = true;
             if (sp.pn >= self.largest_plus1) {
                 self.largest_plus1 = sp.pn + 1;
@@ -459,7 +466,7 @@ pub const Recovery = struct {
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         defer self.refreshAtomicMirrors(); // runs before unlock (LIFO defer)
         const sstate = &self.spaces[spaceIdx(space)];
-        var mark = AckMark.init(sstate.largest_acked);
+        var mark = AckMark.init(sstate.largest_acked, self.path_start_ns);
         for (acked) |pn| markAckedPn(sstate, pn, &mark);
         return self.finishAckLocked(space, &mark, ack_delay_ns, now_ns, ecn);
     }
@@ -475,7 +482,7 @@ pub const Recovery = struct {
         defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
         defer self.refreshAtomicMirrors(); // runs before unlock (LIFO defer)
         const sstate = &self.spaces[spaceIdx(space)];
-        var mark = AckMark.init(sstate.largest_acked);
+        var mark = AckMark.init(sstate.largest_acked, self.path_start_ns);
         for (ranges) |r| {
             if (r.hi < r.lo) continue;
             var i = sstate.lowerBound(r.lo);
@@ -504,7 +511,7 @@ pub const Recovery = struct {
             sstate.largest_acked orelse 0,
         });
 
-        if (largest_acked_pkt_time) |t_ack| {
+        if (largest_acked_pkt_time) |t_ack| if (t_ack >= self.path_start_ns) {
             const measured = if (now_ns > t_ack) now_ns - t_ack else 0;
             const old_smoothed = self.rtt.smoothed_rtt_ns;
             const old_rttvar = self.rtt.rttvar_ns;
@@ -518,7 +525,7 @@ pub const Recovery = struct {
                 old_rttvar / 1000,
                 self.rtt.rttvar_ns / 1000,
             });
-        }
+        };
         const prev_largest_acked = sstate.largest_acked;
         if (mark.largest_plus1 != 0) sstate.largest_acked = largest_pn;
 
@@ -745,7 +752,8 @@ pub const Recovery = struct {
         sstate.compactHead(compact_len);
 
         // Congestion control accounting
-        if (bytes_acked > 0) self.ccOnAck(bytes_acked, now_ns);
+        self.cc.bytes_in_flight -|= mark.bytes_of_old_path;
+        if (bytes_acked > 0) self.ccOnAck(bytes_acked - mark.bytes_of_old_path, now_ns);
         // ECN processing: on ACK_ECN monotonic counters, reduce cwnd if CE increased
         if (ecn) |counts| {
             // Ignore if counters decreased (reordering or counter reset)
@@ -797,7 +805,7 @@ pub const Recovery = struct {
                 continue;
             }
             // Still in flight: not acknowledged, so it does not break a run.
-            if (!sp.declared_lost) continue;
+            if (!sp.declared_lost or sp.time_ns < self.path_start_ns) continue;
             if (prev_largest_acked) |prev| {
                 if (sp.pn <= prev) {
                     run_start_ns = null;
@@ -1203,6 +1211,22 @@ pub const Recovery = struct {
         const clamped_packets: usize = @max(@as(usize, packets), 2);
         self.cc.cwnd = mulSaturatingUsize(self.cc.mds, clamped_packets);
         self.cc.ssthresh = std.math.maxInt(usize) / 2;
+    }
+
+    /// The peer proved that it owns a new IP address: start with the initial
+    /// congestion window and RTT (RFC 9000 §9.4). Packets sent before stay in
+    /// flight until they are acknowledged or lost, but count for nothing else.
+    pub fn startNewPath(self: *Recovery, initial_window_packets: u16, now_ns: u64) void {
+        self.setInitialCongestionWindowPackets(initial_window_packets);
+        self.setCcMode(self.use_cubic);
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        defer self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer self.refreshAtomicMirrors();
+        self.rtt = .{ .max_ack_delay_ns = self.rtt.max_ack_delay_ns };
+        self.pto_count = 0;
+        self.path_start_ns = now_ns;
+        // Losses of older packets do not reduce the new window.
+        self.congestion_recovery_start_time = now_ns;
     }
 
     /// Get bytes in flight and cwnd atomically (thread-safe).

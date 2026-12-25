@@ -196,7 +196,7 @@ fn buildStandardClientHello(alloc: std.mem.Allocator) ![]u8 {
     // Minimal valid transport parameters
     try ext_buf.appendSlice(alloc, &.{
         0x00, 0x39, // Extension type: quic_transport_params
-        0x00, 0x0c, // Extension length (12 bytes)
+        0x00, 0x12, // Extension length (18 bytes)
         // Initial max data (param 0x04) = 1MB
         0x04, 0x04,
         0x80, 0x10,
@@ -205,6 +205,10 @@ fn buildStandardClientHello(alloc: std.mem.Allocator) ![]u8 {
         0x05, 0x04,
         0x80, 0x04,
         0x00, 0x00,
+        // initial_source_connection_id: the client's SCID (RFC 9000 §7.3)
+        0x0f, 0x04,
+        0x01, 0x02,
+        0x03, 0x04,
     });
 
     // key_share extension (51): x25519 with generated public key

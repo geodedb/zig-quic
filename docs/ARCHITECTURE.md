@@ -8,7 +8,7 @@ for security posture see `GAP_ANALYSIS.md`.
 
 ## Repository Layout
 
-```
+```text
 src/quic/
   config.zig            QuicConfig (shared knobs, no dependency cycles)
   conn.zig              Connection struct (state + monolithic helpers)
@@ -103,25 +103,30 @@ paths and may diverge from the active `recovery/` implementations.
 
 ## Thread Safety Model (3-Tier Locking)
 
-```
+```text
 Tier 1: Endpoint.mu          (coarsest -- protects connection map, accepted queue)
-Tier 2: Endpoint.timer_mu    (protects timer queue and next_timer_id)
-Tier 3: Connection.mu        (per-connection -- protects streams, keys, flow control)
+Tier 2: Connection.mu        (per-connection -- protects streams, keys, flow control)
+Tier 3: Endpoint.timer_mu    (leaf -- protects timer queue and next_timer_id)
 ```
 
-**Lock ordering rule:** `Endpoint.mu` -> `Connection.mu`.  Never acquire
-`Endpoint.mu` while holding `Connection.mu`.  `timer_mu` is independent and
-must not be held across callbacks that may re-enter timer scheduling.
+**Lock ordering rule:** `Endpoint.mu` -> `Connection.mu` -> `timer_mu`.  Never
+acquire `Endpoint.mu` while holding `Connection.mu`.  `timer_mu` is a leaf: take
+no other lock while holding it, and release it before timer callbacks run.
 
 Public API methods (e.g., `writeStream`, `readStream`) acquire `Connection.mu`
 internally.  Endpoint methods that iterate the connection map hold
 `Endpoint.mu` and may then acquire `Connection.mu` on individual connections.
+Before the application destroys a connection, all its other calls on that
+connection must have returned.  Before it closes the endpoint, all its calls on
+the endpoint must have returned; closing does not wake a thread that waits in
+`waitForAccepted`.  Unless `defer_accept_until_stream` is set, a connection that
+`waitForAccepted` returns may still be in its handshake.
 
 ## Key Data Flows
 
 ### Packet RX (server)
 
-```
+```text
 UDP recv -> Endpoint.processIncomingDatagram()
   -> parse long header (version, type)
   -> Initial?  -> incoming.processInitial()
@@ -142,7 +147,7 @@ UDP recv -> Endpoint.processIncomingDatagram()
 
 ### Packet TX (application write)
 
-```
+```text
 Application -> Connection.writeStream(id, data, fin)
   -> flow-control check (stream + connection level)
   -> if pn_app.have_any: prepend ACK frame (piggyback)
@@ -154,7 +159,7 @@ Application -> Connection.writeStream(id, data, fin)
 
 ### Loss Recovery / PTO
 
-```
+```text
 Endpoint.fireExpiredTimers()
   -> PTO timer fires
   -> sendPtoProbe() -> re-send PING or oldest unacked CRYPTO
@@ -226,7 +231,7 @@ Fields are documented with their RFC section.  Key fields:
 - `cc`: Congestion control algorithm (newreno / cubic)
 - `enable_retry`: Server-side Retry token validation
 - `exempt_localhost`: Loopback anti-amplification bypass (default true)
-- `allow_insecure`: Skip certificate verification (testing only)
+- `allow_insecure`: Skip certificate verification (testing only; refused unless built with `-Dtls-insecure-testing=true`)
 - `require_client_cert`: mTLS mode
 
 Configuration values are copied into `Connection` fields at creation time

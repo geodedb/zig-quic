@@ -13,7 +13,7 @@ pub const types = @import("types");
 pub fn isPtoTimer(kind: types.TimerKind) bool {
     return switch (kind) {
         .PtoInitial, .PtoHandshake, .PtoApp => true,
-        .Generic, .AppAckDelay, .Pmtud, .LossTime => false,
+        .Generic, .AppAckDelay, .Pmtud, .LossTime, .HandshakeSend, .PathValidation => false,
     };
 }
 
@@ -24,7 +24,7 @@ pub fn ptoTimerSpace(kind: types.TimerKind) ?enum { Initial, Handshake, Applicat
         .PtoInitial => .Initial,
         .PtoHandshake => .Handshake,
         .PtoApp => .Application,
-        .Generic, .AppAckDelay, .Pmtud, .LossTime => null,
+        .Generic, .AppAckDelay, .Pmtud, .LossTime, .HandshakeSend, .PathValidation => null,
     };
 }
 

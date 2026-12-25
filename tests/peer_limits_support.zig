@@ -58,11 +58,16 @@ pub fn finishHandshake(pair: *Pair) !void {
 /// Apply `params`, followed by the already encoded `extra`, as if the peer of
 /// `conn` had sent them in the handshake.
 pub fn applyAsPeer(conn: *Connection, params: tp.TransportParams, extra: []const u8) !void {
+    // The connection IDs that RFC 9000 §7.3 requires.
     var scid = conn.peer_initial_scid;
+    var original = conn.original_dcid;
+    var retry = conn.peer_initial_dcid;
     var p = params;
     p.initial_source_connection_id = scid.bytes[0..scid.len];
-    // Required after a Retry (RFC 9000 §7.3).
-    if (conn.retry_received) p.retry_source_connection_id = scid.bytes[0..scid.len];
+    if (conn.role == .Client) {
+        p.original_destination_connection_id = original.bytes[0..original.len];
+        if (conn.retry_received) p.retry_source_connection_id = retry.bytes[0..retry.len];
+    }
     const head = try p.encode(testing.allocator);
     defer testing.allocator.free(head);
     const encoded = try std.mem.concat(testing.allocator, u8, &.{ head, extra });

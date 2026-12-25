@@ -236,35 +236,50 @@ fn step(server: *Connection, random: std.Random, id: u64) void {
     }
 }
 
-test "the segment count matches a recount after every step" {
-    try skipUnsupported();
-    const seed = testing.random_seed;
-    errdefer std.debug.print("seed {d}\n", .{seed});
+/// How many random steps a run has, and after how many of them a new stream
+/// takes the place of the oldest one. A stream ends after about 30 steps on
+/// it. Frames for an ended stream are ignored, so with a much larger interval
+/// most steps test nothing.
+const random_steps = 40_000;
+const steps_per_stream = 40;
+const streams_at_once = 8;
+
+/// Take random steps and compare the count after each of them with a recount.
+fn compareCounts(seed: u64, failing: bool) !void {
+    errdefer std.debug.print("seed {d}, failing allocations {}\n", .{ seed, failing });
     var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
-    for ([_]bool{ false, true }) |failing| {
-        var pair = limits.newPair(false, false);
-        try startPair(&pair);
-        defer pair.stop();
-        const server = pair.accepted.?;
-        const real = server.allocator;
-        var flaky = Flaky{ .child = real.*, .random = random, .on = failing };
-        var alloc = flaky.allocator();
-        server.allocator = &alloc;
-        defer server.allocator = real;
-        var most: usize = 0;
-        for (0..40_000) |i| {
-            // New streams take the place of those that ended.
-            const id = (i / 2000 + random.uintLessThan(u64, 8)) << 2;
-            step(server, random, id);
-            try testing.expectEqual(recount(server), server.buffered_segments);
-            most = @max(most, server.buffered_segments);
-        }
-        try testing.expect(most > 50);
-        server.lockForEndpoint();
-        defer server.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        for (0..40) |n| server.teardownStream(n << 2);
-        try testing.expectEqual(@as(usize, 0), server.buffered_segments);
+    var pair = limits.newPair(false, false);
+    try startPair(&pair);
+    defer pair.stop();
+    const server = pair.accepted.?;
+    const real = server.allocator;
+    var flaky = Flaky{ .child = real.*, .random = random, .on = failing };
+    var alloc = flaky.allocator();
+    server.allocator = &alloc;
+    defer server.allocator = real;
+    var changes: usize = 0;
+    for (0..random_steps) |i| {
+        const id = (i / steps_per_stream + random.uintLessThan(u64, streams_at_once)) << 2;
+        const before = server.buffered_segments;
+        step(server, random, id);
+        try testing.expectEqual(recount(server), server.buffered_segments);
+        changes += @intFromBool(server.buffered_segments != before);
+    }
+    // The comparison means something only if the count moves. It changes in
+    // more than 17000 steps.
+    try testing.expect(changes > random_steps / 4);
+    server.lockForEndpoint();
+    defer server.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    for (0..random_steps / steps_per_stream + streams_at_once) |n| server.teardownStream(n << 2);
+    try testing.expectEqual(@as(usize, 0), server.buffered_segments);
+}
+
+test "the segment count matches a recount after every step" {
+    try skipUnsupported();
+    // The first two once left the streams too short-lived to test anything.
+    for ([_]u64{ 0x676fbd0e, 17, testing.random_seed }) |seed| {
+        for ([_]bool{ false, true }) |failing| try compareCounts(seed, failing);
     }
 }
 

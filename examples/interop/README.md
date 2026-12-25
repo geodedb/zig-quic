@@ -22,7 +22,7 @@ The retained script attempts to shallow-clone `quic-interop-runner` at its pinne
 
 ```bash
 # Build the Zig implementation
-zig build -Drelease-safe=true install
+zig build -Drelease-safe=true install qns-endpoint
 
 # Build Docker image
 docker compose -f examples/interop/docker-compose.full.yml --profile zig build zig-server zig-client
@@ -321,7 +321,7 @@ zig build cli tools
    ./zig-out/bin/quic-server --bind 127.0.0.1:4433 \
      --cert ./examples/interop/certs/cert.pem \
      --key ./examples/interop/certs/key.pem \
-     --alpn h3 --insecure
+     --alpn h3
 
    # Run Go client
    go run ./examples/interop/go-client \
@@ -338,7 +338,7 @@ zig build cli tools
      --cert ./examples/interop/certs/cert.pem \
      --key ./examples/interop/certs/key.pem
 
-   # Run Zig client
+   # Run Zig client (--insecure needs: zig build cli -Dtls-insecure-testing=true)
    ./zig-out/bin/quic-client \
      --connect 127.0.0.1:4433 \
      --sni test.local --alpn h3 --insecure

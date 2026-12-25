@@ -51,16 +51,6 @@ inline fn hashBytes(b: []const u8) u64 {
     return h.final();
 }
 
-/// Encoded byte length of a QUIC variable-length integer (RFC 9000 §16).
-/// Used for projecting the on-wire size of long-header packets when packing
-/// padded handshake flights — see sendHandshakePackets coalesce path.
-inline fn lengthVarintBytes(value: u64) usize {
-    if (value < (1 << 6)) return 1;
-    if (value < (1 << 14)) return 2;
-    if (value < (1 << 30)) return 4;
-    return 8;
-}
-
 fn hashForSecretLen(secret_len: usize) !key_schedule.Hash {
     return switch (secret_len) {
         32 => .sha256,
@@ -93,14 +83,80 @@ pub const SendFn = *const fn (peer: conn_mod.SockAddr, data: []const u8) anyerro
 // packet numbers, and buffered handshake flights must only advance after the
 // complete datagram is accepted by the sender.
 fn sendDatagramFull(ctx: *HandshakeContext, data: []const u8) !void {
-    const sent = ctx.send_fn(ctx.peer, data) catch |err| {
+    const sent = ctx.conn.sendDirect(ctx.send_fn, ctx.peer, data) catch |err| {
+        if (err == error.AmplificationLimited) return error.AmplificationLimited;
         logger.warn("handshake send failed: {s}", .{@errorName(err)});
-        return error.SendFailed;
+        return conn_mod.Connection.classifiedSendError(err);
     };
     if (sent != data.len) {
         logger.warn("handshake short send: sent={} expected={}", .{ sent, data.len });
         return error.ShortWrite;
     }
+}
+
+/// Send what is still missing of the server's flight, or a PING when nothing
+/// is. A flush stops at the first datagram that does not go out, and the next
+/// flush begins with it. After error.AmplificationLimited that is when the
+/// client's next datagram arrives (`resumeBlockedFlight`). After a failure that
+/// soon passes it is the next poll: `pending_hs_send` is set, and the caller
+/// puts the connection in the endpoint's retry set. After any other socket error
+/// it is a timer (`deferHandshakeSend`). Without a complete ClientHello it is
+/// when more of it arrives. Caller holds endpoint_rx_serial_mu.
+pub fn flushServerFlight(ctx: *HandshakeContext) void {
+    const conn = ctx.conn;
+    // The client has the whole flight. pending_hs_send now stands for
+    // HANDSHAKE_DONE, see Endpoint.retryHandshakeCompletion.
+    if (conn.peer_finished_verified) return;
+    conn.pending_hs_send.store(false, .release);
+    sendServerFlight(ctx) catch |err| {
+        if (err == error.AmplificationLimited) {
+            conn.noteHandshakeSent();
+            return;
+        }
+        if (err == error.NoHandshakeKeys) {
+            // There is nothing to send before more of the ClientHello arrives,
+            // which calls this function again.
+            const hello_retry_sent = if (conn.tls_context) |tls_ctx| tls_ctx.hrr_sent else false;
+            if (conn.crypto_order.initial.awaitsClientHello(.{ .hello_retry_sent = hello_retry_sent })) {
+                return conn.noteHandshakeSent();
+            }
+            // 2026-04-30: TLS has answered, but the `onSecretAvailable`
+            // callback that installs `conn.hs_tx_keys` has not fired. Under
+            // concurrent fan-out this left connections behind until the QUIC
+            // idle timeout expired, so a timer tries again.
+            return conn.deferHandshakeSend();
+        }
+        const retry = conn_mod.Connection.sendRetry(err);
+        if (retry == .timer) return conn.deferHandshakeSend();
+        if (retry == .next_poll) {
+            conn.pending_hs_send.store(true, .release);
+            logger.debugPrint("server flight deferred: {s} (conn={*})\n", .{ @errorName(err), conn });
+            return;
+        }
+        // It would fail the same way every time.
+        if (err == error.MessageTooBig) return failHandshake(ctx, err, internal_error);
+        conn.last_handshake_error = err;
+        logger.err("server flight not sent: {s}", .{@errorName(err)});
+        return;
+    };
+    conn.noteHandshakeSent();
+}
+
+/// INTERNAL_ERROR (RFC 9000 §20.1).
+const internal_error: u64 = 0x01;
+
+fn sendServerFlight(ctx: *HandshakeContext) !void {
+    // ServerHello must be sent in Initial packet (RFC 9001 §4.1.1)
+    if (!ctx.conn.initial_keys_dropped) try sendServerHello(ctx);
+    // RFC 9001 §4.1: "A server sends the first Handshake packet as soon as it has Handshake keys"
+    try sendHandshakePackets(ctx);
+}
+
+/// Send what the anti-amplification limit held back, as far as the bytes
+/// received since then allow. Caller holds endpoint_rx_serial_mu.
+pub fn resumeBlockedFlight(ctx: *HandshakeContext) void {
+    if (!ctx.conn.amplification_blocked.swap(false, .acq_rel)) return;
+    if (ctx.conn.hasUnsentFlight()) flushServerFlight(ctx);
 }
 
 /// End a connection that failed during the handshake: tell the peer `code` in
@@ -110,17 +166,72 @@ fn sendDatagramFull(ctx: *HandshakeContext, data: []const u8) !void {
 /// does not hold Connection.mu.
 pub fn failHandshake(ctx: *HandshakeContext, err: anyerror, code: u64) void {
     const conn = ctx.conn;
-    conn.last_handshake_error = err;
-    defer conn.markClosed();
     sendHandshakeClose(ctx, code) catch |send_err| {
         logger.warn("Handshake CONNECTION_CLOSE not sent: {s}", .{@errorName(send_err)});
     };
-    if (!conn.hasConfirmedAppTxKeys()) return;
     conn.lockForEndpoint();
     defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-    conn.sendConnectionClose(code, "") catch |send_err| {
+    conn.last_handshake_error = err;
+    if (conn.hasConfirmedAppTxKeys()) conn.sendConnectionClose(code, "") catch |send_err| {
         logger.warn("1-RTT CONNECTION_CLOSE not sent: {s}", .{@errorName(send_err)});
     };
+    conn.markClosed();
+}
+
+/// The Initial counterpart of failHandshake, for a connection whose peer may
+/// not have Handshake keys yet (RFC 9000 §10.2.3). The peer gets one packet.
+/// If a server's is lost, the client sends its ClientHello again and gets
+/// another, once the server has forgotten this connection. If a client's is
+/// lost, the server waits until its idle timeout. The caller holds
+/// endpoint_rx_serial_mu, but not Connection.mu.
+pub fn failInitial(ctx: *HandshakeContext, err: anyerror, code: u64) void {
+    const conn = ctx.conn;
+    sendInitialClose(ctx, code) catch |send_err| {
+        logger.warn("Initial CONNECTION_CLOSE not sent: {s}", .{@errorName(send_err)});
+    };
+    conn.lockForEndpoint();
+    defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    conn.last_handshake_error = err;
+    conn.markClosed();
+}
+
+fn sendInitialClose(ctx: *HandshakeContext, code: u64) !void {
+    const conn = ctx.conn;
+    const tx_keys = conn.initial_tx_keys orelse return error.NoInitialKeys;
+    var payload: [conn_mod.handshake_datagram_size]u8 = @splat(@intFromEnum(frame.FrameType.PADDING));
+    var fbs = @import("compat").fixedBufWriter(&payload);
+    _ = try (frame.Frame{ .connection_close = .{ .error_code = code } }).write(fbs.writer());
+    const client = conn.role == .Client;
+    const token: []const u8 = if (client) conn.initial_token.items else "";
+    const written = fbs.getWritten().len;
+    // Only a client pads, and to the minimum: more may exceed the path MTU.
+    const len = if (client) @max(written, payload.len -| initialOverhead(conn, token.len)) else written;
+    const pkt = try packet.encodeInitialProtected(
+        ctx.allocator.*,
+        conn.version,
+        conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len],
+        conn.our_scid.bytes[0..conn.our_scid.len],
+        token,
+        @as(u32, @truncate(conn.pn_initial_tx)),
+        close_pn_len,
+        payload[0..len],
+        tx_keys,
+    );
+    defer ctx.allocator.free(pkt);
+    try sendDatagramFull(ctx, pkt);
+    conn.pn_initial_tx +%= 1;
+}
+
+/// Packet number bytes in the Initial packet of sendInitialClose.
+const close_pn_len: u8 = 2;
+
+/// Bytes that sendInitialClose adds to its payload (RFC 9000 §17.2.2).
+fn initialOverhead(conn: *const conn_mod.Connection, token_len: usize) usize {
+    const aead_tag_len = 16;
+    const length_len = 2; // for 64 to 16383 bytes
+    const token_length_len: usize = if (token_len < 64) 1 else 2;
+    const connection_ids = @as(usize, conn.peer_initial_scid.len) + conn.our_scid.len;
+    return 1 + 4 + 1 + 1 + connection_ids + token_length_len + token_len + length_len + close_pn_len + aead_tag_len;
 }
 
 fn sendHandshakeClose(ctx: *HandshakeContext, code: u64) !void {
@@ -327,13 +438,21 @@ fn onHandshakeMetadata(
 /// Finished proves only that the peer took part in this key exchange. A server
 /// (always, because this stack never offers a PSK) and a client asked for a
 /// certificate must also have sent Certificate and a CertificateVerify that
-/// TLS verified (RFC 8446 §4.4.2, §4.4.3). TLS keeps the signature only when
-/// that verification succeeded.
-fn requireAuthenticatedPeer(ctx: *const tls13.Context) error{PeerNotAuthenticated}!void {
+/// TLS verified (RFC 8446 §4.4.2, §4.4.3). A session that TLS accepted on
+/// other grounds, such as a pre-shared key, has no such proof. Two independent
+/// signs of it are required: the one TLS reports, and the chain with the
+/// signature, which TLS keeps only when the verification succeeded.
+pub fn requireAuthenticatedPeer(ctx: *const tls13.Context) error{PeerNotAuthenticated}!void {
     const required = ctx.config.role == .Client or ctx.config.request_client_cert;
     if (!required) return;
     const chain = ctx.peer_cert_chain orelse return error.PeerNotAuthenticated;
     if (chain.len == 0 or ctx.peer_cert_verify_sig == null) return error.PeerNotAuthenticated;
+    switch (ctx.peer_authentication) {
+        .certificate => {},
+        // Test mode, which TLS permits only in a build made for it.
+        .unverified_testing => if (ctx.config.allow_insecure == .secure) return error.PeerNotAuthenticated,
+        .none, .psk, .declined => return error.PeerNotAuthenticated,
+    }
 }
 
 /// Callback invoked when peer's Finished message is verified.
@@ -359,13 +478,24 @@ fn onPeerFinished(ctx: *tls13.Context) !void {
     // that could not be applied yet, must not go unnoticed (RFC 9000 §7.4).
     if (ctx.peer_quic_transport_parameters) |encoded| try conn.acceptPeerTransportParameters(encoded);
     // Test mode accepts any certificate, so there is nothing proven to report.
-    if (ctx.config.allow_insecure == .secure) {
+    if (ctx.config.allow_insecure == .secure and ctx.peer_authentication == .certificate) {
         const chain = ctx.peer_cert_chain orelse &.{};
         if (chain.len > 0 and ctx.peer_cert_verify_sig != null) try conn.storePeerLeafCertificate(chain[0]);
     }
 
-    // Mark that peer's Finished has been verified
-    conn.peer_finished_verified = true;
+    // Mark that peer's Finished has been verified. Application threads may
+    // send from now on: they look at this under Connection.mu, and must then
+    // see the keys that installApplicationKeys stored. Release: handshakeComplete
+    // and others look at it without the mutex.
+    {
+        conn.lockForEndpoint();
+        defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        @atomicStore(bool, &conn.peer_finished_verified, true, .release);
+    }
+    conn.releaseHalfOpenSlot();
+    // The error of a packet that was dropped on the way here did not end the
+    // handshake. It must not appear as the reason for a later close.
+    conn.last_handshake_error = null;
 
     logger.debugPrint("[onPeerFinished] Set peer_finished_verified=true for {s}, conn={*}, value now={}\n", .{ if (conn.role == .Server) "Server" else "Client", conn, conn.peer_finished_verified });
 
@@ -409,6 +539,14 @@ fn onHandshakeComplete(ctx: *tls13.Context) !void {
     // The handshake_done_sent flag will be checked by endpoint layer to send frame
 }
 
+/// Refuse `allow_insecure` in a build that does not permit it. TLS would end
+/// the process, and continuing with validation would hide the mistake.
+pub fn checkInsecureAllowed(allow_insecure: bool) error{InsecureTestingNotEnabled}!void {
+    if (!allow_insecure or @import("quic_insecure_testing").enabled) return;
+    logger.warn("allow_insecure needs a test build: -Dtls-insecure-testing=true, or .@\"tls-insecure-testing\" = true for the quic dependency", .{});
+    return error.InsecureTestingNotEnabled;
+}
+
 /// Create and initialize a TLS Context for QUIC handshake integration.
 /// RFC 9001 §4: TLS 1.3 for QUIC uses CRYPTO frames instead of TLS records.
 ///
@@ -438,13 +576,15 @@ pub fn createTlsContext(
     server_cert_der: ?[]const u8,
     server_key_der: ?[]const u8,
     allow_insecure: bool,
-    request_client_cert: bool,
+    require_client_cert: bool,
     client_cert_der: ?[]const u8,
     client_key_der: ?[]const u8,
     // Client trust anchors (DER CA chain). Added to the trust store and used to
     // complete a leaf-only server chain before path validation (RFC 5280 §6.1).
     trusted_ca_der: ?[]const []const u8,
 ) !tls13.Context {
+    try checkInsecureAllowed(allow_insecure);
+
     // Create TLS configuration
     const tls_role: tls13.Role = if (role == .Client) .Client else .Server;
     // RFC 8446 §4.2.3: Supported signature schemes for certificate verification
@@ -471,12 +611,12 @@ pub fn createTlsContext(
         .server_cert_der = server_cert_der,
         .server_key_der = server_key_der,
         .supported_signature_schemes = supported_schemes,
-        // SEC-077 (tls v0.1.2): upstream replaced the bool with an
-        // x509.InsecureValidation sentinel; `.testing_only_...` additionally
-        // requires `-Dtls-insecure-testing=true` at the tls-dep build level
-        // (wired in our build.zig), otherwise it panics at runtime.
+        // TLS panics on this value unless it was built to permit it, which
+        // checkInsecureAllowed has made sure of.
         .allow_insecure = if (allow_insecure) .testing_only_i_know_what_i_am_doing else .secure,
-        .request_client_cert = request_client_cert,
+        // Asking alone would let a client answer with an empty Certificate.
+        .request_client_cert = require_client_cert,
+        .require_client_cert = require_client_cert,
         .client_cert_der = client_cert_der,
         .client_key_der = client_key_der,
         // GAP-0838: per-connection trust anchors. tls13 completes a leaf-only
@@ -597,38 +737,34 @@ pub fn installApplicationKeys(
     // Derive server Application keys
     const server_keys = key_schedule.deriveKeyIvHpHash(hash, &server_secret, conn.version_v2);
 
-    // Install based on connection role
-    // Convert KeyMaterial to packet.AeadKeys by copying fields
-    if (conn.role == .Client) {
-        // Client receives with server keys, sends with client keys
-        conn.app_rx_keys = .{ .key = server_keys.key, .iv = server_keys.iv, .hp = server_keys.hp };
-        conn.app_tx_keys = .{ .key = client_keys.key, .iv = client_keys.iv, .hp = client_keys.hp };
-        // Store secrets for key updates
-        conn.app_rx_secret = server_secret;
-        conn.app_tx_secret = client_secret;
+    // PHASE 57 Part 5: Pre-derive NEXT RX keys (RFC 9001 §6, quic-go updatable_aead.go:146-147)
+    // Derive at installation time (NOT per-packet) to maintain one-generation-ahead invariant
+    const client = conn.role == .Client;
+    const rx_secret = if (client) server_secret else client_secret;
+    const rx_next_secret = try key_update.deriveNextTrafficSecret(hash, &rx_secret);
+    const rx_next = key_schedule.deriveKeyIvHpHash(hash, &rx_next_secret, conn.version_v2);
 
-        // PHASE 57 Part 5: Pre-derive NEXT RX keys (RFC 9001 §6, quic-go updatable_aead.go:146-147)
-        // Derive at installation time (NOT per-packet) to maintain one-generation-ahead invariant
-        conn.app_rx_next_secret = try key_update.deriveNextTrafficSecret(hash, &server_secret);
-        const next_mat = key_schedule.deriveKeyIvHpHash(hash, &conn.app_rx_next_secret.?, conn.version_v2);
-        conn.app_rx_next_keys = .{ .key = next_mat.key, .iv = next_mat.iv, .hp = next_mat.hp };
-        logger.debugPrint("[PHASE57-INSTALL] Client: pre-derived next RX keys\n", .{});
-    } else {
-        // Server receives with client keys, sends with server keys
-        conn.app_rx_keys = .{ .key = client_keys.key, .iv = client_keys.iv, .hp = client_keys.hp };
-        conn.app_tx_keys = .{ .key = server_keys.key, .iv = server_keys.iv, .hp = server_keys.hp };
+    // A client sends with the client keys, a server with the server keys.
+    const rx = if (client) server_keys else client_keys;
+    const tx = if (client) client_keys else server_keys;
+    {
+        // Application threads look at the send keys under Connection.mu. The
+        // caller holds endpoint_rx_serial_mu and tls_context_mu, which come
+        // before it. The key phases and generations are still the initial ones.
+        conn.lockForEndpoint();
+        defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        conn.app_rx_keys = .{ .key = rx.key, .iv = rx.iv, .hp = rx.hp };
+        conn.app_tx_keys = .{ .key = tx.key, .iv = tx.iv, .hp = tx.hp };
         // Store secrets for key updates
-        conn.app_rx_secret = client_secret;
-        conn.app_tx_secret = server_secret;
-
-        // PHASE 57 Part 5: Pre-derive NEXT RX keys (RFC 9001 §6, quic-go updatable_aead.go:146-147)
-        // Derive at installation time (NOT per-packet) to maintain one-generation-ahead invariant
-        conn.app_rx_next_secret = try key_update.deriveNextTrafficSecret(hash, &client_secret);
-        const next_mat = key_schedule.deriveKeyIvHpHash(hash, &conn.app_rx_next_secret.?, conn.version_v2);
-        conn.app_rx_next_keys = .{ .key = next_mat.key, .iv = next_mat.iv, .hp = next_mat.hp };
-        logger.debugPrint("[PHASE57-INSTALL] Server: pre-derived next RX keys\n", .{});
+        conn.app_rx_secret = rx_secret;
+        conn.app_tx_secret = if (client) client_secret else server_secret;
+        conn.app_rx_next_secret = rx_next_secret;
+        conn.app_rx_next_keys = .{ .key = rx_next.key, .iv = rx_next.iv, .hp = rx_next.hp };
     }
 
+    // What follows belongs to endpoint_rx_serial_mu: the Initial and Handshake
+    // keys, their retained CRYPTO data and their timers. Senders of 1-RTT
+    // packets do not look at it.
     conn.maybeEmitApplicationKeyLog(&client_secret, &server_secret);
 
     // Application keys are now installed (indicated by non-null app_rx_keys/app_tx_keys)
@@ -675,6 +811,26 @@ pub fn installApplicationKeys(
 // CRYPTO Frame Processing
 // =============================================================================
 
+/// Room that a Handshake packet needs behind an Initial packet: its header
+/// and tag, 85 bytes at most with the CRYPTO frame's, and a useful piece of
+/// the flight. With less, the Initial packet gets a datagram for itself.
+const min_coalesced_handshake: usize = 200;
+
+/// PADDING for the last packet of a datagram that begins with the waiting
+/// Initial packet, so that it has 1200 bytes (RFC 9000 §14.1). It is the
+/// Handshake packet that carries `frames_len` bytes of other frames.
+fn coalescedPadding(conn: *const conn_mod.Connection, frames_len: usize) usize {
+    const initial = conn.pending_initial_packet orelse return 0;
+    return conn_mod.handshake_datagram_size -| (initial.len + conn.packetOverhead(.Handshake) + frames_len);
+}
+
+/// The most CRYPTO bytes for the next Handshake packet: what fits behind the
+/// waiting Initial packet, or into a datagram of its own.
+fn nextHandshakeChunk(conn: *const conn_mod.Connection) usize {
+    const initial_len = if (conn.pending_initial_packet) |pkt| pkt.len else 0;
+    return conn.maxCryptoChunk(.Handshake) - initial_len;
+}
+
 /// Send ServerHello in Initial packet (server-only).
 /// Extracted from endpoint.zig server Initial response logic (Phase 4b.5 Session 8).
 ///
@@ -695,16 +851,12 @@ pub fn installApplicationKeys(
 pub fn sendServerHello(ctx: *HandshakeContext) !void {
     const conn = ctx.conn;
     if (conn.tls_context == null) return error.NoTlsContext;
-    const min_initial_datagram_size: usize = 1200;
+    const min_initial_datagram_size = conn_mod.handshake_datagram_size;
 
     // Check if we have Initial TX keys
     const initial_tx_keys = conn.initial_tx_keys orelse return error.NoInitialKeys;
 
-    const PolledCrypto = struct {
-        initial: []u8,
-        handshake: ?[]u8,
-    };
-    const polled = blk: {
+    {
         conn.tls_context_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer conn.tls_context_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
@@ -712,59 +864,41 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
         defer clearCurrentConnection();
 
         // Poll TLS Context for ServerHello at Initial level.
-        const initial_data = conn.pollTlsCrypto(ctx.allocator.*, .Initial) catch {
-            // No ServerHello available yet.
+        // What it hands out is kept before anything is sent.
+        if (conn.pollTlsCrypto(ctx.allocator.*, .Initial)) |initial_data| {
+            logger.debugPrint("sendServerHello: Context provided {} bytes at Initial level\n", .{initial_data.len});
+            conn.adoptFlight(.Initial, initial_data);
+
+            // Also poll Handshake level for Certificate+Finished messages.
+            if (conn.pollTlsCrypto(ctx.allocator.*, .Handshake)) |handshake_data| {
+                logger.debugPrint("sendServerHello: Context provided {} bytes at Handshake level\n", .{handshake_data.len});
+                conn.adoptFlight(.Handshake, handshake_data);
+            } else |err| {
+                // It's okay if no Handshake data is available yet.
+                logger.debugPrint("sendServerHello: No Handshake CRYPTO data (error: {})\n", .{err});
+            }
+        } else |_| {
+            // No ServerHello available yet, or it was handed out before.
             logger.debugPrint("sendServerHello: Context has no Initial CRYPTO data\n", .{});
-            return;
-        };
-
-        // Also poll Handshake level for Certificate+Finished messages.
-        const handshake_data = conn.pollTlsCrypto(ctx.allocator.*, .Handshake) catch |err| hs_blk: {
-            // It's okay if no Handshake data is available yet.
-            logger.debugPrint("sendServerHello: No Handshake CRYPTO data (error: {})\n", .{err});
-            break :hs_blk null;
-        };
-
-        break :blk PolledCrypto{
-            .initial = initial_data,
-            .handshake = handshake_data,
-        };
-    };
-    const sh_data = polled.initial;
-    defer ctx.allocator.free(sh_data);
-
-    logger.debugPrint("sendServerHello: Context provided {} bytes at Initial level\n", .{sh_data.len});
-
-    // These are stored in pending_hs_messages for sendHandshakePackets to send later.
-    if (polled.handshake) |hs_msgs| {
-        defer ctx.allocator.free(hs_msgs);
-        logger.debugPrint("sendServerHello: Context provided {} bytes at Handshake level\n", .{hs_msgs.len});
-
-        // Allocate first: after a failure the old buffer must stay valid.
-        const hs_buf = ctx.allocator.dupe(u8, hs_msgs) catch return error.AllocFailed;
-        if (conn.pending_hs_messages) |old_buf| ctx.allocator.free(old_buf);
-        conn.pending_hs_messages = hs_buf;
+        }
     }
-
-    // Context API already separated messages by encryption level
-    const serverhello_data = sh_data;
-    logger.debugPrint("sendServerHello: Context separated messages - ServerHello={} bytes\n", .{serverhello_data.len});
+    // It holds the last part of ServerHello, so all others have been sent.
+    if (conn.pending_initial_packet != null) return;
 
     // Fragment ServerHello CRYPTO data across multiple Initial packets if needed
     const max_crypto_per_packet: usize = 1100; // ~1200 MTU - headers - overhead
-    var crypto_offset: usize = 0;
-    const base_off = conn.crypto_tx_off_initial;
-    const serverhello_len = serverhello_data.len;
 
     // Check if we should coalesce with Handshake packet
     // RFC 9000 §12.2: Initial and Handshake packets MUST be coalesced when possible
     // We will send a Handshake packet if we have keys (even if just a PING for coalescing)
     const will_send_handshake = conn.hs_tx_keys != null;
 
-    while (crypto_offset < serverhello_len) {
-        const chunk_size = @min(max_crypto_per_packet, serverhello_len - crypto_offset);
-        const chunk = serverhello_data[crypto_offset .. crypto_offset + chunk_size];
-        const is_last_chunk = (crypto_offset + chunk_size >= serverhello_len);
+    var from: u64 = 0;
+    while (conn.unsentCrypto(.Initial, from, max_crypto_per_packet)) |unsent| {
+        const chunk = unsent.data;
+        const crypto_frame_offset = unsent.offset;
+        from = crypto_frame_offset + chunk.len;
+        const is_last_chunk = conn.unsentCrypto(.Initial, from, 1) == null;
 
         // #163: assemble frames into a stack buffer; no per-call ArrayList growth.
         // 2048 is safely above the RFC 9000 §14.1 1200-byte Initial floor + CRYPTO chunk.
@@ -773,7 +907,6 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
         const fw = fbs.writer();
 
         // Add CRYPTO frame
-        const crypto_frame_offset = base_off + crypto_offset;
         _ = (frame.Frame{ .crypto = .{ .offset = crypto_frame_offset, .data = chunk } }).write(fw) catch 0;
 
         // Use peer's SCID as DCID for Initial response
@@ -790,7 +923,7 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
             2, // PN length
             fbs.getWritten(),
             initial_tx_keys,
-        ) catch return error.PacketEncodeFailed;
+        ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PacketEncodeFailed;
 
         // RFC 9000 §14.1: UDP datagrams carrying ack-eliciting Initial packets
         // MUST be at least 1200 bytes. We satisfy that on the *datagram* level,
@@ -804,9 +937,11 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
         //     becomes Initial(1200) + Handshake(~800) ≈ 2000 bytes, which IP
         //     fragments and the QNS / production network simulator drops the
         //     fragments — causing quic-go / mvfst handshakes to time out.
-        //   - Otherwise (no Handshake to coalesce), pad the inner Initial up to
-        //     1200 bytes in-place, since it must be the entire datagram payload.
-        const will_coalesce_now = is_last_chunk and will_send_handshake;
+        //   - Otherwise (no Handshake to coalesce, or no room for it), pad the
+        //     inner Initial up to 1200 bytes in-place, since it must be the
+        //     entire datagram payload.
+        const will_coalesce_now = is_last_chunk and will_send_handshake and
+            pkt.len + min_coalesced_handshake <= min_initial_datagram_size;
         if (pkt.len < min_initial_datagram_size and !will_coalesce_now) {
             const pad_needed = min_initial_datagram_size - pkt.len;
             ctx.allocator.free(pkt);
@@ -821,36 +956,26 @@ pub fn sendServerHello(ctx: *HandshakeContext) !void {
                 2, // PN length
                 fbs.getWritten(),
                 initial_tx_keys,
-            ) catch return error.PacketEncodeFailed;
+            ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PacketEncodeFailed;
         }
 
-        defer ctx.allocator.free(pkt);
-
         // If this is the last Initial packet and we have Handshake keys, buffer it for coalescing
-        if (is_last_chunk and will_send_handshake) {
-            // Store Initial packet for coalescing
-            const initial_copy = ctx.allocator.dupe(u8, pkt) catch return error.AllocFailed;
-            if (conn.pending_initial_packet) |old_pkt| ctx.allocator.free(old_pkt);
-            conn.pending_initial_packet = initial_copy;
-            conn.crypto_recovery.pending_initial = .{ .start = crypto_frame_offset, .end = crypto_frame_offset + chunk.len };
+        if (will_coalesce_now) {
+            conn.pending_initial_packet = pkt;
+            conn.crypto_recovery.pending_initial = .{ .start = crypto_frame_offset, .end = from };
             logger.debugPrint("sendServerHello: Buffered Initial packet ({} bytes) for coalescing\n", .{pkt.len});
         } else {
             // Send Initial packet immediately (not the last one or no Handshake to coalesce)
+            defer ctx.allocator.free(pkt);
             try sendDatagramFull(ctx, pkt);
             conn.noteCryptoSent(.Initial, conn.pn_initial_tx, crypto_frame_offset, chunk.len);
             conn.onPacketSent(.Initial, conn.pn_initial_tx, pkt.len, true);
             conn.pn_initial_tx +%= 1;
         }
-
-        crypto_offset += chunk_size;
     }
 
-    // Save retransmit buffer (only ServerHello, not Handshake messages)
-    conn.crypto_tx_off_initial += serverhello_len;
-    conn.retainFlight(.Initial, base_off, serverhello_data) catch return error.AllocFailed;
-
     // Mark ServerHello as sent
-    conn.server_hello_sent = true;
+    if (conn.crypto_tx_off_initial > 0) conn.server_hello_sent = true;
 }
 
 /// Send a Handshake packet with just a PING frame (no CRYPTO data).
@@ -870,7 +995,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
     // Build a PING frame with padding
     // Need at least 3 bytes of payload for header protection with 2-byte PN
     // (sample_offset=2 + 16 sample bytes = 18 bytes needed, tag adds 16, so need 2+ payload bytes)
-    var frames_buf: [32]u8 = undefined;
+    var frames_buf: [conn_mod.handshake_datagram_size]u8 = undefined;
     var frames_stream = @import("compat").fixedBufWriter(&frames_buf);
     const w = frames_stream.writer();
 
@@ -888,6 +1013,7 @@ fn sendHandshakePing(ctx: *HandshakeContext) !void {
     _ = w.writeByte(0x00) catch |err| {
         logger.warn("sendHandshakePing: extra PADDING write failed: {s}", .{@errorName(err)});
     }; // Extra padding byte
+    w.writeByteNTimes(@intFromEnum(frame.FrameType.PADDING), coalescedPadding(conn, frames_stream.getWritten().len)) catch return error.FrameEncodeFailed;
 
     const frames_data = frames_stream.getWritten();
     logger.debugPrint("sendHandshakePing: Built PING + PADDING frames, {} bytes\n", .{frames_data.len});
@@ -975,8 +1101,8 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
 
     // Server: If handshake flight not yet enqueued, queue it now
     // This generates EncryptedExtensions, Certificate, CertificateVerify, Finished
-    // Get pending Handshake messages stored by sendServerHello
-    // If there are no pending messages, try popping new data from TLS Context
+    // If nothing that sendServerHello kept is unsent, try popping new data
+    // from TLS Context
     //
     // 2026-04-28: poll TLS for Handshake-level CRYPTO data BEFORE checking
     // hs_tx_keys.  Reason: pollCrypto(.Handshake) advances the TLS state
@@ -991,16 +1117,8 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
     // later.  Symptom: 12 of 16 client connections never reach the accept
     // queue, msft-graph stalls at flushed=281, and proto_reader sees only
     // c=4 active connections.
-    var pending_data: []const u8 = undefined;
-    var owns_buffer = false;
-    var pending_is_connection_owned = false;
-
-    if (conn.pending_hs_messages) |buffered| {
-        logger.debugPrint("sendHandshakePackets: Using {} bytes of pending messages\n", .{buffered.len});
-        pending_data = buffered;
-        pending_is_connection_owned = true;
-    } else {
-        logger.debugPrint("sendHandshakePackets: No pending messages, checking TLS Context for new data\n", .{});
+    if (conn.unsentCrypto(.Handshake, 0, 1) == null) {
+        logger.debugPrint("sendHandshakePackets: No unsent messages, checking TLS Context for new data\n", .{});
 
         // Poll TLS Context for Handshake-level CRYPTO data.  This call also
         // drives the TLS state machine, which fires onSecretAvailable
@@ -1022,8 +1140,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
 
         if (hs_data) |data| {
             logger.debugPrint("sendHandshakePackets: Context provided {} bytes at Handshake level\n", .{data.len});
-            pending_data = data;
-            owns_buffer = true; // Context allocates with allocator, we must free
+            conn.adoptFlight(.Handshake, data);
         } else {
             // No CRYPTO data from Context.  Re-check whether Handshake TX
             // keys are now installed (they may have been derived by the
@@ -1054,68 +1171,19 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
     };
     logger.debugPrint("sendHandshakePackets: Have Handshake TX keys\n", .{});
 
-    defer if (owns_buffer) {
-        ctx.allocator.free(pending_data);
-    };
-
-    const n = pending_data.len;
-    if (conn.role == .Server) {
-        var h = std.hash.Wyhash.init(0); // fips-exempt: non-security — Wyhash pending-data fingerprint, not a FIPS algorithm.
-        h.update(pending_data);
-        const hash = h.final();
-        logger.debugPrint("sendHandshakePackets: Handshake payload hash=0x{X:0>16}\n", .{hash});
-
-        var cursor = pending_data;
-        var idx: usize = 0;
-        while (true) {
-            const parsed = tls13.parseHandshakeOne(cursor) catch |err| {
-                logger.debugPrint("sendHandshakePackets: Failed to parse handshake message {}: {}\n", .{ idx, err });
-                break;
-            };
-            if (parsed) |hs_msg| {
-                logger.debugPrint("sendHandshakePackets: HS[{d}] type={s} len={} remaining={}\n", .{
-                    idx,
-                    @tagName(hs_msg.typ),
-                    hs_msg.body.len,
-                    cursor.len,
-                });
-                cursor = cursor[hs_msg.n..];
-                idx += 1;
-                if (cursor.len == 0) break;
-            } else {
-                logger.debugPrint("sendHandshakePackets: HS parse incomplete at idx {} remaining={}\n", .{ idx, cursor.len });
-                break;
-            }
-        }
-    }
-    logger.debugPrint("sendHandshakePackets: Sending {} bytes of CRYPTO data\n", .{n});
-    if (n == 0) {
-        return;
-    }
-
-    if (!pending_is_connection_owned) {
-        if (conn.pending_hs_messages) |old_buf| ctx.allocator.free(old_buf);
-        const buffered = ctx.allocator.alloc(u8, n) catch return error.AllocFailed;
-        @memcpy(buffered[0..n], pending_data[0..n]);
-        conn.pending_hs_messages = buffered;
-    }
-
     // Fragment CRYPTO data across multiple Handshake packets if needed
-    const max_crypto_per_packet: usize = 1100;
-    var crypto_offset: usize = 0;
-    const base_off = conn.crypto_tx_off_handshake;
-
     var first_packet = true;
-    while (crypto_offset < n) {
-        const chunk_size = @min(max_crypto_per_packet, n - crypto_offset);
-        const chunk = pending_data[crypto_offset .. crypto_offset + chunk_size];
+    var from: u64 = 0;
+    while (conn.unsentCrypto(.Handshake, from, nextHandshakeChunk(conn))) |unsent| {
+        const chunk = unsent.data;
+        const crypto_frame_offset = unsent.offset;
+        from = crypto_frame_offset + chunk.len;
 
         var frames_buf: [4096]u8 = undefined;
         var frames_stream = @import("compat").fixedBufWriter(&frames_buf);
         const w = frames_stream.writer();
 
         // Add CRYPTO frame
-        const crypto_frame_offset = base_off + crypto_offset;
         _ = (frame.Frame{ .crypto = .{ .offset = crypto_frame_offset, .data = chunk } }).write(w) catch 0;
 
         // RFC 9000 §14.1 + §12.2: when this Handshake packet is the FIRST in a
@@ -1127,53 +1195,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
         // simulator (and many production paths) drop because a 2000-byte UDP
         // datagram fragments at IP layer and the receiver never reassembles
         // it. quic-go and mvfst handshakes time out under that pattern.
-        const min_initial_datagram_size: usize = 1200;
-        if (first_packet and conn.pending_initial_packet != null) {
-            const initial_pending = conn.pending_initial_packet.?;
-            // Long-header packet on-wire layout (RFC 9000 §17.2.4):
-            //   1B type | 4B version | 1B DCID len | DCID | 1B SCID len | SCID
-            //   | varint Length | PN (1-4B) | payload | 16B AEAD tag.
-            // We hardcode PN length to 2 (matches encodeHandshakeProtected).
-            // The Length varint encodes "PN length + payload + AEAD tag":
-            //   value < 64       -> 1 byte
-            //   value < 16384    -> 2 bytes  (typical for our flights)
-            //   value < 2^30     -> 4 bytes  (unreachable: max_crypto_per_packet=1100)
-            // Compute the exact varint length so the projection matches the
-            // encoded packet — assuming a fixed 2-byte length once produced a
-            // 1199-byte coalesced datagram for tiny payloads (<46B), violating
-            // §14.1's 1200-byte floor.
-            const hs_dcid_len = conn.peer_initial_scid.len;
-            const hs_scid_len = conn.our_scid.len;
-            const fixed_overhead: usize = 1 + 4 + 1 + hs_dcid_len + 1 + hs_scid_len + 2 + 16; // header + PN + tag
-            const payload_no_pad = frames_stream.getWritten().len;
-            const length_value_no_pad: u64 = @intCast(2 + payload_no_pad + 16); // PN + payload + tag
-            const length_bytes_no_pad = lengthVarintBytes(length_value_no_pad);
-            const projected_pkt_len = fixed_overhead + length_bytes_no_pad + payload_no_pad;
-            const projected_total = initial_pending.len + projected_pkt_len;
-            if (projected_total < min_initial_datagram_size) {
-                var pad_needed = min_initial_datagram_size - projected_total;
-                // Adding pad_needed bytes pushes the Length varint into a
-                // larger encoding range when we cross a varint boundary
-                // (1B->2B at value=64, 2B->4B at value=16384). Each extra
-                // varint byte makes the encoded packet bigger by that many
-                // bytes, so reduce pad_needed accordingly to land at exactly
-                // 1200 instead of overshooting. Worst case: shrink padding
-                // by 1 (1B->2B) or 2 (2B->4B); never push us under 1200.
-                const length_value_padded = length_value_no_pad + @as(u64, pad_needed);
-                const length_bytes_padded = lengthVarintBytes(length_value_padded);
-                const extra_length_bytes = length_bytes_padded - length_bytes_no_pad;
-                if (extra_length_bytes >= pad_needed) {
-                    // The varint growth alone already lifts us to/past 1200;
-                    // no PADDING frames needed.
-                    pad_needed = 0;
-                } else {
-                    pad_needed -= extra_length_bytes;
-                }
-                if (pad_needed > 0) {
-                    w.writeByteNTimes(@intFromEnum(frame.FrameType.PADDING), pad_needed) catch return error.FrameEncodeFailed;
-                }
-            }
-        }
+        w.writeByteNTimes(@intFromEnum(frame.FrameType.PADDING), coalescedPadding(conn, frames_stream.getWritten().len)) catch return error.FrameEncodeFailed;
 
         const frames_data = frames_stream.getWritten();
 
@@ -1193,7 +1215,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
             2, // PN length
             frames_data,
             hs_tx_keys,
-        ) catch return error.PacketEncodeFailed;
+        ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PacketEncodeFailed;
 
         defer ctx.allocator.free(pkt);
 
@@ -1234,17 +1256,7 @@ pub fn sendHandshakePackets(ctx: *HandshakeContext) !void {
         conn.pn_handshake_tx +%= 1;
         conn.handshake_packet_sent = true; // Mark that we've sent at least one Handshake packet
 
-        crypto_offset += chunk_size;
         first_packet = false;
-    }
-
-    // Save retransmit buffer
-    conn.retainFlight(.Handshake, base_off, pending_data) catch return error.AllocFailed;
-    conn.crypto_tx_off_handshake += n;
-
-    if (conn.pending_hs_messages) |buffered| {
-        ctx.allocator.free(buffered);
-        conn.pending_hs_messages = null;
     }
 }
 
@@ -1307,7 +1319,7 @@ pub fn sendHandshakeDone(ctx: *HandshakeContext) !void {
         frames_data,
         app_tx_keys,
         conn.tx_key_phase,
-    ) catch return error.PacketEncodeFailed;
+    ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.PacketEncodeFailed;
 
     const pkt = packet_storage[0..pkt_len];
     try sendDatagramFull(ctx, pkt);
@@ -1413,11 +1425,11 @@ pub fn setupClientTransportParams(
     conn.disable_active_migration_advertised = quic_cfg.disable_active_migration;
 
     // RFC 9000 §18.2: Client MUST include initial_source_connection_id
-    // This is the SCID the client is using (our_scid)
-    if (conn.our_scid.len > 0) {
-        tpp.initial_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
-    }
+    // This is the SCID the client is using (our_scid), also when it is empty.
+    tpp.initial_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
 
+    // We enforce it, so the server must know (RFC 9000 §10.1).
+    tpp.max_idle_timeout = quic_cfg.max_idle_timeout_ms;
     // Encode UDP payload and flow-control limits from local defaults (RFC 9000 §14.1, §4.1, §4.6)
     tpp.max_udp_payload_size = advertisedMaxUdpPayload(quic_cfg);
     tpp.initial_max_data = conn.local_max_data;
@@ -1483,7 +1495,7 @@ pub fn setupServerTransportParams(
     // Server MUST send original_destination_connection_id (RFC 9000 §18.2)
     tpp.original_destination_connection_id = conn.peer_initial_dcid.bytes[0..conn.peer_initial_dcid.len];
     tpp.initial_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
-    if (conn.retry_sent and conn.our_scid.len > 0) {
+    if (conn.retry_sent) {
         tpp.retry_source_connection_id = conn.our_scid.bytes[0..conn.our_scid.len];
     }
 

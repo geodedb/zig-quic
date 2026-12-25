@@ -44,9 +44,11 @@ const Server = struct {
     watch: std.atomic.Value(?*HeldWatch) = .init(null),
     thread: std.Thread = undefined,
     config: cfg.QuicConfig,
+    max_idle_timeout_ms: u32 = (cfg.QuicConfig{ .alpn = &test_alpn }).max_idle_timeout_ms,
 
     fn start(self: *Server) !void {
         self.config = .{
+            .max_idle_timeout_ms = self.max_idle_timeout_ms,
             .alpn = &test_alpn,
             .inline_server_cert_der = test_certs.server_cert_der,
             .inline_server_priv_p256 = test_certs.server_key_der,
@@ -239,11 +241,11 @@ test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC
     try testing.expect(port != 0);
     var relay = try Relay.init(port);
     defer relay.deinit();
-    const relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
-    defer {
+    var relay_thread: ?std.Thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
+    defer if (relay_thread) |t| {
         relay.done.store(true, .release);
-        relay_thread.join();
-    }
+        t.join();
+    };
 
     var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
     var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
@@ -258,17 +260,31 @@ test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC
     const cap_deadline = nowMs() + 2_000;
     while (nowMs() < cap_deadline and relay.up.capturedDatagram() == null) _ = client_ep.pollWithStats(1) catch {};
     const template = relay.up.capturedDatagram() orelse return error.NothingCaptured;
-    // The client is not polled while the forgeries arrive, so every 1-RTT
-    // packet the server receives meanwhile is one of them.
-    sleepUs(100_000);
+    // Only the forgeries are counted. The client is not polled while they
+    // arrive, but packets it sent before can still wait in the relay or in
+    // the server's socket, for any time on a loaded host. So stop the relay:
+    // what it forwarded is then in the server's socket, ahead of all that is
+    // sent from here on. Once the server has rejected a first forgery, it has
+    // handled every packet before it.
+    relay.done.store(true, .release);
+    relay_thread.?.join();
+    relay_thread = null;
+    var forged: [relay_mod.capture_capacity]u8 = undefined;
+    @memcpy(forged[0..template.len], template);
+    // A wrong authentication tag.
+    forged[template.len - 1] ^= 0x5a;
+    try testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic));
+    relay.sendToServer(forged[0..template.len]);
+    const drain_deadline = nowMs() + 5_000;
+    while (nowMs() < drain_deadline and @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic) == 0) sleepUs(1_000);
 
     sc.mu.lockUncancelable(io);
     const rx_gen_before = sc.rx_key_gen;
     sc.mu.unlock(io);
     const attempts_before = sc.rx_short_decrypt_attempts.load(.monotonic);
     const invalid_before = @atomicLoad(u64, &sc.aead_rx_invalid_count, .monotonic);
+    try testing.expectEqual(@as(u64, 1), invalid_before);
 
-    var forged: [relay_mod.capture_capacity]u8 = undefined;
     for (0..forged_count) |i| {
         @memcpy(forged[0..template.len], template);
         // A wrong authentication tag; every other one also claims the other
@@ -294,6 +310,8 @@ test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC
     try testing.expectEqual(rx_gen_before, rx_gen_after);
 
     // The connection still works.
+    relay.done.store(false, .release);
+    relay_thread = try std.Thread.spawn(.{}, Relay.run, .{&relay});
     _ = try api.writeStream(conn, sid, "pong", true);
     const done_deadline = nowMs() + 5_000;
     while (nowMs() < done_deadline and !server.finished.load(.acquire)) _ = client_ep.pollWithStats(1) catch {};
@@ -308,6 +326,10 @@ test "SONNY-6649 an undecryptable 1-RTT packet costs one protection removal (RFC
 
 const blackout_from: u64 = 40_000;
 const blackout_len: u64 = 33_000;
+/// The server hears nothing during the blackout, and the client gets no answer.
+/// It lasts as long as the client takes to send `blackout_len` packets: 20 s on
+/// a loaded host, and longer than the default idle timeout with a sanitizer.
+const blackout_idle_timeout_ms: u32 = 120_000;
 
 test "SONNY-6649 1-RTT packet numbers stay decodable after a long blackout (RFC 9000 §17.1, Appendix A)" {
     // RFC 9000 §17.1: "the sender MUST use a packet number size able to
@@ -326,7 +348,7 @@ test "SONNY-6649 1-RTT packet numbers stay decodable after a long blackout (RFC 
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (skip_under_fips) return error.SkipZigTest;
     var server: Server = undefined;
-    server = .{ .ep = undefined, .config = undefined };
+    server = .{ .ep = undefined, .config = undefined, .max_idle_timeout_ms = blackout_idle_timeout_ms };
     try server.start();
     defer server.stop();
     const port = api.getPort(&server.ep);
@@ -342,7 +364,7 @@ test "SONNY-6649 1-RTT packet numbers stay decodable after a long blackout (RFC 
         relay_thread.join();
     }
 
-    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true };
+    var cli_cfg = cfg.QuicConfig{ .alpn = &test_alpn, .allow_insecure = true, .max_idle_timeout_ms = blackout_idle_timeout_ms };
     var client_ep = try endpoint_mod.Endpoint.init(testing.allocator, "127.0.0.1:0", &cli_cfg);
     defer client_ep.deinit();
     const conn = try connectThroughRelay(&client_ep, &relay, &server);
@@ -958,6 +980,10 @@ const HoleFilter = struct {
 
 const small_frames: u32 = 22_000;
 const frames_behind_hole: u32 = 20_000;
+/// These only bound a hang. Writing the frames, one packet each, took 49 s on a
+/// loaded host.
+const small_frames_write_ms: i64 = 180_000;
+const small_frames_receive_ms: i64 = 90_000;
 
 test "SONNY-6649 small STREAM frames behind one lost packet are not a flow control error (RFC 9000 §4.1)" {
     // Flow control limits bytes (RFC 9000 §4.1): a peer within its stream
@@ -1017,11 +1043,11 @@ test "SONNY-6649 small STREAM frames behind one lost packet are not a flow contr
     const chunk = "0123456789abcdef";
     var sent: u64 = 0;
     var frames: u32 = 0;
-    const write_deadline = nowMs() + 60_000;
+    const write_deadline = nowMs() + small_frames_write_ms;
     while (nowMs() < write_deadline and frames < small_frames) {
         const n = api.writeStream(conn, sid, chunk, false) catch |err| switch (err) {
             error.FlowControlBlocked => 0,
-            else => break,
+            else => return err,
         };
         sent += n;
         if (n == chunk.len) frames += 1;
@@ -1033,11 +1059,11 @@ test "SONNY-6649 small STREAM frames behind one lost packet are not a flow contr
                 sleepUs(100);
                 continue;
             },
-            else => break,
+            else => return err,
         };
         break;
     }
-    const deadline = nowMs() + 30_000;
+    const deadline = nowMs() + small_frames_receive_ms;
     while (nowMs() < deadline and !server.finished.load(.acquire) and !sc.closed) sleepUs(1_000);
     testlog.print("\n  SONNY-6649 hole: client frames={d} hole packets dropped={d} frames behind the hole before it opened={d} server closed={} delivered={d} of {d} finished={}\n", .{ frames, hole.dropped_hole.load(.acquire), hole.behind.load(.acquire), sc.closed, server.received.load(.acquire), sent, server.finished.load(.acquire) });
 

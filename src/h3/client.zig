@@ -410,7 +410,6 @@ pub fn h3GetResponse(
             error.WouldBlock => {},
             else => return err,
         }
-        if (api.isDrained(conn)) return error.ConnectionClosed;
         if (nowMs() - last_data_ms >= options.idle_timeout_ms) return error.H3ResponseTimeout;
         try api.poll(ep, 1);
     }

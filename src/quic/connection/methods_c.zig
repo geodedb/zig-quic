@@ -56,6 +56,7 @@ pub fn bind(comptime Connection: type) type {
                 logger.debugPrint("[PHASE51] ERROR in rec.onPacketSent: {s}\n", .{@errorName(err)});
             };
 
+            if (ack_eliciting) self.idle.onAckElicitingSent();
             self.pn_app_tx +%= 1;
             self.aead_tx_encrypted_count +%= 1;
             // After counting this packet: it was protected with the current
@@ -162,6 +163,7 @@ pub fn bind(comptime Connection: type) type {
         /// Notify recovery of sent packet (per-space) for loss tracking & congestion control.
         pub fn onPacketSent(self: *Connection, space: recovery.PacketNumberSpace, pn: u64, bytes: usize, ack_eliciting: bool) void {
             self.markPtoDirty(); // #182: notify endpoint dirty-set
+            if (ack_eliciting) self.idle.onAckElicitingSent();
             // Record via Recovery (authoritative)
             const now_i = compat.nanoTimestamp();
             const now_ns: u64 = @intCast(if (now_i > 0) now_i else 0);
@@ -425,7 +427,7 @@ pub fn bind(comptime Connection: type) type {
         /// Caller holds `mu`.
         fn takeIncomingStream(self: *Connection) !u64 {
             if (self.incoming_stream_queue.items.len == 0) {
-                return error.WouldBlock;
+                return self.nothingReceived();
             }
 
             // Remove and return a stream from the queue.
@@ -459,7 +461,8 @@ pub fn bind(comptime Connection: type) type {
             return self.incoming_stream_queue.items.len > 0;
         }
 
-        /// Get the first available stream from received data (for compatibility)
+        /// Get the first available stream from received data (for compatibility).
+        /// The caller holds Connection.mu.
         pub fn getFirstStream(self: *Connection) ?u64 {
             // Check if we have any streams in RX map that are peer-initiated
             if (!self.streams_rx_init) return null;
@@ -526,6 +529,22 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
+        /// RFC 9000 §7.3 (NEWGAP-01): compare the connection IDs in the peer's
+        /// transport parameters with those seen in the packet headers, which
+        /// nothing else authenticates. `validate` has checked that all are there.
+        fn checkPeerConnectionIds(self: *const Connection, peer: *const tparams.TransportParams) error{TransportParameterCidMismatch}!void {
+            const matches = struct {
+                fn matches(sent: ?[]const u8, seen: anytype) bool {
+                    return std.mem.eql(u8, sent orelse return false, seen.bytes[0..seen.len]);
+                }
+            }.matches;
+            if (!matches(peer.initial_source_connection_id, &self.peer_initial_scid)) return error.TransportParameterCidMismatch;
+            if (self.role == .Server) return;
+            if (!matches(peer.original_destination_connection_id, &self.original_dcid)) return error.TransportParameterCidMismatch;
+            // After a Retry, the client sends to the connection ID it names.
+            if (self.retry_received and !matches(peer.retry_source_connection_id, &self.peer_initial_dcid)) return error.TransportParameterCidMismatch;
+        }
+
         /// Decode and apply peer transport parameters (limits, ack_delay_exponent, max_ack_delay, active_connection_id_limit).
         /// On malformed or invalid parameters, returns an error and leaves
         /// `transport_params_applied` false so callers can fail the handshake.
@@ -550,29 +569,8 @@ pub fn bind(comptime Connection: type) type {
 
             if (!peer_is_server and tp_dec.hasServerOnly()) return error.InvalidTransportParams;
 
-            // RFC 9000 §7.3 (NEWGAP-01): authenticate the connection IDs carried
-            // in the peer's transport parameters against the connection IDs
-            // actually observed on the wire. A mismatch is a
-            // TRANSPORT_PARAMETER_ERROR. Without this, the CID-injection defense
-            // the RFC mandates is absent. Checks are gated on the on-wire value
-            // being known so they never false-fail a legitimate handshake.
-            if (tp_dec.initial_source_connection_id) |iscid| {
-                if (self.peer_initial_scid_set) {
-                    const observed = self.peer_initial_scid.bytes[0..self.peer_initial_scid.len];
-                    if (!std.mem.eql(u8, iscid, observed)) return error.TransportParameterCidMismatch;
-                }
-            }
-            // A client also verifies the server's original_destination_connection_id
-            // equals the DCID the client first sent. (The Retry path rederives
-            // CIDs, so restrict this to the non-Retry case we can verify.)
-            if (self.role == .Client and !self.retry_received) {
-                if (tp_dec.original_destination_connection_id) |odcid| {
-                    if (self.original_dcid.len > 0) {
-                        const observed = self.original_dcid.bytes[0..self.original_dcid.len];
-                        if (!std.mem.eql(u8, odcid, observed)) return error.TransportParameterCidMismatch;
-                    }
-                }
-            }
+            // Also a TRANSPORT_PARAMETER_ERROR, which RFC 9000 §7.3 allows.
+            try checkPeerConnectionIds(self, &tp_dec);
 
             // Application threads open streams and write under Connection.mu.
             const io = std.Io.Threaded.global_single_threaded.io();
@@ -584,6 +582,7 @@ pub fn bind(comptime Connection: type) type {
                 try self.reset_tokens.append(self.allocator.*, .{ .sequence = 0, .token = token });
             }
             try applyPeerLimits(self, &tp_dec);
+            self.idle.peer_timeout_ms.store(tp_dec.max_idle_timeout orelse 0, .monotonic);
             if (tp_dec.ack_delay_exponent) |v| {
                 if (v <= 20) self.ack_delay_exponent = @intCast(v); // cap defensively
             }

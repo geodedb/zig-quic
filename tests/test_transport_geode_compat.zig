@@ -148,6 +148,25 @@ test "transport geode compat: invalid states and nonblocking contracts" {
     try testing.expectError(transport.QuicError.InvalidState, qt.accept());
 }
 
+test "transport geode compat: Retry is off by default and reaches the endpoint" {
+    const allocator = std.heap.page_allocator;
+    try ensureTestCertFiles(allocator);
+    for ([_]?bool{ null, true }) |setting| {
+        var config: transport.QuicTransport.Config = .{
+            .address = "127.0.0.1",
+            .port = allocatePort(),
+            .cert_path = "tests/certs/cert.pem",
+            .key_path = "tests/certs/key.pem",
+            .allow_insecure = true,
+        };
+        if (setting) |on| config.enable_retry = on;
+        var qt = try transport.QuicTransport.init(allocator, config);
+        defer qt.deinit();
+        try qt.listen();
+        try testing.expectEqual(setting orelse false, qt.endpoint.?.cfg.enable_retry);
+    }
+}
+
 test "transport geode compat: PollSync waits for active readers" {
     var sync = transport.PollSync{};
     var io_entered = std.atomic.Value(bool).init(false);
@@ -229,6 +248,10 @@ test "transport geode compat: listen applies config and tryAccept is null when i
         .max_connections = 17,
         .max_data = 5000,
         .max_stream_data = 3000,
+        .handshake_timeout_ms = 60_000,
+        .max_half_open_connections = 9,
+        .idle_timeout_ms = 45_000,
+        .keep_alive_interval_ms = 20_000,
         .cert_path = "tests/certs/cert.pem",
         .key_path = "tests/certs/key.pem",
         .allow_insecure = true,
@@ -237,9 +260,14 @@ test "transport geode compat: listen applies config and tryAccept is null when i
 
     try qt.listen();
     try testing.expect(qt.endpoint != null);
+    const cfg = qt.endpoint.?.cfg;
     // tests/test_connection_flow_control.zig checks what the endpoint does with these.
-    try testing.expectEqual(@as(u64, 5000), qt.endpoint.?.cfg.max_data);
-    try testing.expectEqual(@as(u64, 3000), qt.endpoint.?.cfg.max_stream_data);
+    try testing.expectEqual(@as(u64, 5000), cfg.max_data);
+    try testing.expectEqual(@as(u64, 3000), cfg.max_stream_data);
+    try testing.expectEqual(@as(u32, 60_000), cfg.handshake_timeout_ms);
+    try testing.expectEqual(@as(usize, 9), cfg.max_half_open_connections);
+    try testing.expectEqual(@as(u32, 45_000), cfg.max_idle_timeout_ms);
+    try testing.expectEqual(@as(u32, 20_000), cfg.keep_alive_interval_ms);
     try testing.expect(qt.tryAccept() == null);
     try qt.poll(1);
 }
@@ -457,6 +485,7 @@ test "transport geode compat: waitForAccepted returns null on timeout" {
     const start = milliTimestamp();
     const result = qt.waitForAccepted(50);
     const elapsed = milliTimestamp() - start;
+    errdefer std.debug.print("waitForAccepted(50) returned after {d} ms\n", .{elapsed});
 
     try testing.expect(result == null);
     // Should block for roughly the timeout period (plus/minus 30ms for scheduling).

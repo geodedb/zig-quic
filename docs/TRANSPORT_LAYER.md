@@ -167,7 +167,7 @@ Client-side connection type.
 var client = transport.QuicClient.init(allocator);
 defer client.deinit();
 
-// Connect to server
+// Connect to server. Only the CAs in this PEM file are trusted
 try client.connectEx("127.0.0.1", 4433, "certs/ca.crt", null, null);
 
 // Wait for handshake to complete
@@ -226,8 +226,9 @@ Server-side configuration options:
 | `max_data` | `u64` | `256 MiB` | The same for all streams of a connection together |
 | `cert_path` | `?[]const u8` | `null` | Path to TLS certificate |
 | `key_path` | `?[]const u8` | `null` | Path to TLS private key |
-| `ca_path` | `?[]const u8` | `null` | Path to CA certificate (for mTLS) |
-| `allow_insecure` | `bool` | `false` | Skip certificate validation (testing only) |
+| `ca_path` | `?[]const u8` | `null` | PEM file with the CAs trusted for client certificates. Needs `require_client_cert`. See [Connection with mTLS](#connection-with-mtls) |
+| `require_client_cert` | `bool` | `false` | Require a client certificate |
+| `allow_insecure` | `bool` | `false` | Skip certificate validation (testing only; refused with `error.InsecureTestingNotEnabled` unless built with `-Dtls-insecure-testing=true`) |
 | `auto_generate_certs` | `bool` | `false` | Auto-generate self-signed cert/key (testing only) |
 
 ## Examples
@@ -308,6 +309,7 @@ pub fn main() !void {
     var client = transport.QuicClient.init(allocator);
     defer client.deinit();
 
+    // Only the CAs in this PEM file are trusted
     try client.connectEx("127.0.0.1", 8443, "certs/ca.crt", null, null);
     try client.waitForHandshake(5);
 
@@ -368,20 +370,68 @@ The transport layer outputs structured JSON logs for easy parsing:
 
 ### Connection with mTLS
 
-Enable mutual TLS by providing a CA certificate:
+A server that requires client certificates, and accepts only those of the CAs in
+`ca_path`:
 
 ```zig
 const config = transport.QuicTransport.Config{
     .port = 8443,
     .cert_path = "certs/server.crt",
     .key_path = "certs/server.key",
-    .ca_path = "certs/ca.crt", // Require client certificates
+    .require_client_cert = true,
+    .ca_path = "certs/ca.crt",
 };
 ```
 
+A client that trusts only the CAs in `certs/ca.crt`, and sends its certificate:
+
+```zig
+try client.connectEx("127.0.0.1", 8443, "certs/ca.crt", "certs/client.crt", "certs/client.key");
+```
+
+- The files are PEM. A CA file may hold several certificates and nothing else
+  between `BEGIN` and `END` markers. Of the client's certificate file, only the
+  first certificate is sent.
+- A file that is missing, empty or malformed fails with `error.CertificateError`,
+  and so does a client certificate without its key.
+- `listen` fails with `error.CaPathWithoutRequireClientCert` if `ca_path` is set
+  without `require_client_cert`, because clients would not be authenticated.
+- Without `ca_path`, the process-wide trust store decides about client
+  certificates. It trusts nothing unless the application has set it.
+
+The endpoint API (`src/quic/api.zig`) does not load files; `QuicTransport` and
+`QuicClient.connectEx` do. Load the certificates yourself and set these fields:
+
+| Field | Side | Content |
+|-------|------|---------|
+| `inline_client_ca_der` | Server | CAs trusted for client certificates, DER |
+| `inline_ca_chain_der` | Client | CAs trusted for the server certificate, DER |
+| `inline_client_cert_der` | Client | Certificate to send, DER |
+| `inline_client_priv_key` | Client | Its private key |
+
+Their memory must outlive the endpoint. An empty list of CAs is refused with
+`error.EmptyTrustAnchors`. A `ca_path` in `QuicConfig` without the list of that
+side is refused with `error.CaPathNotLoaded`, and on a server without
+`require_client_cert` with `error.CaPathWithoutRequireClientCert`.
+
+**Known limit with tls v0.1.32: two CAs with the same name.** This concerns CA
+files and inline lists alike. Of several CAs that have the issuer's name, only
+the first is tried. If it is the wrong one, the connection is refused. During a
+CA key change, put the CA that issued the current certificates first. While
+peers have certificates from both CAs, no order works for all of them. tls
+v0.1.33 removes this limit.
+
 ### Insecure Connections (Testing Only)
 
-For testing, you can connect without certificate validation:
+For testing, you can connect without certificate validation. The build has to
+permit it: `zig build -Dtls-insecure-testing=true`, or in the `build.zig` of a
+package that depends on this one, for its test build only:
+
+```zig
+const quic_dep = b.dependency("quic", .{ .@"tls-insecure-testing" = true, ... });
+```
+
+Otherwise the call fails with `error.InsecureTestingNotEnabled`.
 
 ```zig
 try client.connectInsecure("127.0.0.1", 8443, true);

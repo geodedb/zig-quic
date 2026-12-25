@@ -284,6 +284,9 @@ pub const IncomingProcessor = struct {
 ///
 /// RFC 9000 §6.2: Client receiving VN MUST select a compatible version
 /// RFC 9369: QUIC v2 version negotiation
+///
+/// Holds an RX reference to the connection, and its endpoint_rx_serial_mu while
+/// it changes the version. The caller holds neither that nor Endpoint.mu.
 pub fn processVersionNegotiation(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -297,22 +300,17 @@ pub fn processVersionNegotiation(
     // Decode Version Negotiation packet
     const vn = packet.decodeVersionNegotiation(aa, bytes) catch return;
 
-    // Look up connection by peer + DCID or SCID
-    const ph = hashSockaddr(&peer.storage, peer.len);
-    var found: ?*conn_mod.Connection = null;
-    const k1 = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(vn.dcid) };
-    const k2 = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(vn.scid) };
-
-    if (ctx.conns.getPtr(k1)) |e| {
-        found = e.*;
-    } else if (ctx.conns.getPtr(k2)) |e2| {
-        found = e2.*;
-    }
-
-    const c = found orelse return;
-
     // Check if VN is enabled in config
     if (!ctx.cfg.compatible_vn) return; // Ignore VN when disabled
+
+    // Pin the connection under the map lock, and wait for its receive state
+    // only after releasing that lock (see processRetryPacket).
+    const c = pinVersionNegotiationConnection(ctx, peer, vn.dcid, vn.scid) orelse return;
+    defer c.releaseEndpointRxRef();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    c.endpoint_rx_serial_mu.lockUncancelable(io);
+    defer c.unlockRxSerial();
+    if (c.closed or !awaitsVersionNegotiation(c)) return;
 
     // Validate VN packet per RFC 9000 §6.2.1
     if (!packet.shouldAcceptVersionNegotiation(c.initial_version, vn.versions)) return;
@@ -343,12 +341,39 @@ pub fn processVersionNegotiation(
     // Update connection to use chosen version
     c.version = chosen;
     c.version_v2 = (chosen == packet.QUIC_V2);
+    c.version_negotiated = true;
 
     // Send new Initial packet with chosen version -- failure is non-fatal;
     // client will retransmit on PTO expiry.
     ctx.send_initial_probe_fn(c) catch |err| {
         logger.debugPrint("[INCOMING] Initial probe after VN failed: {s}\n", .{@errorName(err)});
     };
+}
+
+/// Whether nothing has come from the server yet: a client discards a Version
+/// Negotiation packet after any other packet, an earlier one of its kind
+/// included (RFC 9000 §6.2). Caller holds endpoint_rx_serial_mu.
+fn awaitsVersionNegotiation(c: *const conn_mod.Connection) bool {
+    return !c.version_negotiated and !c.retry_received and
+        !c.pn_initial.have_any and !c.pn_handshake.have_any and !c.pn_app.have_any;
+}
+
+/// The client connection that a Version Negotiation packet names, pinned.
+/// A server does not process these packets (RFC 9000 §6.2).
+fn pinVersionNegotiationConnection(
+    ctx: *RxContext,
+    peer: conn_mod.SockAddr,
+    dcid: []const u8,
+    scid: []const u8,
+) ?*conn_mod.Connection {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (ctx.endpoint_mu) |mu| mu.lockUncancelable(io);
+    defer if (ctx.endpoint_mu) |mu| mu.unlock(io);
+    const ph = hashSockaddr(&peer.storage, peer.len);
+    const c = ctx.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(dcid) }) orelse
+        ctx.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(scid) }) orelse return null;
+    if (c.role != .Client) return null;
+    return if (c.acquireEndpointRxRef()) c else null;
 }
 
 /// DCID length enumeration result
@@ -367,20 +392,55 @@ pub const InitialKeys = incoming_a.InitialKeys;
 pub const deriveInitialKeys = incoming_a.deriveInitialKeys;
 pub const DecryptedInitial = incoming_a.DecryptedInitial;
 pub const decryptInitialPacket = incoming_a.decryptInitialPacket;
+pub const OpenedInitial = incoming_a.OpenedInitial;
+pub const openFirstInitial = incoming_a.openFirstInitial;
+const checkInitialFrames = incoming_a.checkInitialFrames;
 
 pub const InitialPrepareResult = union(enum) {
     ready: *conn_mod.Connection,
     consumed,
+    /// The packet could create a connection. The caller opens it with
+    /// openFirstInitial, without the endpoint lock, and calls again if it
+    /// authenticates.
+    unauthenticated,
 };
 
-// CANARY: REQ=REQ-QUIC-HC-082; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ConnectionLimitMapEntryBudget; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
-//
-// Server connections are registered in the endpoint map under both the
-// client Initial DCID and the server SCID. Treat max_connections as a logical
-// connection limit, not a raw hash-map-entry limit, or 512 active connections
-// fill a 1024-entry map and all retry Initial packets get dropped.
-fn maxConnectionMapEntries(max_connections: usize) usize {
-    return std.math.mul(usize, max_connections, 2) catch std.math.maxInt(usize);
+/// RFC 9000 §7.2: a client chooses at least 8 bytes at random for the
+/// destination connection ID of its first Initial packet. After a Retry it
+/// uses the server's ID, which has 8 bytes as well.
+const min_initial_dcid_len: usize = 8;
+
+/// Most connections of clients that have not shown yet that they receive at
+/// their address (RFC 9000 §8.1). A sender that builds valid Initial packets
+/// can fill this from forged addresses.
+///
+/// When it is full, a new client gets a Retry. An honest one answers it from
+/// its address and is then admitted without counting here, one round trip
+/// later. So this limit locks nobody out, and only clients that receive at
+/// their address can use up the rest of `max_connections`. One client can still
+/// do so: there is no limit for each address.
+///
+/// Each can hold 16 KiB of CRYPTO data in 256 fragments
+/// (`client_initial_limits`), and their bookkeeping: two lists of at most 389
+/// entries of 24 bytes. That is 34 KiB, or 18 MB for all 512, plus what the
+/// allocator adds to 256 small allocations and the connections themselves.
+const max_unvalidated_connections: usize = 512;
+
+/// At most half of all connections, and of the half-open ones, so that some are
+/// left for the clients that answer a Retry. With `max_connections = 1` nothing
+/// is left: one client that is not validated then keeps out all others.
+fn unvalidatedLimit(max_connections: usize, max_half_open: usize) usize {
+    var limit = max_unvalidated_connections;
+    if (max_connections != 0) limit = @min(limit, @max(1, max_connections / 2));
+    // 0 for a limit of one half-open connection: then every client gets a Retry.
+    if (max_half_open != 0) limit = @min(limit, max_half_open / 2);
+    return limit;
+}
+
+fn needsRetry(ctx: *const RxContext) bool {
+    if (ctx.cfg.enable_retry) return true;
+    const count = ctx.unvalidated_count orelse return false;
+    return count.load(.acquire) >= unvalidatedLimit(ctx.max_connections, ctx.cfg.max_half_open_connections);
 }
 
 // CANARY: REQ=REQ-QUIC-HC-065; FEATURE="QUIC High-Concurrency Requests"; ASPECT=InitialAdmissionLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -388,35 +448,26 @@ fn maxConnectionMapEntries(max_connections: usize) usize {
 // Callers that own Endpoint.mu can create/register the connection here, then
 // release the endpoint lock and drive the expensive TLS ClientHello/server-flight
 // work through processInitialResolved() under the connection-local RX mutex.
+//
+// A connection is created only when `authenticated` says that the packet was
+// decrypted. That stops garbage and damaged packets, which would otherwise
+// hold a connection each. It does not identify the sender: anyone can compute
+// Initial keys from the packet (RFC 9001 §5.2). A sender that builds valid
+// packets is bounded by unvalidatedLimit, and by max_connections if it receives
+// at its address.
 pub fn prepareInitialConnection(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
     header: InitialHeader,
     token_bytes: []const u8,
     version: u32,
+    authenticated: bool,
 ) InitialPrepareResult {
     // Look up connection by peer hash + client DCID
     const ph = hashSockaddr(&peer.storage, peer.len);
     const key = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(header.dcid) };
 
     const conn: *conn_mod.Connection = blk: {
-        // Special case: Zero-length DCID requires peer-only lookup
-        // RFC 9000 §5.2: Server may use zero-length CIDs
-        if (header.dcid.len == 0) {
-            // Find any server connection from this peer
-            var it = ctx.conns.iterator();
-            while (it.next()) |entry| {
-                const c = entry.value_ptr.*;
-                if (c.role == .Server) {
-                    // Check if peer matches
-                    const c_peer_hash = hashSockaddr(&c.peer.storage, c.peer.len);
-                    if (c_peer_hash == ph) {
-                        break :blk c;
-                    }
-                }
-            }
-        }
-
         // Check if connection already exists
         if (ctx.conns.getPtr(key)) |p| {
             // Found existing connection
@@ -444,6 +495,7 @@ pub fn prepareInitialConnection(
         if (ctx.endpoint_role == .Client) {
             return .consumed; // Client endpoints don't create server connections
         }
+        if (header.dcid.len < min_initial_dcid_len) return .consumed;
 
         const now_ms = tokenClockMs();
         const retry_token: ?token_mod.RetryToken = switch (checkRetryToken(ctx, &peer, header.dcid, token_bytes, now_ms)) {
@@ -455,7 +507,7 @@ pub fn prepareInitialConnection(
             },
         };
 
-        if (ctx.cfg.enable_retry and retry_token == null) {
+        if (retry_token == null and needsRetry(ctx)) {
             var retry_scid: [8]u8 = undefined;
             // Fail closed (QC-04): on entropy failure, drop rather than send a
             // Retry with a predictable SCID. The client will retransmit its
@@ -475,6 +527,7 @@ pub fn prepareInitialConnection(
             ) catch return .consumed;
             defer ctx.allocator.free(retry_bytes);
 
+            ctx.stateless_reply_sent = true;
             _ = ctx.send_fn(peer, retry_bytes) catch |err| {
                 logger.debugPrint("[INCOMING] stateless Retry send failed: {s}\n", .{@errorName(err)});
             };
@@ -484,11 +537,21 @@ pub fn prepareInitialConnection(
         // CWE-400 mitigation: Enforce connection limit before creating new connections.
         // RFC 9000 §8.1 recommends servers implement rate-limiting to prevent DoS.
         // When at capacity, silently drop the Initial packet (do not send error to avoid amplification).
-        const max_map_entries = maxConnectionMapEntries(ctx.max_connections);
-        if (ctx.max_connections > 0 and ctx.conns.count() >= max_map_entries) {
-            logger.debugPrint("processInitial: Connection limit reached ({}/{}), dropping Initial packet\n", .{ ctx.conns.count(), ctx.max_connections });
+        const open_count = ctx.open_count orelse return .consumed;
+        // Closed connections that the endpoint has not freed yet count too:
+        // they hold the same memory.
+        const unfreed = if (ctx.unowned_retired) |n| n.* else 0;
+        if (ctx.max_connections > 0 and open_count.load(.acquire) + unfreed >= ctx.max_connections) {
+            logger.debugPrint("processInitial: Connection limit reached ({}), dropping Initial packet\n", .{ctx.max_connections});
             return .consumed; // Drop packet - do not create connection
         }
+        const half_open_limit = ctx.cfg.max_half_open_connections;
+        if (ctx.half_open_count) |count| if (half_open_limit != 0 and count.load(.acquire) >= half_open_limit) {
+            logger.debugPrint("processInitial: {d} half-open connections, dropping Initial packet\n", .{half_open_limit});
+            return .consumed;
+        };
+        // After the checks that cost less, and before anything that lasts.
+        if (!authenticated) return .unauthenticated;
 
         // Create server connection using Session 5 API
         const server_mod = @import("server.zig");
@@ -523,16 +586,6 @@ pub fn prepareInitialConnection(
             .client_ca_der = ctx.cfg.inline_client_ca_der,
             .exempt_localhost = ctx.cfg.exempt_localhost,
         };
-
-        // #129 closure: enforce bounded connection allocation. `cfg.max_connections`
-        // sets the upper limit; once reached, drop the new Initial silently
-        // (RFC 9000 §10.1 allows servers to refuse new connections under
-        // overload). The drop is the controlled exhaustion path; the
-        // existing connection table size acts as the bound.
-        if (ctx.cfg.max_connections > 0 and ctx.conns.count() >= maxConnectionMapEntries(ctx.cfg.max_connections)) {
-            logger.debugPrint("[INCOMING] connection limit reached ({d}); dropping new Initial\n", .{ctx.cfg.max_connections});
-            return .consumed;
-        }
 
         // While its connection exists, a Retry token leads to that connection
         // above. So one that was used before belongs to a connection that is
@@ -572,9 +625,6 @@ pub fn prepareInitialConnection(
             return .consumed;
         };
 
-        // Set up sender callback so connection can send packets
-        ctx.setup_sender_fn(c_new);
-
         // Register connection in map by peer + client DCID (reusing ph and key from outer scope)
         _ = ctx.conns.put(key, c_new) catch {
             c_new.deinit();
@@ -613,10 +663,61 @@ pub fn prepareInitialConnection(
         }
 
         registered = true;
+        if (ctx.half_open_count) |count| {
+            _ = count.fetchAdd(1, .acq_rel);
+            c_new.half_open_slot.store(count, .release);
+        }
+        _ = open_count.fetchAdd(1, .acq_rel);
+        c_new.open_slot.store(open_count, .release);
+        if (!c_new.address_validated) if (ctx.unvalidated_count) |count| {
+            _ = count.fetchAdd(1, .acq_rel);
+            c_new.unvalidated_slot.store(count, .release);
+        };
+        // Set up sender callback so connection can send packets. This also puts
+        // it into the endpoint's PTO-dirty set, which the failure paths above
+        // do not clear, so it comes last.
+        ctx.setup_sender_fn(c_new);
+        ctx.accept_queued = c_new.accepted_enqueued;
+
         break :blk c_new;
     };
 
     return .{ .ready = conn };
+}
+
+/// Take the peer's connection ID, and on a server the version, from an Initial
+/// packet that passed every check. Returns whether the packet may be processed.
+///
+/// Keep peer_initial_dcid unchanged: it tracks the client's current Initial
+/// destination CID and is used for Initial key derivation (RFC 9001 §5.2).
+///
+/// Anyone who saw the first Initial can build such a packet, so these values
+/// count only until another packet brings the hello message that TLS accepts.
+/// From then on, RFC 9000 §7.2 applies: a packet with a different source
+/// connection ID is discarded.
+///
+/// This does not make the handshake safe from such an observer. A valid packet
+/// with a huge packet number, with a hello message that TLS refuses, or with an
+/// ACK for a flight that was lost can still stall or end it. QUIC accepts that
+/// (RFC 9000 §21.2).
+fn adoptPeerCid(conn: *conn_mod.Connection, scid: []const u8, version: u32) bool {
+    if (scid.len > conn.peer_initial_scid.bytes.len) return false;
+    if (conn.hs_rx_keys != null and conn.peer_initial_scid_set) {
+        return std.mem.eql(u8, scid, conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len]);
+    }
+    conn.peer_initial_scid.len = @intCast(scid.len);
+    @memcpy(conn.peer_initial_scid.bytes[0..scid.len], scid);
+    conn.peer_initial_scid_set = true;
+    conn.expected_rx_dcid_len = null;
+    if (version != conn.version) {
+        // Only a server gets here, see versionAllowed.
+        conn.version = version;
+        conn.version_v2 = (version == packet.QUIC_V2);
+        conn.initial_version = version;
+        conn.initial_rx_keys = null;
+        conn.initial_tx_keys = null;
+    }
+    return true;
 }
 
 /// The clock that token lifetimes are measured with. Servers that share a
@@ -668,36 +769,27 @@ fn sendInvalidToken(ctx: *RxContext, peer: conn_mod.SockAddr, header: InitialHea
     const keys = packet.initialAeadKeys(version == packet.QUIC_V2, true, header.dcid).tx;
     const bytes = try packet.encodeInitialProtected(ctx.allocator.*, version, header.scid, header.dcid, "", 0, 2, stream.getWritten(), keys);
     defer ctx.allocator.free(bytes);
+    ctx.stateless_reply_sent = true;
     _ = try ctx.send_fn(peer, bytes);
 }
 
-pub fn processInitial(
-    ctx: *RxContext,
-    peer: conn_mod.SockAddr,
-    bytes: []const u8,
-    version: u32,
-) void {
-    // Parse Initial header to extract DCID and SCID
-    const header = parseInitialHeader(bytes) catch {
-        return;
-    };
-
-    // Parse token from packet before any new server connection allocation. This
-    // enables stateless Retry handling for unvalidated Initial packets.
-    var token_offset = header.offset;
-    const tok_len_dec = varint.decode(bytes[token_offset..]) catch return;
-    token_offset += tok_len_dec.n;
-    const tok_len_usize = @as(usize, @intCast(@min(tok_len_dec.value, bytes.len - token_offset)));
-    if (token_offset + tok_len_usize > bytes.len) return;
-    const token_bytes = bytes[token_offset .. token_offset + tok_len_usize];
-
-    const conn = switch (prepareInitialConnection(ctx, peer, header, token_bytes, version)) {
-        .ready => |c| c,
-        .consumed => return,
-    };
-    processInitialResolved(ctx, peer, bytes, version, header, token_bytes, conn);
+/// The client chose the version. A server learns it from the ClientHello that
+/// TLS accepts: what created the connection may be another packet.
+fn versionAllowed(conn: *const conn_mod.Connection, version: u32) bool {
+    return version == conn.version or (conn.role == .Server and conn.hs_rx_keys == null);
 }
 
+/// The peer ended the handshake in an Initial packet. Caller holds
+/// endpoint_rx_serial_mu, but not Connection.mu.
+fn closeOnInitial(conn: *conn_mod.Connection, peer_code: u64) void {
+    conn.lockForEndpoint();
+    defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    conn.peer_close_code = peer_code;
+    conn.last_handshake_error = error.ConnectionClosedByPeer;
+    conn.markClosedBecause(.closed_by_peer);
+}
+
+/// `opened` is this packet, if it was decrypted already. It stays the caller's.
 pub fn processInitialResolved(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -706,18 +798,10 @@ pub fn processInitialResolved(
     header: InitialHeader,
     token_bytes: []const u8,
     conn: *conn_mod.Connection,
+    opened: ?OpenedInitial,
 ) void {
-    // For client connections, cache the server Initial SCID for subsequent short-header
-    // routing. Keep peer_initial_dcid unchanged: it tracks the client's current Initial
-    // destination CID and is used for Initial key derivation (RFC 9001 §5.2).
-    if (conn.role == .Client and !conn.peer_initial_scid_set) {
-        conn.peer_initial_scid.len = @intCast(@min(header.scid.len, conn.peer_initial_scid.bytes.len));
-        if (conn.peer_initial_scid.len > 0) {
-            @memcpy(conn.peer_initial_scid.bytes[0..conn.peer_initial_scid.len], header.scid[0..conn.peer_initial_scid.len]);
-        }
-        conn.peer_initial_scid_set = true;
-        conn.expected_rx_dcid_len = null;
-    }
+    // RFC 9000 §10.2: a closed connection takes no more input.
+    if (conn.closed) return;
 
     // RFC 9001 §4.9.1: Once Initial keys are discarded, endpoints MUST drop
     // all Initial packets. Never re-derive Initial keys after key discard.
@@ -725,13 +809,16 @@ pub fn processInitialResolved(
         logger.debugPrint("processInitial: Initial keys already dropped for conn={*}; discarding packet\n", .{conn});
         return;
     }
+    if (!versionAllowed(conn, version)) return;
 
-    // Address validation via token (RFC 9000 §8.1.2). A connection that
+    // Address validation via token (RFC 9000 §8.1.2). The token takes effect
+    // only below, when its packet has authenticated. A connection that
     // prepareInitialConnection created for a token is validated already.
+    var retry_token: ?token_mod.RetryToken = null;
+    const now_ms = tokenClockMs();
     if (conn.role == .Server and !conn.address_validated) {
-        const now_ms = tokenClockMs();
         switch (checkRetryToken(ctx, &peer, header.dcid, token_bytes, now_ms)) {
-            .valid => |t| conn.address_validated = claimRetryToken(ctx, t, now_ms),
+            .valid => |t| retry_token = t,
             .refused, .not_retry => {},
         }
     }
@@ -751,12 +838,13 @@ pub fn processInitialResolved(
     if (conn.role == .Server and !conn.address_validated and is_localhost and !ctx.cfg.enable_retry and ctx.cfg.exempt_localhost) {
         logger.debugPrint("[LOCALHOST] Auto-validating localhost address - bypassing amplification limits\n", .{});
         conn.address_validated = true;
+        conn.releaseUnvalidatedSlot();
         conn.bytes_rx_unvalidated = 0;
         conn.bytes_tx_unvalidated = 0;
     }
 
     // If address still not validated, consider issuing Retry (RFC 9000 §8.1.1)
-    if (conn.role == .Server and !conn.address_validated and ctx.cfg.enable_retry) {
+    if (conn.role == .Server and !conn.address_validated and retry_token == null and ctx.cfg.enable_retry) {
         const retry_tok = issueRetryToken(ctx, &peer, conn.our_scid.bytes[0..conn.our_scid.len], header.dcid) catch return;
         defer ctx.allocator.free(retry_tok);
 
@@ -788,6 +876,7 @@ pub fn processInitialResolved(
 
         // Send Retry packet -- fire-and-forget: UDP send failures are
         // non-fatal; the client will retransmit its Initial.
+        ctx.stateless_reply_sent = true;
         _ = ctx.send_fn(peer, retry_bytes) catch |err| {
             logger.debugPrint("[INCOMING] Retry send failed: {s}\n", .{@errorName(err)});
         };
@@ -801,32 +890,19 @@ pub fn processInitialResolved(
     // ==========================================================================
 
     // Derive Initial keys for this connection
-    const keys_result = deriveInitialKeys(conn, header.dcid, version);
+    const keys_result = if (opened) |o| o.keys else deriveInitialKeys(conn, header.dcid, version, retry_token != null);
 
-    // Store Initial keys in connection if not already set
-    if (conn.initial_rx_keys == null) {
-        conn.initial_rx_keys = packet.InitialKeys{
-            .key = keys_result.rx_keys.key,
-            .iv = keys_result.rx_keys.iv,
-            .hp = keys_result.rx_keys.hp,
-        };
-
-        logger.debugPrint("[Server RX] Initial keys derived (dcid len={})\n", .{header.dcid.len});
-    }
-    if (conn.initial_tx_keys == null) {
-        conn.initial_tx_keys = packet.InitialKeys{
-            .key = keys_result.tx_keys.key,
-            .iv = keys_result.tx_keys.iv,
-            .hp = keys_result.tx_keys.hp,
-        };
-    }
+    // Runs also when this packet turns out to be invalid: an earlier packet of
+    // the datagram may have left its answer to this one. So it takes the
+    // connection's version, not the one that this packet claims.
+    defer if (!ctx.more_initials) answerInitials(ctx, peer, conn, conn.version);
 
     // Decrypt Initial packet
     // RFC 9000 §12.3: expected_pn is largest received in this packet number
     // space plus one (or zero when no packet was received yet).
     const largest_pn = if (conn.pn_initial.have_any) conn.pn_initial.max + 1 else 0;
     logger.debugPrint("[processInitial] Before decrypt: largest_pn_for_expansion={}\n", .{largest_pn});
-    const decrypted = decryptInitialPacket(
+    const decrypted = if (opened) |o| o.packet else decryptInitialPacket(
         ctx.allocator.*,
         bytes,
         header.offset,
@@ -837,17 +913,46 @@ pub fn processInitialResolved(
         logger.debugPrint("[Server] Initial decrypt failed: {} (dcid len={})\n", .{ err, header.dcid.len });
         return;
     };
-    defer ctx.allocator.free(decrypted.payload);
+    defer if (opened == null) ctx.allocator.free(decrypted.payload);
     logger.debugPrint("[processInitial] After decrypt: expanded packet_number={}\n", .{decrypted.packet_number});
 
     // Set connection context for TLS Context callbacks (Phase 21.2)
     handshake_integration.setCurrentConnection(if (@TypeOf(conn) == **conn_mod.Connection) conn.* else conn);
     defer handshake_integration.clearCurrentConnection();
 
+    if (retry_token) |t| if (claimRetryToken(ctx, t, now_ms)) {
+        conn.address_validated = true;
+        conn.releaseUnvalidatedSlot();
+    } else if (ctx.cfg.enable_retry) {
+        // Used before, and this server requires a valid one.
+        return;
+    };
+
     // Track bytes received from unvalidated address (anti-amplification)
     if (conn.role == .Server and !conn.address_validated) {
-        conn.addRxUnvalidated(bytes.len);
+        const credit = if (ctx.datagram_credit) |left| left.* else bytes.len;
+        if (ctx.datagram_credit) |left| left.* = 0;
+        conn.addRxUnvalidated(credit);
     }
+
+    // A packet that is dropped here was not processed: no frame takes effect,
+    // and it is not acknowledged and not recorded (RFC 9000 §13.1).
+    checkInitialFrames(conn, decrypted.payload) catch |err| {
+        logger.debugPrint("processInitial: dropping a malformed packet: {}\n", .{err});
+        return;
+    };
+    if (!adoptPeerCid(conn, header.scid, version)) return;
+    // The packet is authentic, so its keys are the connection's.
+    if (conn.initial_rx_keys == null) conn.initial_rx_keys = .{
+        .key = keys_result.rx_keys.key,
+        .iv = keys_result.rx_keys.iv,
+        .hp = keys_result.rx_keys.hp,
+    };
+    if (conn.initial_tx_keys == null) conn.initial_tx_keys = .{
+        .key = keys_result.tx_keys.key,
+        .iv = keys_result.tx_keys.iv,
+        .hp = keys_result.tx_keys.hp,
+    };
 
     // Parse frames from decrypted payload
     var offset: usize = 0;
@@ -860,23 +965,9 @@ pub fn processInitialResolved(
     while (offset < decrypted.payload.len) {
         logger.debugPrint("[processInitial] Decoding frame at offset {}/{}\n", .{ offset, decrypted.payload.len });
         var fr = frame.decodeOne(decrypted.payload[offset..]) catch |err| {
-            const first_byte = if (offset < decrypted.payload.len) decrypted.payload[offset] else 0;
-            // RFC 9000 §12.4: "An endpoint MUST treat the receipt of a frame of
-            // unknown type as a connection error of type FRAME_ENCODING_ERROR."
-            // The same applies to malformed/truncated frames. Unlike transport
-            // parameters or reserved bits, unknown frame *types* are not ignored.
-            // Mirror the 1-RTT path (module_b2.processFrames) instead of silently
-            // dropping the rest of the packet.
-            logger.debugPrint("[processInitial] Frame decode error at offset {}: {} (first_byte=0x{X:0>2}) -> FRAME_ENCODING_ERROR\n", .{ offset, err, first_byte });
-            // A 1-RTT packet when the 1-RTT keys exist: under Connection.mu,
-            // like every 1-RTT send (SONNY-6654).
-            conn.lockForEndpoint();
-            conn.sendConnectionClose(0x07, "FRAME_ENCODING_ERROR") catch |close_err| {
-                logger.debugPrint("[processInitial] Failed to send CONNECTION_CLOSE for frame error: {}\n", .{close_err});
-            };
-            conn.markClosed();
-            conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            break;
+            // checkInitialFrames has decoded the same bytes.
+            logger.err("processInitial: frame at offset {} not decoded: {}", .{ offset, err });
+            return;
         };
         // ACK ranges into this copy, not decodeOne's dead stack frame (SONNY-6673).
         fr.anchor();
@@ -897,9 +988,16 @@ pub fn processInitialResolved(
                     cr.offset,
                     cr.data,
                 ) catch |err| {
-                    // Anyone who saw the first Initial can forge this packet
-                    // (RFC 9001 §5.2), so it must not end the connection:
-                    // drop it, without acknowledging it.
+                    if (conn.handshake_failed) {
+                        // TLS is gone, so nothing can complete this handshake.
+                        failInitial(ctx, conn, peer, err);
+                        return;
+                    }
+                    // TLS has not seen it. Anyone who saw the first Initial can
+                    // forge this packet (RFC 9001 §5.2), so it must not end the
+                    // connection: go no further, and do not acknowledge it.
+                    // Frames in front of this one keep their effect; each of
+                    // them could have come alone.
                     logger.debugPrint("processInitial: handleInitialCrypto error, dropping the packet: {}\n", .{err});
                     conn.last_handshake_error = err;
                     return;
@@ -919,12 +1017,9 @@ pub fn processInitialResolved(
             .ack => |a| {
                 // Process ACK frame for PTO cancellation
                 conn.onAckReceivedSpace(.Initial, a.largest, a.first_range, a.ranges, a.ecn) catch |err| {
-                    // Initial keys derive from public values (RFC 9001
-                    // §5.2), so an observer can forge this packet. Closing
-                    // would let it end the connection: drop the rest of
-                    // the packet instead.
-                    logger.debugPrint("[processInitial] ACK refused, dropping the rest of the packet: {}\n", .{err});
-                    break;
+                    // checkInitialFrames has accepted this ACK.
+                    logger.err("processInitial: ACK refused: {}", .{err});
+                    return;
                 };
 
                 // Cancel Initial PTO timer
@@ -936,10 +1031,16 @@ pub fn processInitialResolved(
                 // PING frames are ack-eliciting
                 saw_ack_eliciting = true;
             },
-            else => {
-                // Other frames are unexpected in Initial packets but ignored per RFC 9000 §12.4
-                logger.debugPrint("processInitial: Unexpected frame type in Initial packet\n", .{});
+            .connection_close => |close| if (conn.role == .Client and conn.hs_rx_keys == null) {
+                // The server refused our ClientHello and has no other keys to
+                // say so (RFC 9000 §10.2.3). Once there are Handshake keys, it
+                // uses those, and this packet may be forged. A server ignores
+                // it: a client that refused ServerHello has no other keys
+                // either, but the handshake limit ends such a connection.
+                closeOnInitial(conn, close.error_code);
+                return;
             },
+            else => unreachable, // refused by checkInitialFrames
         }
     }
 
@@ -958,66 +1059,71 @@ pub fn processInitialResolved(
         conn.recordAckElicitingRx(.Initial, now_ns);
     }
 
-    // Send ServerHello if we're a server and TLS has responses
+    // Also for a packet without CRYPTO, such as a probe (RFC 9000 §13.2.1).
+    if (saw_ack_eliciting) conn.initial_ack_owed = true;
     // Try after each CRYPTO frame in case ClientHello is fragmented
-    logger.debugPrint("[processInitial] Checking ServerHello condition: role={s}, saw_crypto={}\n", .{
-        if (conn.role == .Server) "Server" else "Client",
-        saw_crypto,
-    });
-    if (conn.role == .Server and saw_crypto) {
-        // Acknowledge the client's Initial before sending the ServerHello
-        // flight. The client drops its Initial keys once that flight gives
-        // it Handshake keys, so an ACK sent after the flight arrived too late
-        // to be read, and the client confirmed the handshake without an RTT
-        // sample: its first application PTO then used the 333 ms initial RTT,
-        // about 1 s (RFC 9002 §5.1, §6.2.2; RFC 9000 §13.2.1 asks for the
-        // acknowledgement to be sent promptly). SONNY-6522, NEWGAP-11.
-        sendInitialAck(ctx, peer, conn, version);
-        logger.debugPrint("[processInitial] Attempting to send ServerHello...\n", .{});
-        // ServerHello must be sent in Initial packet (RFC 9001 §4.1.1)
-        var hs_ctx = handshake_integration.HandshakeContext{
-            .conn = conn,
-            .peer = peer,
-            .allocator = ctx.allocator,
-            .send_fn = ctx.send_fn,
-            .cfg = ctx.cfg,
-        };
-        handshake_integration.sendServerHello(&hs_ctx) catch |err| {
-            conn.last_handshake_error = err;
-            logger.err("processInitial: sendServerHello failed: {s}", .{@errorName(err)});
-        };
+    if (conn.role == .Server and saw_crypto) conn.initial_flight_owed = true;
+}
 
-        // Send Handshake packets if Handshake keys are available
-        // RFC 9001 §4.1: "A server sends the first Handshake packet as soon as it has Handshake keys"
-        //
-        // 2026-04-30: NoHandshakeKeys is a transient race, not a fatal error.
-        // Even with the 4b246b2 reorder (pollCrypto before key check) the
-        // `onSecretAvailable` callback that installs `conn.hs_tx_keys` may
-        // not have fired yet on this tick. Under concurrent fan-out
-        // (msft-graph --workers 16) this stranded 12/16 connections behind
-        // a single first-tick miss until the QUIC idle timeout expired.
-        // Set `conn.pending_hs_send` so the endpoint poll loop retries the
-        // flush on subsequent ticks; demote the log to debug because the
-        // retry path makes this self-healing.
-        handshake_integration.sendHandshakePackets(&hs_ctx) catch |err| {
-            if (err == error.NoHandshakeKeys) {
-                conn.pending_hs_send = true;
-                if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
-                logger.debugPrint(
-                    "processInitial: sendHandshakePackets deferred until handshake keys available (conn={*})\n",
-                    .{conn},
-                );
-            } else {
-                conn.last_handshake_error = err;
-                logger.err("processInitial: sendHandshakePackets failed: {s}", .{@errorName(err)});
-            }
-        };
+/// Answer the Initial packets of a datagram: once, however many there are, so
+/// that a datagram of small packets does not draw one datagram for each.
+fn answerInitials(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Connection, version: u32) void {
+    if (conn.closed) return;
+    // Acknowledge the client's Initial before sending the ServerHello
+    // flight. The client drops its Initial keys once that flight gives
+    // it Handshake keys, so an ACK sent after the flight arrived too late
+    // to be read, and the client confirmed the handshake without an RTT
+    // sample: its first application PTO then used the 333 ms initial RTT,
+    // about 1 s (RFC 9002 §5.1, §6.2.2; RFC 9000 §13.2.1 asks for the
+    // acknowledgement to be sent promptly). SONNY-6522, NEWGAP-11.
+    const asked = conn.initial_ack_owed;
+    sendOwedInitialAck(ctx, peer, conn, version);
+    if (conn.role != .Server) return;
+
+    var hs_ctx = handshake_integration.HandshakeContext{
+        .conn = conn,
+        .peer = peer,
+        .allocator = ctx.allocator,
+        .send_fn = ctx.send_fn,
+        .cfg = ctx.cfg,
+    };
+    // A client that still asks in Initial packets, and has not acknowledged
+    // ServerHello, probably lost it. It cannot read the rest of the flight
+    // without it, so ServerHello gets the new credit first (RFC 9002 §6.2.3).
+    if (asked and conn.amplification_blocked.load(.acquire) and !conn.handshakeProbeBlocked()) conn.repeatServerHello();
+    if (conn.initial_flight_owed) {
+        conn.initial_flight_owed = false;
+        conn.amplification_blocked.store(false, .release);
+        handshake_integration.flushServerFlight(&hs_ctx);
+    } else if (!conn.handshakeProbeBlocked()) {
+        handshake_integration.resumeBlockedFlight(&hs_ctx);
     }
+    // A failed send is tried again by the poll loop.
+    if (conn.pending_hs_send.load(.acquire)) {
+        if (ctx.mark_pending_hs_send_fn) |mark_pending| mark_pending(conn);
+    }
+    // A waiting ServerHello owns the next packet number, so the ACK could not
+    // go out before it.
+    sendOwedInitialAck(ctx, peer, conn, version);
+}
 
-    // The server acknowledges before sending its own flight, see above.
-    // A probe without CRYPTO is acknowledged too (RFC 9000 §13.2.1).
-    const acknowledged = conn.role == .Server and saw_crypto;
-    if (saw_ack_eliciting and !acknowledged and conn.pending_initial_packet == null and conn.canSendUnderAmplification()) sendInitialAck(ctx, peer, conn, version);
+/// Send the ACK that is owed, if any. It stays owed while the limit blocks it.
+fn sendOwedInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: *conn_mod.Connection, version: u32) void {
+    if (!conn.initial_ack_owed or conn.pending_initial_packet != null or !conn.canSendUnderAmplification()) return;
+    conn.initial_ack_owed = false;
+    sendInitialAck(ctx, peer, conn, version);
+}
+
+fn failInitial(ctx: *RxContext, conn: *conn_mod.Connection, peer: conn_mod.SockAddr, err: anyerror) void {
+    logger.debugPrint("processInitial: the handshake failed: {}\n", .{err});
+    var hs_ctx = handshake_integration.HandshakeContext{
+        .conn = conn,
+        .peer = peer,
+        .allocator = ctx.allocator,
+        .send_fn = ctx.send_fn,
+        .cfg = ctx.cfg,
+    };
+    handshake_integration.failInitial(&hs_ctx, err, incoming_b.cryptoErrorCode(conn.role, err));
 }
 
 /// Acknowledge the peer's Initial packets in a standalone Initial packet.
@@ -1082,7 +1188,10 @@ fn sendInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: anytype, versi
         if (pkt) |bytes_out_initial| {
             var bytes_out = bytes_out_initial;
             if (conn.role == .Client and bytes_out.len < 1200) {
-                const pad_needed = 1200 - bytes_out.len;
+                // Padding makes the Length field two bytes long. It has one
+                // byte while the number, frames and tag have less than 64.
+                const length_growth: usize = if (2 + ack_payload.items.len + 16 < 64) 1 else 0;
+                const pad_needed = 1200 -| (bytes_out.len + length_growth);
                 ctx.allocator.free(bytes_out);
                 ack_payload.appendNTimes(ctx.allocator.*, @intFromEnum(frame.FrameType.PADDING), pad_needed) catch |err| {
                     logger.debugPrint("[INCOMING] PADDING append failed: {s}\n", .{@errorName(err)});
@@ -1107,7 +1216,11 @@ fn sendInitialAck(ctx: *RxContext, peer: conn_mod.SockAddr, conn: anytype, versi
             }
             defer ctx.allocator.free(bytes_out);
             // Fire-and-forget: UDP send may fail transiently; loss recovery retransmits.
-            _ = ctx.send_fn(peer, bytes_out) catch |err| {
+            _ = conn.sendDirect(ctx.send_fn, peer, bytes_out) catch |err| {
+                if (err == error.AmplificationLimited) {
+                    conn.initial_ack_owed = true;
+                    return;
+                }
                 logger.debugPrint("[INCOMING] ACK send failed: {s}\n", .{@errorName(err)});
             };
             conn.onPacketSent(.Initial, conn.pn_initial_tx, bytes_out.len, false);

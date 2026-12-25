@@ -239,6 +239,11 @@ fn maxInitialPacketsPerPollCycleForRole(role: EndpointRole) usize {
 // progressive without monopolizing the poll loop.
 const max_pending_hs_send_retries_per_poll_cycle: usize = udp_transport_mod.UdpBatchCap;
 
+/// The longest wait of a poll while handshake output, or a connection whose
+/// timers are not armed yet, waits for the next one. Not 0: another thread may
+/// hold the mutex that they wait for.
+const pending_work_wait_ms: i32 = 10;
+
 // CANARY: REQ=REQ-QUIC-HC-090; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PtoDirtyPollBudget; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
 // ACK processing can mark hundreds of active connections PTO-dirty at once.
 // Recomputing every dirty connection in a single endpoint poll call creates
@@ -274,6 +279,10 @@ fn nowNsMonotonic() i128 {
     // Keep the wall-clock domain used by the connection and recovery deadlines.
     return compat.nanoTimestamp();
 }
+
+/// Delay before a path validation timer tries again when a receive worker is
+/// busy with the connection: the timer resolution, as that takes far less.
+const path_validation_busy_retry_ms: u32 = 1;
 
 fn elapsedNsSince(start_ns: i128) u64 {
     const end_ns = nowNsMonotonic();
@@ -443,6 +452,42 @@ fn timerRemoveAtIndexed(
     timerFixAt(timers, timer_index, idx);
     return removed;
 }
+
+/// Remove the timers of every connection that `doomed.contains`, with their
+/// paced payloads, in one pass. Removing them one by one while walking the heap
+/// misses some: `timerRemoveAtIndexed` fills the gap with the last timer, which
+/// can move up, to a place in front of the walk.
+fn timersRemoveConns(
+    timers: *std.ArrayList(Timer),
+    timer_index: *std.AutoHashMap(u64, usize),
+    allocator: std.mem.Allocator,
+    doomed: anytype,
+) void {
+    var kept: usize = 0;
+    for (0..timers.items.len) |i| {
+        const timer = timers.items[i];
+        if (timer.conn != null and doomed.contains(timer.conn.?)) {
+            if (timer.paced) if (timer.payload) |payload| allocator.free(payload);
+            _ = timer_index.remove(timer.id);
+            continue;
+        }
+        if (kept != i) {
+            timers.items[kept] = timer;
+            timerIndexSetExisting(timer_index, timer.id, kept);
+        }
+        kept += 1;
+    }
+    if (kept == timers.items.len) return;
+    timers.shrinkRetainingCapacity(kept);
+    timerHeapifyAll(timers, timer_index);
+}
+
+/// The connections being freed, for `timersRemoveConns`.
+const Destroying = struct {
+    fn contains(_: Destroying, conn: *const conn_mod.Connection) bool {
+        return conn.endpoint_destroying.load(.acquire);
+    }
+};
 
 /// Observability for poll loops (number of datagrams drained per iteration).
 pub const PollStats = struct {
@@ -629,11 +674,78 @@ pub const EndpointRole = enum {
 /// Covers the UDP abstraction and anti-amplification logic described in RFC 9000
 /// §8, manages Retry/NEW_TOKEN (via config) per §8.1, and orchestrates timers for
 /// loss recovery as recommended by RFC 9002 §6.
-/// Minimum interval between dead-connection reap sweeps (opt-in via
-/// cfg.dead_conn_reap_ms). Bounds the O(conns) idle scan to once per second so it
-/// costs O(conns)/sec rather than O(conns)/poll. Well below any sane reap budget
-/// (raft opts in at tens of seconds), so recovery latency is unaffected.
-const dead_conn_reap_sweep_interval_ms: i64 = 1000;
+/// Interval between connection sweeps (expiry, keep-alive, freeing). Bounds the
+/// O(conns) scan to once per second so it costs O(conns)/sec rather than
+/// O(conns)/poll. Well below any sane timeout, which it can exceed by this much.
+const conn_sweep_interval_ms: i64 = 1000;
+
+/// Most closed connections freed per poll cycle, so that Endpoint.mu, which the
+/// other poll workers need, is not held for long. The rest follows in the next.
+const max_undelivered_frees_per_poll_cycle: usize = 64;
+
+/// How long a closed connection waits in the accept queue when neither side has
+/// an idle timeout: the default idle timeout. An open one may stay for ever
+/// then, but this one can only be read, and its memory must come back.
+const undelivered_timeout_ms: u64 = 30_000;
+
+/// A PING frame (RFC 9000 §19.2).
+const ping_frame: u8 = 0x01;
+
+/// Most timers handled in one go while Endpoint.mu is held. The rest follows in
+/// the next poll cycle.
+const max_expired_timers_per_call = 64;
+
+/// The connections that expired timers point to. Such a pointer may be stale,
+/// so it is only compared until `isLive` confirms it.
+const TimerConns = struct {
+    /// Sorted, each once. In the caller's buffer: an array in here would be
+    /// cleared in every poll, while `Endpoint.mu` is held.
+    addresses: []const usize,
+    live: std.StaticBitSet(max_expired_timers_per_call) = .initEmpty(),
+
+    fn init(buf: *[max_expired_timers_per_call]usize, timers: []const Timer) TimerConns {
+        var n: usize = 0;
+        for (timers) |t| if (t.conn) |c| {
+            buf[n] = @intFromPtr(c);
+            n += 1;
+        };
+        std.mem.sortUnstable(usize, buf[0..n], {}, std.sort.asc(usize));
+        var len: usize = 0;
+        for (buf[0..n]) |address| {
+            if (len > 0 and buf[len - 1] == address) continue;
+            buf[len] = address;
+            len += 1;
+        }
+        return .{ .addresses = buf[0..len] };
+    }
+
+    fn find(self: *const TimerConns, c: *const conn_mod.Connection) ?usize {
+        if (self.addresses.len == 0) return null;
+        const address = @intFromPtr(c);
+        // Most connections are outside of the range. One comparison answers
+        // that, and with a single address it is the whole search.
+        const first = self.addresses[0];
+        const last = self.addresses[self.addresses.len - 1];
+        if (address -% first > last - first) return null;
+        return std.sort.binarySearch(usize, self.addresses, address, struct {
+            fn order(wanted: usize, item: usize) std.math.Order {
+                return std.math.order(wanted, item);
+            }
+        }.order);
+    }
+
+    /// Record that `c` exists. True if it is in the set and was not marked yet.
+    fn mark(self: *TimerConns, c: *const conn_mod.Connection) bool {
+        const i = self.find(c) orelse return false;
+        if (self.live.isSet(i)) return false;
+        self.live.set(i);
+        return true;
+    }
+
+    fn isLive(self: *const TimerConns, c: *const conn_mod.Connection) bool {
+        return self.live.isSet(self.find(c) orelse return false);
+    }
+};
 
 pub const Endpoint = struct {
 
@@ -643,9 +755,12 @@ pub const Endpoint = struct {
     //     Also used by processIncomingDatagram which mutates connection state.
     //
     //     Lock order (acquire left to right, never the reverse):
-    //       pto_lifetime_mu -> mu -> timer_mu -> connection.mu
+    //       pto_lifetime_mu -> mu -> connection.mu -> timer_mu   (timer_mu is a
+    //              leaf lock: it is released before timer callbacks run)
     //       mu -> {closed_conn_mu, pto_dirty_mu, pending_hs_send_mu,
     //              short-header route-cache slot mu}   (leaf locks)
+    //       connection.endpoint_rx_serial_mu -> mu   (onAuthenticatedPeerMoved);
+    //       under mu only tryLock it, as the timers do
     //
     //     Connection.endpoint_rx_refs (the poll-worker RX pin) behaves like a
     //     lock that is taken BEFORE mu: a worker pins a connection, drops mu,
@@ -710,6 +825,11 @@ pub const Endpoint = struct {
     pending_hs_send_set: std.AutoHashMap(*conn_mod.Connection, void),
     pending_hs_send_mu: std.Io.Mutex = std.Io.Mutex.init,
     pending_hs_send_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Slot of `pending_hs_send_set` where the next drain begins, so that every
+    /// connection gets its turn. Guarded by `pending_hs_send_mu`.
+    pending_hs_send_cursor: u32 = 0,
+    /// A `HandshakeSend` timer has put a connection in `pending_hs_send_set`.
+    pending_hs_send_due: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     // Closed-connection tracking. Connection.markClosed() notifies this set so
     // pruneClosed() is O(closed) instead of scanning the full connection map on
@@ -718,11 +838,29 @@ pub const Endpoint = struct {
     closed_conn_mu: std.Io.Mutex = std.Io.Mutex.init,
     closed_conn_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
-    // Dead-connection reaper throttle (opt-in via cfg.dead_conn_reap_ms > 0).
-    // The poll loop runs `reapDeadConnections` at most once per
-    // dead_conn_reap_sweep_interval_ms so the per-connection idle scan costs
-    // O(conns) per second rather than per poll cycle. 0 = never swept yet.
-    last_reap_sweep_ms: i64 = 0,
+    // Server connections whose client's address is not validated yet; see
+    // unvalidatedLimit in incoming.zig.
+    unvalidated_count: std.atomic.Value(u32) = .init(0),
+    // Server connections that are not closed, for cfg.max_connections.
+    open_count: std.atomic.Value(u32) = .init(0),
+    // Connection sweep throttle: the poll thread that advances this time runs
+    // `reapDeadConnections`, at most once per conn_sweep_interval_ms.
+    last_sweep_ns: std.atomic.Value(i64) = .init(0),
+    // Whether the endpoint has connections, so that poll must wake for a sweep.
+    sweep_needed: std.atomic.Value(bool) = .init(false),
+    // Server connections in the handshake, and those that failed in it and
+    // that the endpoint has not freed yet (cfg.max_half_open_connections).
+    half_open_count: std.atomic.Value(u32) = .init(0),
+    // Members of `retired` that the application never got. (protected by mu)
+    unowned_retired: usize = 0,
+    // `freeUndelivered` has to run in this or the next poll cycle.
+    undelivered_due: std.atomic.Value(bool) = .init(false),
+    // How often expired timers searched the connection table. (protected by mu)
+    timer_conn_searches: usize = 0,
+    // How often a Retry searched the connection table. (protected by mu)
+    retry_conn_searches: usize = 0,
+    // How often a destroy searched the whole route cache. (protected by mu)
+    route_cache_searches: usize = 0,
 
     // Next timer identifier for scheduleTimer (protected by timer_mu)
     next_timer_id: u64 = 1,
@@ -749,9 +887,10 @@ pub const Endpoint = struct {
     /// past its deadline (see the PtoApp expiry check).
     forcing_timer_expiry: bool = false,
     // Retired (closed) connections removed from maps & timers but not yet destroyed.
-    // They stay here until explicit api.destroy() or endpoint.deinit(), allowing external
-    // code (e.g., server CLI loop) holding an opaque pointer to observe closed state
-    // without risking use-after-free. (protected by mu)
+    // One that the application got from accept or connect (`app_owned`) stays here
+    // until explicit api.destroy() or endpoint.deinit(), allowing external code
+    // (e.g., server CLI loop) holding an opaque pointer to observe closed state
+    // without risking use-after-free. The sweep frees the others. (protected by mu)
     retired: std.ArrayList(*conn_mod.Connection),
     // Epoll file descriptor for Linux
     epoll_fd: ?posix.fd_t = null,
@@ -792,6 +931,13 @@ pub const Endpoint = struct {
         // OpenSSL FIPS provider is absent / failed self-test. No-op under
         // -Dfips=false (comptime-folded to nothing).
         crypto_backend.assertActive();
+        try handshake_integration.checkInsecureAllowed(cfgp.allow_insecure);
+
+        // Determine role from config: servers have TLS certificates configured.
+        // This replaces the previous port-number heuristic (checking :4433/:443)
+        // which was fragile and incorrect for non-standard ports.
+        const is_server = cfgp.cert_path != null or cfgp.inline_server_cert_der != null;
+        try cfgp.checkTrustAnchors(is_server);
 
         // Create UDP transport (handles socket creation, binding, configuration)
         // IMPORTANT: Must heap-allocate because Transport stores a pointer to it
@@ -804,10 +950,6 @@ pub const Endpoint = struct {
         // Convert to generic transport interface
         const transport = udp.asTransport();
 
-        // Determine role from config: servers have TLS certificates configured.
-        // This replaces the previous port-number heuristic (checking :4433/:443)
-        // which was fragile and incorrect for non-standard ports.
-        const is_server = cfgp.cert_path != null or cfgp.inline_server_cert_der != null;
         const endpoint_role = if (is_server) EndpointRole.Server else EndpointRole.Client;
         if (is_server) try checkTokenSecret(cfgp);
 
@@ -884,6 +1026,8 @@ pub const Endpoint = struct {
         // FIPS-140-3: hard-fail if -Dfips=true and the provider is absent.
         // No-op under -Dfips=false.
         crypto_backend.assertActive();
+        try handshake_integration.checkInsecureAllowed(cfgp.allow_insecure);
+        try cfgp.checkTrustAnchors(endpoint_role == .Server);
         if (endpoint_role == .Server) try checkTokenSecret(cfgp);
 
         // Generate cryptographically random token secret if not provided in config.
@@ -1129,37 +1273,30 @@ pub const Endpoint = struct {
         return .{ .id = 0, .role = .Server, .sock_fd = -1, .peer = peer, .tls_inbox = .empty };
     }
 
-    /// Enqueue accepted server connection for accept().
-    /// GAP-0200: Thread-safe - acquires endpoint mutex
-    fn pushAccepted(self: *Endpoint, c: *conn_mod.Connection) void {
-        var enqueued = false;
-        self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        // OOM here drops the connection from the accept queue -- it will
-        // never be returned to the application.  Log so the operator can
-        // detect pressure on the allocator.
-        self.accepted.append(self.allocator, c) catch |err| {
-            self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            logger.debugPrint("[ENDPOINT] pushAccepted failed: {s} -- connection lost\n", .{@errorName(err)});
-            return;
-        };
-        enqueued = true;
-        // Wake any thread blocked in waitForAccepted().
-        self.accept_cv.signal(std.Io.Threaded.global_single_threaded.io());
-        self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        if (enqueued) self.wakeAcceptedWaiter();
-    }
-
     /// Pop next accepted server-side connection if available.
     /// GAP-0200: Thread-safe - acquires endpoint mutex.
     pub fn popAccepted(self: *Endpoint) ?*conn_mod.Connection {
         self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         if (self.accepted.items.len == 0) return null;
-        // CANARY: REQ=REQ-QUIC-HC-107; FEATURE="High-Concurrency Connection Admission"; ASPECT=AcceptedQueueO1Pop; STATUS=TESTED; TEST=test_quic_condition_timedwait_cadence; OWNER=transport; UPDATED=2026-05-27
-        // Accept order is not a protocol contract. Avoid O(n) front removal
-        // under the endpoint mutex when hundreds of completed handshakes enter
-        // the accepted queue at once.
-        return self.accepted.swapRemove(0);
+        return self.takeAcceptedLocked();
+    }
+
+    /// Hand the next accepted connection to the application, which owns it
+    /// from here on. Caller holds `mu`; the queue is not empty.
+    fn takeAcceptedLocked(self: *Endpoint) *conn_mod.Connection {
+        // CANARY: REQ=REQ-QUIC-HC-107; FEATURE="High-Concurrency Connection Admission"; ASPECT=AcceptedQueueArrivalOrder; STATUS=TESTED; TEST=test_connection_admission; OWNER=transport; UPDATED=2026-12-23
+        // In arrival order: taking the last one next would keep an early
+        // client waiting for as long as new ones arrive. Moving the rest of
+        // the queue copies 8 bytes for each connection in it.
+        const conn = self.accepted.orderedRemove(0);
+        if (conn.retired and !conn.app_owned) self.unowned_retired -= 1;
+        conn.app_owned = true;
+        if (conn.closed) {
+            conn.releaseHalfOpenSlot();
+            conn.releaseUnvalidatedSlot();
+        }
+        return conn;
     }
 
     /// Block until a connection is available or timeout expires.
@@ -1176,7 +1313,7 @@ pub const Endpoint = struct {
         while (true) {
             self.mu.lockUncancelable(io);
             if (self.accepted.items.len > 0) {
-                const conn = self.accepted.swapRemove(0);
+                const conn = self.takeAcceptedLocked();
                 self.mu.unlock(io);
                 return conn;
             }
@@ -1258,16 +1395,18 @@ pub const Endpoint = struct {
     }
 
     // CANARY: REQ=REQ-QUIC-HC-065; FEATURE="QUIC High-Concurrency Requests"; ASPECT=InitialAdmissionLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
-    fn processInitialDatagramConcurrent(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32) void {
-        if (bytes.len == 0 or (bytes[0] & 0x80) == 0) return;
+    /// Returns whether the packet drew a stateless reply, such as a Retry.
+    fn processInitialDatagramConcurrent(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, version: u32, more_initials: bool, datagram_credit: ?*usize) bool {
+        if (bytes.len == 0 or (bytes[0] & 0x80) == 0) return false;
 
         const norm_peer = normalizeAddr(&peer.storage, peer.len);
-        const header = incoming.parseInitialHeader(bytes) catch return;
+        const header = incoming.parseInitialHeader(bytes) catch return false;
+        if (self.isForNoConnection(header.dcid)) return false;
         var token_offset = header.offset;
-        const tok_len_dec = varint.decode(bytes[token_offset..]) catch return;
+        const tok_len_dec = varint.decode(bytes[token_offset..]) catch return false;
         token_offset += tok_len_dec.n;
         const tok_len_usize = @as(usize, @intCast(@min(tok_len_dec.value, bytes.len - token_offset)));
-        if (token_offset + tok_len_usize > bytes.len) return;
+        if (token_offset + tok_len_usize > bytes.len) return false;
         const token_bytes = bytes[token_offset .. token_offset + tok_len_usize];
 
         const previous_io_endpoint = current_io_endpoint;
@@ -1295,7 +1434,7 @@ pub const Endpoint = struct {
             .send_initial_probe_fn = struct {
                 fn probe(conn_arg: *conn_mod.Connection) anyerror!void {
                     const ep = current_io_endpoint.?;
-                    return ep.clientSendInitialProbe(conn_arg);
+                    return ep.clientSendInitialProbeSerialized(conn_arg);
                 }
             }.probe,
             .setup_sender_fn = struct {
@@ -1315,31 +1454,51 @@ pub const Endpoint = struct {
             .test_capture_enabled = self.test_capture_enabled,
             .endpoint_role = role_converted,
             .endpoint_ctx = self,
+            .more_initials = more_initials,
+            .datagram_credit = datagram_credit,
+            .unvalidated_count = &self.unvalidated_count,
+            .open_count = &self.open_count,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
+            .half_open_count = &self.half_open_count,
+            .unowned_retired = &self.unowned_retired,
             .anti_replay_cache = self.anti_replay_cache,
             .retry_token_cache = self.retry_token_cache,
         };
 
-        const conn = blk: {
-            self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        var opened: ?incoming.OpenedInitial = null;
+        defer if (opened) |o| o.deinit(self.allocator);
+        // Two rounds at most: a packet for a new connection is decrypted
+        // between them, without `mu`, so that the other poll workers do not
+        // wait for it. Another worker may create the connection meanwhile.
+        const conn = while (true) {
+            {
+                // After the unlock below: the connection is complete then.
+                defer if (rx_ctx.accept_queued) {
+                    self.accept_cv.signal(std.Io.Threaded.global_single_threaded.io());
+                    self.wakeAcceptedWaiter();
+                };
+                self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+                defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
-            const prepared = incoming.prepareInitialConnection(&rx_ctx, norm_peer, header, token_bytes, version);
-            switch (prepared) {
-                .ready => |c| {
-                    if (!c.acquireEndpointRxRef()) return;
-                    break :blk c;
-                },
-                .consumed => return,
+                switch (incoming.prepareInitialConnection(&rx_ctx, norm_peer, header, token_bytes, version, opened != null)) {
+                    .ready => |c| {
+                        if (!c.acquireEndpointRxRef()) return false;
+                        break c;
+                    },
+                    .consumed => return rx_ctx.stateless_reply_sent,
+                    .unauthenticated => {},
+                }
             }
+            opened = incoming.openFirstInitial(self.allocator, bytes, header, version) catch return false;
         };
         defer conn.releaseEndpointRxRef();
 
         conn.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer conn.unlockRxSerial();
 
-        incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn);
+        incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn, opened);
+        return rx_ctx.stateless_reply_sent;
     }
 
     // CANARY: REQ=REQ-QUIC-HC-066; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -1348,6 +1507,7 @@ pub const Endpoint = struct {
 
         const norm_peer = normalizeAddr(&peer.storage, peer.len);
         const header = incoming.parseHandshakeHeader(bytes) catch return;
+        if (self.isForNoConnection(header.dcid)) return;
 
         const previous_io_endpoint = current_io_endpoint;
         current_io_endpoint = self;
@@ -1374,7 +1534,7 @@ pub const Endpoint = struct {
             .send_initial_probe_fn = struct {
                 fn probe(conn_arg: *conn_mod.Connection) anyerror!void {
                     const ep = current_io_endpoint.?;
-                    return ep.clientSendInitialProbe(conn_arg);
+                    return ep.clientSendInitialProbeSerialized(conn_arg);
                 }
             }.probe,
             .setup_sender_fn = struct {
@@ -1396,6 +1556,8 @@ pub const Endpoint = struct {
             .endpoint_ctx = self,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
+            .half_open_count = &self.half_open_count,
+            .unowned_retired = &self.unowned_retired,
             .anti_replay_cache = self.anti_replay_cache,
         };
 
@@ -1493,12 +1655,22 @@ pub const Endpoint = struct {
         slot.dcid_hash = dcid_hash;
         slot.dcid_len = @intCast(lookup_result.dcid_len);
         slot.conn = c;
+        c.in_route_cache.store(true, .release);
     }
 
-    pub fn clearShortHeaderRouteCacheForConnection(self: *Endpoint, conn: *conn_mod.Connection) void {
+    /// Take every connection that is being destroyed out of the route cache, in
+    /// one search: a server has 65,536 slots, and `mu` is held meanwhile. The
+    /// members of `batch` are no longer pinned, so none can enter it again.
+    fn dropDestroyingFromRouteCache(self: *Endpoint, batch: []const *conn_mod.Connection) void {
+        for (batch) |conn| {
+            if (conn.in_route_cache.load(.acquire)) break;
+        } else return;
+        self.route_cache_searches += 1;
         for (self.short_header_route_cache) |*slot| {
             slot.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-            if (slot.conn == conn) slot.conn = null;
+            if (slot.conn) |c| {
+                if (c.endpoint_destroying.load(.acquire)) slot.conn = null;
+            }
             slot.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         }
     }
@@ -1575,10 +1747,11 @@ pub const Endpoint = struct {
         // Order preserved from the per-conn destroy tail: all map/list removal
         // happens before any deinit, so no freed pointer is reachable from the
         // endpoint.
+        self.dropDestroyingFromRouteCache(batch);
+        self.removeTimersOfDestroying();
         for (batch) |conn| {
-            self.clearShortHeaderRouteCacheForConnection(conn);
             self.removeConnectionFromSideSets(conn);
-            self.removeTimersForConnection(conn);
+            if (conn.retired and !conn.app_owned) self.unowned_retired -= 1;
             conn.deinit();
             self.allocator.destroy(conn);
         }
@@ -1650,17 +1823,15 @@ pub const Endpoint = struct {
     }
 
     /// Drop every `endpoint_destroying` member from a connection list in one
-    /// pass. Order is not significant for `accepted`/`retired`, so `swapRemove`
-    /// keeps it O(list-len).
+    /// pass. Keeps the order: `accepted` is a queue.
     fn dropDestroyingFromConnList(list: *std.ArrayList(*conn_mod.Connection)) void {
-        var i: usize = 0;
-        while (i < list.items.len) {
-            if (list.items[i].endpoint_destroying.load(.acquire)) {
-                _ = list.swapRemove(i);
-            } else {
-                i += 1;
-            }
+        var kept: usize = 0;
+        for (list.items) |c| {
+            if (c.endpoint_destroying.load(.acquire)) continue;
+            list.items[kept] = c;
+            kept += 1;
         }
+        list.shrinkRetainingCapacity(kept);
     }
 
     // CANARY: REQ=REQ-QUIC-HC-052; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ShortHeaderRxLifetimeGuard; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -1696,21 +1867,7 @@ pub const Endpoint = struct {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
 
             lookup_result = lookup.findConnectionByDcid(&self.conns, norm_peer, bytes, null);
-            if (lookup_result.conn) |c| {
-                if (lookup_result.nat_rebinding or !conn_mod.SockAddr.eq(&c.peer, &norm_peer)) {
-                    if (!self.onPathAddressChanged(c, norm_peer, peer_h, lookup_result.dcid_len)) {
-                        self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                        if (shortHeaderDiagnosticsEnabled()) {
-                            std.debug.print(
-                                "short-header diag drop=endpoint_path_change peer_port={d} bytes={d} dcid_len={d}\n",
-                                .{ peerPort(norm_peer), bytes.len, lookup_result.dcid_len },
-                            );
-                        }
-                        if (detailed_timing) timing.endpoint_map_ns += elapsedNsSince(map_start_ns);
-                        return timing;
-                    }
-                }
-            } else {
+            if (lookup_result.conn == null) {
                 self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                 if (shortHeaderDiagnosticsEnabled()) {
                     std.debug.print(
@@ -1741,12 +1898,6 @@ pub const Endpoint = struct {
         };
         defer conn.releaseEndpointRxRef();
 
-        // Dead-connection reaper liveness (opt-in): stamp the last inbound-packet
-        // time so the reap sweep can tell a live peer from a vanished one. Gated
-        // on cfg.dead_conn_reap_ms so endpoints without reaping configured (the
-        // default) pay no per-packet clock read on the steady-state RX path.
-        if (self.cfg.dead_conn_reap_ms != 0) conn.last_rx_ns = nowNsMonotonic();
-
         current_io_endpoint = self;
         defer current_io_endpoint = null;
 
@@ -1771,7 +1922,7 @@ pub const Endpoint = struct {
             .send_initial_probe_fn = struct {
                 fn probe(conn_arg: *conn_mod.Connection) anyerror!void {
                     const ep = current_io_endpoint.?;
-                    return ep.clientSendInitialProbe(conn_arg);
+                    return ep.clientSendInitialProbeSerialized(conn_arg);
                 }
             }.probe,
             .setup_sender_fn = struct {
@@ -1791,8 +1942,12 @@ pub const Endpoint = struct {
             .test_capture_enabled = self.test_capture_enabled,
             .endpoint_role = role_converted,
             .endpoint_ctx = self,
+            .peer_moved_fn = onAuthenticatedPeerMoved,
+            .path_validated_fn = onPathValidated,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
+            .half_open_count = &self.half_open_count,
+            .unowned_retired = &self.unowned_retired,
             .short_header_timing = if (detailed_timing) &timing else null,
             .anti_replay_cache = self.anti_replay_cache,
         };
@@ -1813,7 +1968,10 @@ pub const Endpoint = struct {
     /// Create client-side connection object referencing remote host:port.
     /// Thread-safe: acquires endpoint mutex to protect connection map mutation.
     pub fn connectClient(self: *Endpoint, hostport: []const u8) !*conn_mod.Connection {
-        const peer = try utils.resolveAny(hostport, .udp);
+        const resolved = try utils.resolveAny(hostport, .udp);
+        // As received addresses are: the client tells by comparison whether a
+        // packet comes from the server's address.
+        const peer = normalizeAddr(&resolved.storage, resolved.len);
         const ph = hashSockaddr(&peer.storage, peer.len);
         const version = if (self.cfg.version == .v2) packet.QUIC_V2 else packet.QUIC_V1;
 
@@ -1837,6 +1995,7 @@ pub const Endpoint = struct {
         // Install PTO-dirty notifier so markPtoDirty() updates pto_dirty_set (#182).
         c.setPtoDirtyNotifier(@ptrCast(self), notifyPtoDirty);
         c.setCloseNotifier(@ptrCast(self), notifyConnectionClosed);
+        c.app_owned = true; // api.connect returns it
 
         return c;
     }
@@ -1851,28 +2010,33 @@ pub const Endpoint = struct {
         else if (!c.handshake_done_sent)
             c.sendHandshakeDoneControl();
         result catch |err| {
-            if (conn_mod.Connection.isRetryableSendError(err)) {
-                self.markPendingHandshakeSend(c);
-                return;
+            switch (conn_mod.Connection.sendRetry(err)) {
+                .next_poll => return self.markPendingHandshakeSend(c),
+                .timer => {
+                    c.pending_hs_send.store(false, .release);
+                    return c.deferHandshakeSend();
+                },
+                .never => {},
             }
             // It will fail the same way every time. Without it the peer waits
             // for a handshake that never completes.
             const internal_error = 0x01; // RFC 9000 §20.1
             handshake_integration.failHandshake(hs_ctx, err, internal_error);
-            c.pending_hs_send = false;
+            c.pending_hs_send.store(false, .release);
             return;
         };
         if (c.role == .Client) {
             // WouldBlock leaves the flag set.
-            if (c.pending_hs_send) self.markPendingHandshakeSend(c);
+            if (c.pending_hs_send.load(.acquire)) self.markPendingHandshakeSend(c);
             return;
         }
-        c.pending_hs_send = false;
+        c.pending_hs_send.store(false, .release);
+        c.noteHandshakeSent();
         c.dropHandshakeKeysAfterDone();
     }
 
     pub fn markPendingHandshakeSend(self: *Endpoint, c: *conn_mod.Connection) void {
-        c.pending_hs_send = true;
+        c.pending_hs_send.store(true, .release);
         self.pending_hs_send_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         const already_pending = self.pending_hs_send_set.contains(c);
         self.pending_hs_send_set.put(c, {}) catch |err| {
@@ -1899,7 +2063,9 @@ pub const Endpoint = struct {
     /// Returns the matching Connection, or null if no entry routes. This is
     /// read-only and holds no mutex -- the caller is responsible for ensuring
     /// the connection table is stable (e.g., no concurrent connectClient /
-    /// accept during the lookup window). Benchmarks satisfy this implicitly
+    /// accept during the lookup window). The result is valid only until the
+    /// next poll on any thread, because a poll frees closed connections that
+    /// the application has not accepted. Benchmarks satisfy this implicitly
     /// by running single-threaded against a pre-populated endpoint.
     pub fn findConnectionByDcid(
         self: *Endpoint,
@@ -2045,25 +2211,12 @@ pub const Endpoint = struct {
         return true;
     }
 
-    pub fn removeTimersForConnection(self: *Endpoint, conn: *conn_mod.Connection) void {
+    /// Remove the timers of every connection that is being destroyed, in one
+    /// pass. Caller holds `mu`.
+    fn removeTimersOfDestroying(self: *Endpoint) void {
         self.timer_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        self.removeTimersForConnectionLocked(conn);
-    }
-
-    fn removeTimersForConnectionLocked(self: *Endpoint, conn: *conn_mod.Connection) void {
-        var i: usize = 0;
-        while (i < self.timers.items.len) {
-            const timer = self.timers.items[i];
-            if (timer.conn) |tc| {
-                if (tc == conn) {
-                    if (timer.paced) if (timer.payload) |p| self.allocator.free(p);
-                    _ = self.removeTimerAtLocked(i);
-                    continue;
-                }
-            }
-            i += 1;
-        }
+        timersRemoveConns(&self.timers, &self.timer_index, self.allocator, Destroying{});
     }
 
     /// Drive network I/O, timers, and paced send for up to timeout_ms milliseconds.
@@ -2101,7 +2254,12 @@ pub const Endpoint = struct {
             const now_ms: i64 = nowMsMonotonic();
             eff_timeout = self.nextTimeoutFromTimers(now_ms, timeout_ms);
             if (eff_timeout < 0) eff_timeout = -1;
+            // Neither output that waits for the socket nor a connection that
+            // the last pass over the dirty ones left has a timer.
+            if ((self.pending_hs_send_count.load(.acquire) > 0 or self.pto_dirty_count.load(.acquire) > 0) and
+                (eff_timeout < 0 or eff_timeout > pending_work_wait_ms)) eff_timeout = pending_work_wait_ms;
         }
+        eff_timeout = self.capTimeoutForSweep(eff_timeout);
 
         // Phase 3: Poll transport (NO lock - blocks until data available or timeout)
         const transport_poll_start_ns = nowNsMonotonic();
@@ -2217,7 +2375,7 @@ pub const Endpoint = struct {
                             (longHeaderPacketLength(datagram, long_version) orelse 0) == datagram.len)
                         {
                             const initial_start_ns = nowNsMonotonic();
-                            self.processInitialDatagramConcurrent(slot.peer, datagram, long_version);
+                            _ = self.processInitialDatagramConcurrent(slot.peer, datagram, long_version, false, null);
                             stats.recv_initial_ns += elapsedNsSince(initial_start_ns);
                         } else if (long_kind == .Handshake and
                             (long_version == packet.QUIC_V1 or long_version == packet.QUIC_V2) and
@@ -2243,16 +2401,8 @@ pub const Endpoint = struct {
             }
         }
 
-        // Phase 4.5: Drain `pending_hs_send` retries. processInitial sets this
-        // flag when sendHandshakePackets returns error.NoHandshakeKeys — i.e.,
-        // the TLS state machine had not yet derived `hs_tx_keys` when the
-        // first ClientHello-bearing Initial was processed. The fix paired
-        // with this drain (incoming.zig:processInitial NoHandshakeKeys
-        // branch) defers instead of dropping; here we retry the flush every
-        // poll tick until it lands. This closes the production msft-graph
-        // --workers 16 reproducer where 12/16 connections stalled past the
-        // QUIC idle timeout because the server never re-attempted the
-        // Handshake send after the first-tick miss.
+        // Phase 4.5: Drain `pending_hs_send` retries: handshake output that the
+        // socket did not take. Each poll tries again until it is out.
         //
         // The pending set snapshots connections with the flag set,
         // then retries outside the lock so a slow per-connection TLS poll
@@ -2270,126 +2420,11 @@ pub const Endpoint = struct {
         // already marked `endpoint_destroying` is refused and dropped here.
         // Without the pin, a concurrent api.destroy/destroyBatch could free
         // a snapshotted connection while this loop still used it, and the
-        // NoHandshakeKeys re-mark below would re-insert the freed pointer.
+        // re-mark below would re-insert the freed pointer.
         {
             const pending_hs_start_ns = nowNsMonotonic();
             defer stats.pending_hs_send_ns = elapsedNsSince(pending_hs_start_ns);
-            var pending_hs_send_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
-            defer pending_hs_send_snapshot.deinit(self.allocator);
-            var stale_hs_send_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
-            defer stale_hs_send_snapshot.deinit(self.allocator);
-
-            if (self.pending_hs_send_count.load(.acquire) > 0) {
-                self.pending_hs_send_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-                const pending_budget = @min(self.pending_hs_send_set.count(), max_pending_hs_send_retries_per_poll_cycle);
-                pending_hs_send_snapshot.ensureTotalCapacity(self.allocator, pending_budget) catch |err| {
-                    self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    return err;
-                };
-                stale_hs_send_snapshot.ensureTotalCapacity(self.allocator, pending_budget) catch |err| {
-                    self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    return err;
-                };
-                var it = self.pending_hs_send_set.iterator();
-                while (it.next()) |entry| {
-                    const c = entry.key_ptr.*;
-                    if (!c.closed and c.pending_hs_send) {
-                        if (pending_hs_send_snapshot.items.len >= max_pending_hs_send_retries_per_poll_cycle) break;
-                        // Pin while membership still proves the connection is
-                        // alive; released after its retry below. Refused once
-                        // a destroy has started: drop it from the set instead.
-                        if (c.acquireEndpointRxRef()) {
-                            pending_hs_send_snapshot.appendAssumeCapacity(c);
-                        } else if (stale_hs_send_snapshot.items.len < pending_budget) {
-                            stale_hs_send_snapshot.appendAssumeCapacity(c);
-                        }
-                    } else if (stale_hs_send_snapshot.items.len < pending_budget) {
-                        stale_hs_send_snapshot.appendAssumeCapacity(c);
-                    }
-                }
-                for (pending_hs_send_snapshot.items) |c| {
-                    _ = self.pending_hs_send_set.remove(c);
-                }
-                for (stale_hs_send_snapshot.items) |c| {
-                    _ = self.pending_hs_send_set.remove(c);
-                }
-                self.pending_hs_send_count.store(self.pending_hs_send_set.count(), .release);
-                self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            }
-
-            if (pending_hs_send_snapshot.items.len > 0) {
-                current_io_endpoint = self;
-                defer current_io_endpoint = null;
-
-                const RetrySend = struct {
-                    fn send(peer_addr: conn_mod.SockAddr, data: []const u8) anyerror!usize {
-                        const ep = current_io_endpoint.?;
-                        return ep.sendTo(peer_addr, data);
-                    }
-                };
-
-                for (pending_hs_send_snapshot.items) |c| {
-                    // Pinned in the snapshot above; a pending destroy waits
-                    // for this release before it frees `c`.
-                    defer c.releaseEndpointRxRef();
-
-                    // CANARY: REQ=REQ-QUIC-HC-137; FEATURE="High-Concurrency Handshake"; ASPECT=PendingHandshakeSendSerialization; STATUS=TESTED; TEST=pending_hs_send_retry_waits_for_rx_serial_mutex; OWNER=transport; UPDATED=2026-05-28
-                    //
-                    // The normal Initial/Handshake receive paths hold this
-                    // per-connection serial mutex while driving TLS
-                    // processCrypto/pollCrypto. The deferred retry path must
-                    // join that same serialization; otherwise one poll worker
-                    // can drain pollCrypto while another worker is appending
-                    // to the same TLS outbound CRYPTO ArrayList.
-                    c.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-                    defer c.unlockRxSerial();
-
-                    if (c.closed) continue;
-
-                    // The TLS callback path (onSecretAvailable) reads the
-                    // current connection from a thread-local; install it
-                    // before calling sendHandshakePackets so a Handshake-
-                    // level secret derivation triggered by pollCrypto lands
-                    // on this connection's hs_tx_keys / hs_rx_keys.
-                    handshake_integration.setCurrentConnection(c);
-                    defer handshake_integration.clearCurrentConnection();
-
-                    var hs_ctx = handshake_integration.HandshakeContext{
-                        .conn = c,
-                        .peer = c.peer,
-                        .allocator = &self.allocator,
-                        .send_fn = RetrySend.send,
-                        .cfg = &self.cfg,
-                    };
-                    if (c.role == .Client or c.peer_finished_verified) {
-                        self.retryHandshakeCompletion(&hs_ctx);
-                        continue;
-                    }
-                    handshake_integration.sendHandshakePackets(&hs_ctx) catch |err| {
-                        if (err == error.NoHandshakeKeys) {
-                            // Still no keys — leave the flag set; next tick
-                            // will try again. pollCrypto inside
-                            // sendHandshakePackets above already drove the
-                            // TLS state machine; we just have to wait for
-                            // the next inbound CRYPTO frame to advance it.
-                            self.markPendingHandshakeSend(c);
-                            continue;
-                        }
-                        // Any other error is unexpected here; log it and
-                        // clear the flag so we don't loop on a permanent
-                        // failure (e.g., closed TLS context).
-                        c.last_handshake_error = err;
-                        c.pending_hs_send = false;
-                        logger.err(
-                            "pollWithStats: pending sendHandshakePackets failed: {s}",
-                            .{@errorName(err)},
-                        );
-                        continue;
-                    };
-                    // Success: clear the flag.
-                    c.pending_hs_send = false;
-                }
-            }
+            try self.drainPendingHandshakeSends();
         }
 
         // Phase 5: Process expired timers under mu+timer_mu, then arm PTO
@@ -2408,19 +2443,25 @@ pub const Endpoint = struct {
             self.processExpiredTimers(nowMsMonotonic());
             // timer_mu is held on return from processExpiredTimers
             self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            self.sweep_needed.store(self.conns.count() + self.unowned_retired > 0, .release);
             self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         }
 
-        // Phase 5.5: dead-connection reaper (opt-in via cfg.dead_conn_reap_ms).
-        // Throttled to one sweep per dead_conn_reap_sweep_interval_ms so the
-        // O(conns) idle scan costs O(conns)/sec, not O(conns)/poll. Disabled by
-        // default (reap_ms == 0), so non-cluster endpoints skip it entirely.
-        if (self.cfg.dead_conn_reap_ms != 0) {
-            const now_ms_reap = nowMsMonotonic();
-            if (now_ms_reap - self.last_reap_sweep_ms >= dead_conn_reap_sweep_interval_ms) {
-                self.last_reap_sweep_ms = now_ms_reap;
-                self.reapDeadConnections(nowNsMonotonic());
+        // Output that waited for its timer goes out now, not after the next wait.
+        if (self.pending_hs_send_due.swap(false, .acq_rel)) try self.drainPendingHandshakeSends();
+
+        // Phase 5.5: expire, keep alive and free connections. Throttled to one
+        // sweep per conn_sweep_interval_ms, on one of the poll threads.
+        {
+            const sweep_ns = conn_mod.idle_mod.nowNs();
+            const last_ns = self.last_sweep_ns.load(.acquire);
+            if (sweep_ns - last_ns >= conn_sweep_interval_ms * std.time.ns_per_ms and
+                self.last_sweep_ns.cmpxchgStrong(last_ns, sweep_ns, .acq_rel, .monotonic) == null)
+            {
+                self.reapDeadConnections(sweep_ns);
+                self.undelivered_due.store(true, .release);
             }
+            if (self.undelivered_due.swap(false, .acq_rel)) self.freeUndelivered(sweep_ns);
         }
 
         // CANARY: REQ=REQ-QUIC-HC-035; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PtoDirtyDestroySerialization; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -2481,19 +2522,122 @@ pub const Endpoint = struct {
                     // so serialize dirty recompute with writeStream(), ACK
                     // handling, and PTO expiry on the connection mutex.
                     c.lockForEndpoint();
-                    if (!c.closed) {
-                        if (!c.computeAndMaybeArmLossTimer(self)) {
-                            c.computeAndMaybeArmPtoInitial(self);
-                            c.computeAndMaybeArmPtoHandshake(self);
-                            c.computeAndMaybeArmPto(self);
-                        }
-                    }
+                    if (!c.closed) c.armRecoveryTimers(self);
                     c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                 }
             }
         }
 
         return stats;
+    }
+
+    /// Send handshake output again for a bounded number of the connections in
+    /// `pending_hs_send_set`.
+    fn drainPendingHandshakeSends(self: *Endpoint) !void {
+        var pending_hs_send_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
+        defer pending_hs_send_snapshot.deinit(self.allocator);
+        var stale_hs_send_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
+        defer stale_hs_send_snapshot.deinit(self.allocator);
+
+        if (self.pending_hs_send_count.load(.acquire) > 0) {
+            self.pending_hs_send_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            const pending_budget = @min(self.pending_hs_send_set.count(), max_pending_hs_send_retries_per_poll_cycle);
+            pending_hs_send_snapshot.ensureTotalCapacity(self.allocator, pending_budget) catch |err| {
+                self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                return err;
+            };
+            stale_hs_send_snapshot.ensureTotalCapacity(self.allocator, pending_budget) catch |err| {
+                self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                return err;
+            };
+            // Go on after the slot where the last drain stopped.
+            const waiting = self.pending_hs_send_set.count();
+            var it = self.pending_hs_send_set.iterator();
+            it.index = if (self.pending_hs_send_cursor < self.pending_hs_send_set.capacity()) self.pending_hs_send_cursor else 0;
+            var visited: u32 = 0;
+            while (visited < waiting and pending_hs_send_snapshot.items.len < max_pending_hs_send_retries_per_poll_cycle) : (visited += 1) {
+                const entry = it.next() orelse wrap: {
+                    it.index = 0;
+                    break :wrap it.next() orelse break;
+                };
+                const c = entry.key_ptr.*;
+                if (!c.closed and c.pending_hs_send.load(.acquire)) {
+                    // Pin while membership still proves the connection is
+                    // alive; released after its retry below. Refused once
+                    // a destroy has started: drop it from the set instead.
+                    if (c.acquireEndpointRxRef()) {
+                        pending_hs_send_snapshot.appendAssumeCapacity(c);
+                    } else if (stale_hs_send_snapshot.items.len < pending_budget) {
+                        stale_hs_send_snapshot.appendAssumeCapacity(c);
+                    }
+                } else if (stale_hs_send_snapshot.items.len < pending_budget) {
+                    stale_hs_send_snapshot.appendAssumeCapacity(c);
+                }
+            }
+            self.pending_hs_send_cursor = it.index;
+            for (pending_hs_send_snapshot.items) |c| {
+                _ = self.pending_hs_send_set.remove(c);
+            }
+            for (stale_hs_send_snapshot.items) |c| {
+                _ = self.pending_hs_send_set.remove(c);
+            }
+            self.pending_hs_send_count.store(self.pending_hs_send_set.count(), .release);
+            self.pending_hs_send_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        }
+
+        if (pending_hs_send_snapshot.items.len > 0) {
+            current_io_endpoint = self;
+            defer current_io_endpoint = null;
+
+            const RetrySend = struct {
+                fn send(peer_addr: conn_mod.SockAddr, data: []const u8) anyerror!usize {
+                    const ep = current_io_endpoint.?;
+                    return ep.sendTo(peer_addr, data);
+                }
+            };
+
+            for (pending_hs_send_snapshot.items) |c| {
+                // Pinned in the snapshot above; a pending destroy waits
+                // for this release before it frees `c`.
+                defer c.releaseEndpointRxRef();
+
+                // CANARY: REQ=REQ-QUIC-HC-137; FEATURE="High-Concurrency Handshake"; ASPECT=PendingHandshakeSendSerialization; STATUS=TESTED; TEST=pending_hs_send_retry_waits_for_rx_serial_mutex; OWNER=transport; UPDATED=2026-05-28
+                //
+                // The normal Initial/Handshake receive paths hold this
+                // per-connection serial mutex while driving TLS
+                // processCrypto/pollCrypto. The deferred retry path must
+                // join that same serialization; otherwise one poll worker
+                // can drain pollCrypto while another worker is appending
+                // to the same TLS outbound CRYPTO ArrayList.
+                c.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+                defer c.unlockRxSerial();
+
+                if (c.closed) continue;
+
+                // The TLS callback path (onSecretAvailable) reads the
+                // current connection from a thread-local; install it
+                // before calling sendHandshakePackets so a Handshake-
+                // level secret derivation triggered by pollCrypto lands
+                // on this connection's hs_tx_keys / hs_rx_keys.
+                handshake_integration.setCurrentConnection(c);
+                defer handshake_integration.clearCurrentConnection();
+
+                var hs_ctx = handshake_integration.HandshakeContext{
+                    .conn = c,
+                    .peer = c.peer,
+                    .allocator = &self.allocator,
+                    .send_fn = RetrySend.send,
+                    .cfg = &self.cfg,
+                };
+                if (c.role == .Client or c.peer_finished_verified) {
+                    self.retryHandshakeCompletion(&hs_ctx);
+                    continue;
+                }
+                // The send failed again: next tick.
+                handshake_integration.flushServerFlight(&hs_ctx);
+                if (c.pending_hs_send.load(.acquire)) self.markPendingHandshakeSend(c);
+            }
+        }
     }
 
     fn drainReadable(self: *Endpoint) void {
@@ -2561,7 +2705,11 @@ pub const Endpoint = struct {
     }
 
     /// appears in a plausible short-header QUIC at some reasonable offset.
+    /// Takes `mu`, so that no connection is freed during the search.
     fn handleIcmpPtb(self: *Endpoint, peer: conn_mod.SockAddr, quoted_udp_payload: []const u8, reported_mtu: u16) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
         const ph = hashSockaddr(&peer.storage, peer.len);
         var it = self.conns.iterator();
         while (it.next()) |e| {
@@ -2680,7 +2828,8 @@ pub const Endpoint = struct {
     }
 
     /// The client connection whose Initial packets carried `retry_dcid` as
-    /// source connection ID. Caller holds `mu`.
+    /// source connection ID. A connection that this endpoint accepted never
+    /// matches: only servers send Retry (RFC 9000 §17.2.5). Caller holds `mu`.
     fn findRetryConnection(self: *Endpoint, peer: conn_mod.SockAddr, retry_dcid: []const u8) ?*conn_mod.Connection {
         const matches = struct {
             fn matches(candidate: *const conn_mod.Connection, dcid: []const u8) bool {
@@ -2697,8 +2846,13 @@ pub const Endpoint = struct {
                 if (matches(candidate, retry_dcid)) return candidate;
             }
         }
+        // A server may have opened connections too, but connectClient registers
+        // each under its ID. Anybody can send a Retry with an unknown ID, so
+        // that must not search the connections of all clients.
+        if (self.role == .Server) return null;
         // Fallback to same-peer candidates if an older or test-only path failed
         // to register the client's SCID key.
+        self.retry_conn_searches += 1;
         var it = self.conns.iterator();
         while (it.next()) |e| {
             if (e.key_ptr.peer_hash == ph and matches(e.value_ptr.*, retry_dcid)) return e.value_ptr.*;
@@ -2709,6 +2863,7 @@ pub const Endpoint = struct {
     /// Restart the handshake with the server's token. Caller holds
     /// endpoint_rx_serial_mu, which owns the state that is replaced here.
     fn applyRetry(self: *Endpoint, c: *conn_mod.Connection, bytes: []const u8, version: u32, scid: []const u8, token_bytes: []const u8) void {
+        if (c.closed) return;
         c.retry_packets_observed +%= 1;
 
         // Verify Retry integrity using ODCID from current or original client Initial epoch.
@@ -2722,7 +2877,10 @@ pub const Endpoint = struct {
             c.retry_reject_integrity +%= 1;
             return;
         }
-        if (c.handshake_done_seen) {
+        // RFC 9000 §17.2.5.2: once the client has processed a packet from the
+        // server, it discards every Retry. crypto_rx_off_initial also covers a
+        // packet that was dropped after TLS had accepted a part of it.
+        if (c.handshake_done_seen or c.pn_initial.have_any or c.crypto_rx_off_initial > 0 or c.hs_rx_keys != null) {
             c.retry_reject_post_handshake +%= 1;
             return;
         }
@@ -2733,14 +2891,50 @@ pub const Endpoint = struct {
             return;
         }
 
-        // Store token and update version/DCID for next Initial
-        c.initial_token.clearRetainingCapacity();
-        // Token storage is critical for Retry flow -- without it the next Initial
-        // will be rejected by the server. Log and abandon Retry processing on OOM.
-        _ = c.initial_token.appendSlice(self.allocator, token_bytes) catch |err| {
-            logger.debugPrint("[ENDPOINT] Retry token storage failed: {s}\n", .{@errorName(err)});
+        // RFC 9000 §17.2.5.1: the server must choose another connection ID than
+        // the client did. §17.2.5.2: a Retry does not change the version.
+        if (version != c.version or std.mem.eql(u8, scid, current)) {
+            c.retry_reject_invalid +%= 1;
+            return;
+        }
+        if (token_bytes.len > conn_mod.max_retry_token) {
+            logger.warn("Retry ignored: a token of {d} bytes leaves no room for the ClientHello", .{token_bytes.len});
+            return;
+        }
+
+        // Everything that can fail comes first: without memory the Retry has
+        // no effect, and the server repeats it when the client probes.
+        var restart = self.prepareRetry(c, token_bytes) catch |err| {
+            logger.warn("Retry not applied: {s}", .{@errorName(err)});
             return;
         };
+        restartWithRetry(c, &restart, version, scid);
+
+        // A send that fails is repeated by the probe timeout.
+        c.sendInitialFlight();
+        c.computeAndMaybeArmPtoInitial(self);
+    }
+
+    fn prepareRetry(self: *Endpoint, c: *conn_mod.Connection, token: []const u8) !client_mod.RetryRestart {
+        if (c.local_transport_params_raw == null) {
+            try handshake_integration.setupClientTransportParams(c, &self.cfg, self.allocator);
+        }
+        return client_mod.prepareRetry(self.allocator, c, &self.cfg, token);
+    }
+
+    /// Take over what prepareRetry built. Nothing here can fail. The caller
+    /// holds endpoint_rx_serial_mu. Application threads read the send keys
+    /// under Connection.mu, so the state changes under it as well.
+    /// tls_context_mu comes before Connection.mu, see there.
+    fn restartWithRetry(c: *conn_mod.Connection, restart: *const client_mod.RetryRestart, version: u32, scid: []const u8) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        c.tls_context_mu.lockUncancelable(io);
+        defer c.tls_context_mu.unlock(io);
+        c.lockForEndpoint();
+        defer c.mu.unlock(io);
+
+        c.initial_token.deinit(c.allocator.*);
+        c.initial_token = restart.token;
         c.retry_received = true;
         c.retry_apply_count +%= 1;
         c.version = version;
@@ -2751,67 +2945,68 @@ pub const Endpoint = struct {
 
         // RFC 9000 §17.2.5: Client restarts Initial-space handshake state after Retry.
         // Keep transmit PN monotonic for interop trace checkers that enforce non-reset PN.
-        c.pn_initial = .{};
+        // No packet from the server was processed, so there are no other keys.
         c.initial_rx_keys = null;
         c.initial_tx_keys = null;
-        c.hs_rx_keys = null;
-        c.hs_tx_keys = null;
         c.app_rx_keys = null;
         c.app_tx_keys = null;
         c.app_rx_secret = null;
         c.app_tx_secret = null;
-        c.crypto_tx_off_initial = 0;
-        c.crypto_rx_off_initial = 0;
-        c.crypto_retx_initial_off = 0;
-        c.resetCryptoRecovery();
-        if (c.crypto_retx_initial) |retx| {
-            self.allocator.free(retx);
-            c.crypto_retx_initial = null;
-        }
-        c.keylog_handshake_logged = false;
-        c.keylog_app_logged = false;
-        c.keylog_client_traffic_epoch = 0;
-        c.keylog_server_traffic_epoch = 0;
         c.tls_inbox.clearRetainingCapacity();
-        c.peer_finished_verified = false;
-        c.server_hello_sent = false;
-        c.handshake_packet_sent = false;
-        c.handshake_done_sent = false;
-        c.handshake_done_seen = false;
+        @atomicStore(bool, &c.peer_finished_verified, false, .release);
 
-        // Recreate client TLS context so a fresh ClientHello is generated for the post-Retry Initial.
-        if (c.tls_context) |tls_ctx| {
-            tls_ctx.deinit();
-            const local_tp: []const u8 = c.local_transport_params_raw orelse &[_]u8{};
-            const fresh_tls = handshake_integration.createTlsContext(
-                self.allocator,
-                .Client,
-                self.cfg.alpn,
-                local_tp,
-                null,
-                null,
-                self.cfg.allow_insecure,
-                false,
-                self.cfg.inline_client_cert_der,
-                self.cfg.inline_client_priv_key,
-                self.cfg.inline_ca_chain_der, // GAP-0838: CA trust anchors (post-Retry rebuild)
-            ) catch return;
-            tls_ctx.* = fresh_tls;
-            // The server starts its CRYPTO stream again as well.
-            c.crypto_buffer_initial.clear(self.allocator);
-            c.resetCryptoOrder();
-            if (c.server_name) |name| {
-                tls_ctx.config.server_name = name;
-            }
-        } else {
-            return;
+        c.resetCryptoRecovery();
+        if (c.crypto_retx_initial) |old| c.allocator.free(old);
+        c.crypto_retx_initial = restart.client_hello;
+        c.crypto_retx_initial_off = 0;
+        c.crypto_tx_off_initial = restart.client_hello.len;
+        // The server starts its CRYPTO stream again as well.
+        c.crypto_buffer_initial.clear(c.allocator.*);
+        c.resetCryptoOrder();
+
+        const tls_ctx = c.tls_context.?; // prepareRetry checked it
+        tls_ctx.deinit();
+        tls_ctx.* = restart.tls;
+    }
+
+    fn longHeaderDcid(bytes: []const u8) ?[]const u8 {
+        if (bytes.len < 6 or bytes.len < 6 + @as(usize, bytes[5])) return null;
+        return bytes[6..][0..bytes[5]];
+    }
+
+    /// Whether a long header with the destination connection ID `dcid` cannot
+    /// belong to any connection of this endpoint. A server never has an empty
+    /// ID: it chooses 8 bytes, or keeps the ID of its Retry. The connections
+    /// that it opens itself have 8 bytes too (createClientConnection), and the
+    /// ID that a client chooses for its first packet has at least 8 (RFC 9000
+    /// §7.2). So an empty one is not worth a look at the connection table: that
+    /// costs `mu`, and a datagram has room for more than 100 such packets. An
+    /// endpoint that is only a client may get an empty ID one day.
+    fn isForNoConnection(self: *const Endpoint, dcid: []const u8) bool {
+        return self.role == .Server and dcid.len == 0;
+    }
+
+    /// Whether a packet has the form of an Initial packet of a version that
+    /// this endpoint does not know. A server answers it with Version
+    /// Negotiation, without a look at the connection table. Another version
+    /// may have other rules for connection IDs (RFC 8999 §5.1).
+    fn asksForVersion(bytes: []const u8, version: u32) bool {
+        return version != 0 and version != packet.QUIC_V1 and version != packet.QUIC_V2 and
+            packet.longHeaderPacketType(version, bytes[0]) == .Initial;
+    }
+
+    /// Whether the packet of `packet_len` bytes at the start of `rest` is
+    /// followed by a well-formed Initial packet for the same connection.
+    fn followedByInitial(rest: []const u8, packet_len: usize, version: u32) bool {
+        const cid_end = 6 + @as(usize, rest[5]);
+        var next = rest[packet_len..];
+        while (parseLongHeaderVersion(next) == version) {
+            const len = longHeaderPacketLength(next, version) orelse return false;
+            if (packet.longHeaderPacketType(version, next[0]) == .Initial and next.len >= cid_end and
+                std.mem.eql(u8, next[5..cid_end], rest[5..cid_end])) return true;
+            next = next[len..];
         }
-
-        // Resend Initial with token -- failure here means the client cannot
-        // complete the handshake after Retry; log for diagnosis.
-        self.clientSendInitialProbeSerialized(c) catch |err| {
-            logger.debugPrint("[ENDPOINT] Initial probe resend after Retry failed: {s}\n", .{@errorName(err)});
-        };
+        return false;
     }
 
     fn processIncomingDatagram(self: *Endpoint, peer: conn_mod.SockAddr, bytes: []const u8, ecn_bits: ?u8) void {
@@ -2825,23 +3020,14 @@ pub const Endpoint = struct {
         // probe path (a bounded, non-amplifying VN reply) is unaffected, and
         // exempt loopback when cfg.exempt_localhost is set — mirroring the
         // anti-amplification localhost exemption (overAmplification/isLocalhost).
-        if (self.role == .Server and bytes.len < 1200 and bytes.len > 0 and (bytes[0] & 0x80) != 0) {
-            const localhost_exempt = self.cfg.exempt_localhost and isLoopbackAddr(norm_peer);
-            if (!localhost_exempt) {
-                if (parseLongHeaderVersion(bytes)) |ver| {
-                    if ((ver == packet.QUIC_V1 or ver == packet.QUIC_V2) and
-                        packet.longHeaderPacketType(ver, bytes[0]) == .Initial)
-                    {
-                        logger.debugPrint("RFC 9000 §14.1: discarding Initial in undersized datagram ({d} < 1200 bytes)\n", .{bytes.len});
-                        return;
-                    }
-                }
-            }
-        }
+        const too_small_for_initial = self.role == .Server and bytes.len < 1200 and
+            !(self.cfg.exempt_localhost and isLoopbackAddr(norm_peer));
 
         // Process all packets in the datagram (may be coalesced)
         // RFC 9000 §12.2: "Senders can coalesce multiple QUIC packets into one UDP datagram"
         var remaining = bytes;
+        var datagram_credit = bytes.len;
+        var first_dcid: ?[]const u8 = null;
 
         // Temporarily set global endpoint pointer for callbacks
         const previous_io_endpoint = current_io_endpoint;
@@ -2871,7 +3057,7 @@ pub const Endpoint = struct {
             .send_initial_probe_fn = struct {
                 fn probe(conn: *conn_mod.Connection) anyerror!void {
                     const ep = current_io_endpoint.?;
-                    return ep.clientSendInitialProbe(conn);
+                    return ep.clientSendInitialProbeSerialized(conn);
                 }
             }.probe,
             .setup_sender_fn = struct {
@@ -2891,8 +3077,11 @@ pub const Endpoint = struct {
             .test_capture_enabled = self.test_capture_enabled,
             .endpoint_role = role_converted,
             .endpoint_ctx = self,
+            .endpoint_mu = &self.mu,
             .generated_token_secret = &self.generated_token_secret,
             .max_connections = self.cfg.max_connections,
+            .half_open_count = &self.half_open_count,
+            .unowned_retired = &self.unowned_retired,
             .anti_replay_cache = self.anti_replay_cache,
         };
 
@@ -2905,15 +3094,12 @@ pub const Endpoint = struct {
 
             // Short header: Process and consume entire remaining buffer
             if (!is_long) {
-                // Handle NAT rebinding detection
-                const lookup_result = lookup.findConnectionByDcid(&self.conns, norm_peer, remaining, null);
-                if (lookup_result.conn) |c| {
-                    if (lookup_result.nat_rebinding or !conn_mod.SockAddr.eq(&c.peer, &norm_peer)) {
-                        const peer_h = hashSockaddr(&norm_peer.storage, norm_peer.len);
-                        if (!self.onPathAddressChanged(c, norm_peer, peer_h, lookup_result.dcid_len)) break;
-                    }
-                }
-                incoming.processShortHeaderResolved(&rx_ctx, norm_peer, remaining, ecn_bits, rx_ctx.send_fn, lookup_result);
+                // RFC 9000 §12.2: ignore a packet whose destination connection
+                // ID differs from that of the first packet in the datagram.
+                if (first_dcid) |dcid| if (!std.mem.startsWith(u8, remaining[1..], dcid)) break;
+                // Looks the connection up under `mu` and holds an RX reference:
+                // another poll worker may close and free it meanwhile.
+                _ = self.processShortHeaderDatagramConcurrent(norm_peer, remaining, ecn_bits);
                 break; // Short header packet consumes rest of datagram
             }
 
@@ -2976,6 +3162,18 @@ pub const Endpoint = struct {
             // Extract just this packet
             const packet_bytes = remaining[0..packet_len];
 
+            // RFC 9000 §12.2: ignore a packet whose destination connection ID
+            // differs from that of the first packet in the datagram.
+            const packet_dcid = longHeaderDcid(packet_bytes) orelse break;
+            // The rest of the datagram would have to be for the same connection.
+            if (!asksForVersion(packet_bytes, version) and self.isForNoConnection(packet_dcid)) break;
+            if (first_dcid) |first_id| {
+                if (!std.mem.eql(u8, first_id, packet_dcid)) {
+                    remaining = remaining[packet_len..];
+                    continue;
+                }
+            } else first_dcid = packet_dcid;
+
             // Debug: log packet extraction
             const packet_ty = (packet_bytes[0] >> 4) & 0x03;
             const packet_kind = packet.longHeaderPacketType(version, packet_bytes[0]);
@@ -2996,6 +3194,8 @@ pub const Endpoint = struct {
                 // (wait-for-it-quic), which sends an Initial-like packet with
                 // an unknown version and expects a Version Negotiation reply.
                 if (self.role == .Server and version != packet.QUIC_V1 and version != packet.QUIC_V2) {
+                    // Only the first packet of a datagram draws one.
+                    if (remaining.len != bytes.len) break;
                     var dcid: []const u8 = &[_]u8{};
                     var scid: []const u8 = &[_]u8{};
                     if (packet_bytes.len >= 7) {
@@ -3021,7 +3221,12 @@ pub const Endpoint = struct {
                             logger.debugPrint("[ENDPOINT] VN send failed: {s}\n", .{@errorName(err)});
                         };
                     } else |_| {}
+                    break; // one stateless reply for a datagram
                 } else {
+                    if (too_small_for_initial) {
+                        logger.debugPrint("RFC 9000 §14.1: discarding Initial in undersized datagram ({d} < 1200 bytes)\n", .{bytes.len});
+                        return;
+                    }
                     // CANARY: REQ=REQ-QUIC-HC-168; FEATURE="High-Concurrency Handshake"; ASPECT=GenericLongHeaderTlsSerialization; STATUS=TESTED; TEST=generic_long_header_dispatch_uses_serialized_tls_wrappers; OWNER=transport; UPDATED=2026-05-29
                     //
                     // `processIncomingDatagram` handles coalesced packets and
@@ -3033,7 +3238,8 @@ pub const Endpoint = struct {
                     // per-connection RX serializer. Calling incoming.* directly
                     // here reopened the pollCrypto ArrayList ownership race for
                     // coalesced Initial/Handshake datagrams.
-                    self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version);
+                    const replied = self.processInitialDatagramConcurrent(norm_peer, packet_bytes, version, followedByInitial(remaining, packet_len, version), &datagram_credit);
+                    if (replied) break; // one stateless reply for a datagram, as RFC 9000 §17.2.5.1 asks for Retry
                 }
             } else if (packet_kind == .Retry) {
                 self.processRetryPacket(norm_peer, packet_bytes, version);
@@ -3046,48 +3252,148 @@ pub const Endpoint = struct {
         }
     }
 
-    /// resets validation state and counters, installs new map key, and triggers validation
-    /// as described in RFC 9000 §9.4/§9.5 for path migration.
-    fn onPathAddressChanged(self: *Endpoint, c: *conn_mod.Connection, new_peer: conn_mod.SockAddr, new_peer_hash: u64, dcid_len: usize) bool {
-        if (c.disable_active_migration_advertised) {
-            logger.debugPrint("path: rejected address change after advertising disable_active_migration (dcid_len={d})\n", .{dcid_len});
-            return false;
-        }
-        c.setPeer(new_peer);
-        c.address_validated = false;
-        c.bytes_rx_unvalidated = 0;
-        c.bytes_tx_unvalidated = 0;
-        c.path_validation_pending = false;
-        c.path_validation_attempts = 0;
-        c.path_validation_deadline_ns = 0;
-        c.path_validation_failed = false;
-        // Insert/refresh mapping keyed by new peer and our DCID
-        const new_key = Key{ .peer_hash = new_peer_hash, .dcid_hash = hashBytes(c.our_scid.bytes[0..dcid_len]) };
-        // OOM prevents registering the migrated path -- the connection becomes
-        // unreachable for future inbound packets on the new address.
-        _ = self.conns.put(new_key, c) catch |err| {
-            logger.debugPrint("[ENDPOINT] path migration map insert failed: {s}\n", .{@errorName(err)});
+    /// Remove the map entries for `path` of `c`. Their keys are known, so the
+    /// map is not searched: the connection IDs of the handshake and the one
+    /// that the change to this address recorded. Caller holds `mu`.
+    fn removePathEntries(self: *Endpoint, c: *conn_mod.Connection, path: conn_mod.PeerPath) void {
+        const peer_hash = hashSockaddr(&path.peer.storage, path.peer.len);
+        const dcid_hashes = [_]?u64{
+            hashBytes(c.our_scid.bytes[0..c.our_scid.len]),
+            hashBytes(c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len]),
+            hashBytes(c.original_dcid.bytes[0..c.original_dcid.len]),
+            path.dcid_hash,
         };
-        // Trigger PATH_CHALLENGE if 1-RTT keys are available (§9.3), under
-        // Connection.mu like every 1-RTT send (SONNY-4379):
-        c.lockForEndpoint();
-        c.sendPathChallenge();
-        c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-        logger.debugPrint("path: change detected dcid_len={d} triggering validation (phase={d})\n", .{ dcid_len, @intFromBool(c.tx_key_phase) });
-        return true;
+        for (dcid_hashes) |maybe_hash| {
+            const key = Key{ .peer_hash = peer_hash, .dcid_hash = maybe_hash orelse continue };
+            if (self.conns.get(key) == c) _ = self.conns.remove(key);
+        }
     }
 
-    /// Mark path validated and clear unvalidated counters consistently.
-    fn onPathValidated(self: *Endpoint, c: *conn_mod.Connection) void {
-        _ = self; // unused
-        c.path_validation_pending = false;
-        c.path_validation_attempts = 0;
-        c.path_validation_deadline_ns = 0;
-        c.path_validation_failed = false;
+    /// Move `c` to `new_peer`, from where an authenticated non-probing packet
+    /// with the highest packet number so far came, and validate that address
+    /// (RFC 9000 §9.3). `dcid` is the packet's connection ID. The last
+    /// validated address stays in the map and is trusted again when the peer
+    /// returns to it; every other superseded address leaves the map.
+    ///
+    /// Caller holds endpoint_rx_serial_mu, and with its RX reference keeps `c`
+    /// allocated; it holds neither `mu` nor Connection.mu.
+    fn onAuthenticatedPeerMoved(endpoint_ctx: *anyopaque, c: *conn_mod.Connection, new_peer: conn_mod.SockAddr, dcid: []const u8, packet_len: usize) void {
+        const self: *Endpoint = @ptrCast(@alignCast(endpoint_ctx));
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        c.lockForEndpoint();
+        defer c.mu.unlock(io);
+        if (c.closed) return;
+
+        // Without a map entry the peer could not be heard: stay where we are.
+        self.conns.ensureUnusedCapacity(1) catch |err| {
+            logger.warn("path: address change refused: {s}", .{@errorName(err)});
+            return;
+        };
+        // The packet may be a copy that someone sent on. Probe the path in use
+        // too: if the peer still is there, its answer moves the connection
+        // back (RFC 9000 §9.3.3).
+        if (c.address_validated) c.probePathBeingLeft();
+        const left = conn_mod.PeerPath{ .peer = c.peer, .dcid_hash = c.peer_dcid_hash };
+        const returning = if (c.last_validated_path) |last| conn_mod.SockAddr.eq(&last.peer, &new_peer) else false;
+        if (!c.address_validated) self.removePathEntries(c, left);
+        if (returning or c.address_validated) {
+            if (c.last_validated_path) |last| self.removePathEntries(c, last);
+            c.last_validated_path = if (c.address_validated) left else null;
+        }
+
+        const key = Key{ .peer_hash = hashSockaddr(&new_peer.storage, new_peer.len), .dcid_hash = hashBytes(dcid) };
+        self.conns.putAssumeCapacity(key, c);
+        c.peer_dcid_hash = key.dcid_hash;
+        c.setPeer(new_peer);
+        c.resetPathValidation();
+        c.address_validated = returning;
+        if (!returning) {
+            c.addRxUnvalidated(packet_len);
+            c.sendPathChallenge();
+        }
+        self.armPathValidation(c);
+        logger.debugPrint("path: change detected dcid_len={d} triggering validation (phase={d})\n", .{ dcid.len, @intFromBool(c.tx_key_phase) });
+    }
+
+    /// Set the timer for the next step of path validation, or cancel it when
+    /// none runs. Caller holds Connection.mu.
+    fn armPathValidation(self: *Endpoint, c: *conn_mod.Connection) void {
+        if (c.path_validation_timer_id != 0) _ = self.cancelTimer(c.path_validation_timer_id);
+        c.path_validation_timer_id = 0;
+        if (!c.path_validation_pending) return;
+        const left_ns = @as(i128, c.path_validation_deadline_ns) - nowNsMonotonic();
+        // Rounded up, so that the timer is not early.
+        const delay_ms = @divFloor(@max(left_ns, 0) + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+        self.schedulePathValidationTimer(c, std.math.lossyCast(u32, delay_ms));
+    }
+
+    fn schedulePathValidationTimer(self: *Endpoint, c: *conn_mod.Connection, delay_ms: u32) void {
+        c.path_validation_timer_id = self.scheduleConnPto(c, .PathValidation, delay_ms) catch |err| {
+            logger.warn("path: no timer for validation: {s}", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// The path validation timer `id` of `c` expired. Caller holds `mu`, under
+    /// which `c` was found to be live.
+    fn onPathValidationTimer(self: *Endpoint, c: *conn_mod.Connection, id: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        c.lockForEndpoint();
+        defer c.mu.unlock(io);
+        if (c.path_validation_timer_id != id) return;
+        c.path_validation_timer_id = 0;
+        if (c.closed) return;
+        // The peer's address changes only under this mutex. A receive worker
+        // may hold it and wait for `mu`: never wait for it here.
+        if (!c.endpoint_rx_serial_mu.tryLock()) return self.schedulePathValidationTimer(c, path_validation_busy_retry_ms);
+        defer c.unlockRxSerial();
+        const now_ns: u64 = if (self.forcing_timer_expiry) c.path_validation_deadline_ns else @intCast(@max(nowNsMonotonic(), 0));
+        _ = c.onPathValidationTimeout(now_ns);
+        if (c.path_validation_failed) self.leaveFailedPath(c);
+        self.armPathValidation(c);
+    }
+
+    /// The peer did not prove that it owns its new address: return to the last
+    /// validated one, or without one end the connection silently (RFC 9000
+    /// §9.3.2). The congestion state still is that of the last validated path.
+    /// Caller holds `mu`, Connection.mu and endpoint_rx_serial_mu.
+    fn leaveFailedPath(self: *Endpoint, c: *conn_mod.Connection) void {
+        const last = c.last_validated_path orelse {
+            logger.debugPrint("path: validation failed and no address is validated\n", .{});
+            return c.markClosed();
+        };
+        self.removePathEntries(c, .{ .peer = c.peer, .dcid_hash = c.peer_dcid_hash });
+        c.setPeer(last.peer);
+        c.peer_dcid_hash = last.dcid_hash;
+        c.last_validated_path = null;
+        c.resetPathValidation();
         c.address_validated = true;
-        c.bytes_rx_unvalidated = 0;
-        c.bytes_tx_unvalidated = 0;
-        logger.debugPrint("path: validated (peer={d} bytes_rx_unval reset)\n", .{c.peer.len});
+        c.releaseUnvalidatedSlot();
+        // What the limit held back can go out now.
+        c.markPtoDirty();
+    }
+
+    /// The peer's address is validated: the connection no longer returns to
+    /// the previous one. A new IP address starts with new congestion and RTT
+    /// state; a new port alone keeps it, since that is most often a NAT that
+    /// lost its mapping (RFC 9000 §9.4). Same locks as
+    /// onAuthenticatedPeerMoved.
+    fn onPathValidated(endpoint_ctx: *anyopaque, c: *conn_mod.Connection) void {
+        const self: *Endpoint = @ptrCast(@alignCast(endpoint_ctx));
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        c.lockForEndpoint();
+        defer c.mu.unlock(io);
+        self.armPathValidation(c);
+        const last = c.last_validated_path orelse return;
+        self.removePathEntries(c, last);
+        c.last_validated_path = null;
+        if (!std.mem.eql(u8, last.peer.getIpBytes(), c.peer.getIpBytes())) {
+            c.rec.startNewPath(self.cfg.initial_congestion_window_packets, @intCast(@max(nowNsMonotonic(), 0)));
+        }
     }
 
     fn nextTimeoutFromTimers(self: *Endpoint, now_ms: i64, requested_timeout_ms: i32) i32 {
@@ -3101,19 +3407,23 @@ pub const Endpoint = struct {
         return eff;
     }
 
-    /// Returns true if `c` still appears in either the live `conns` map or the
-    /// `retired` list. Used by processExpiredTimers to guard against UAF when a
-    /// Timer-captured *Connection has been freed before its deadline fires.
-    /// Caller must hold mu.
-    fn isConnectionLive(self: *Endpoint, c: *conn_mod.Connection) bool {
-        var it = self.conns.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* == c) return true;
+    /// Look for the connections of `set` in `conns` and `retired`, in one
+    /// search. Half-open connections of clients that nobody authenticated have
+    /// timers too, so a search for each timer would let them slow down all
+    /// workers. Caller holds mu.
+    fn markLive(self: *Endpoint, set: *TimerConns) void {
+        if (set.addresses.len == 0) return;
+        self.timer_conn_searches += 1;
+        var missing = set.addresses.len;
+        var it = self.conns.valueIterator();
+        while (it.next()) |c| {
+            missing -= @intFromBool(set.mark(c.*));
+            if (missing == 0) return;
         }
-        for (self.retired.items) |rc| {
-            if (rc == c) return true;
+        for (self.retired.items) |c| {
+            missing -= @intFromBool(set.mark(c));
+            if (missing == 0) return;
         }
-        return false;
     }
 
     /// Put paced datagrams a batched send did not take back in the timer
@@ -3139,7 +3449,7 @@ pub const Endpoint = struct {
     /// re-acquires timer_mu before returning.
     fn processExpiredTimers(self: *Endpoint, now_ms: i64) void {
         // Collect expired timers under timer_mu (already held by caller)
-        var expired_buf: [64]Timer = undefined;
+        var expired_buf: [max_expired_timers_per_call]Timer = undefined;
         var expired_count: usize = 0;
 
         // Sub-millisecond timers (paced sends) need ns precision; capture once.
@@ -3165,6 +3475,11 @@ pub const Endpoint = struct {
         // Validate the pointer against the live connection set (`conns`) and
         // the retired-but-not-destroyed list (`retired`) before touching it.
         // Dead connections produce a no-op; live ones still PTO-expire.
+        // The result holds until the end of this function: a connection is
+        // freed only by destroyConnections, which takes mu.
+        var conn_buf: [max_expired_timers_per_call]usize = undefined;
+        var conns = TimerConns.init(&conn_buf, expired_buf[0..expired_count]);
+        self.markLive(&conns);
         //
         // #165 + #183 closure: collect paced sends into a sendBatch buffer
         // so a single `sendmmsg` syscall flushes up to UdpBatchCap packets at
@@ -3209,12 +3524,14 @@ pub const Endpoint = struct {
                 if (done < n) ep.requeuePaced(queued[done..n]);
             }
         }.call;
+        // A closed connection keeps its timers until pruneClosed below, but it
+        // must not send for them any more (RFC 9000 §10.1, §10.2).
         for (expired_buf[0..expired_count]) |t| {
             switch (t.kind) {
                 .Generic => {
                     if (t.paced) {
                         if (t.conn) |c| {
-                            if (!self.isConnectionLive(c)) {
+                            if (!conns.isLive(c)) {
                                 if (t.payload) |bytes| self.allocator.free(bytes);
                                 continue;
                             }
@@ -3231,7 +3548,7 @@ pub const Endpoint = struct {
                     }
                 },
                 .AppAckDelay => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     // CANARY: REQ=REQ-QUIC-HC-149; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ServerDelayedAppAck; STATUS=IMPL; TEST=server_stream_ack_policy_defers_first_stream_ack_and_acks_second; OWNER=transport; UPDATED=2026-05-29
                     // The receive path defers the first server-side STREAM-only
                     // standalone ACK so request/response workloads can piggyback
@@ -3240,7 +3557,7 @@ pub const Endpoint = struct {
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                     if (c.app_ack_delay_timer_id == t.id) c.app_ack_delay_timer_id = 0;
-                    if (c.app_ack_eliciting_since_ack == 0 or c.app_tx_keys == null) continue;
+                    if (c.closed or c.app_ack_eliciting_since_ack == 0 or c.app_tx_keys == null) continue;
 
                     current_io_endpoint = self;
                     defer current_io_endpoint = null;
@@ -3267,7 +3584,7 @@ pub const Endpoint = struct {
                     };
                 },
                 .PtoInitial => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     // CANARY: REQ=REQ-QUIC-HC-070; FEATURE="QUIC High-Concurrency Requests"; ASPECT=PtoRecoveryMutex; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
                     // PTO expiry touches recovery packet accounting,
                     // retransmission buffers, and packet-number state. Serialize
@@ -3275,7 +3592,7 @@ pub const Endpoint = struct {
                     // connection mutex to keep burst-loss recovery deterministic.
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    if (!c.pto_initial_active or c.pto_initial_id != t.id) continue;
+                    if (c.closed or c.handshake_spaces_discarded.load(.acquire)) continue;
                     // Initial and Handshake packets are numbered on the
                     // receive path under endpoint_rx_serial_mu, not
                     // Connection.mu: a probe sent while a receive worker
@@ -3283,15 +3600,16 @@ pub const Endpoint = struct {
                     // and AEAD nonce (SONNY-6654). Endpoint.mu is held here
                     // and the receive path takes it under the serial mutex,
                     // so do not wait: when the receive path has the
-                    // connection, re-arm for the next wake-up.
+                    // connection, re-arm for the next wake-up. If this timer
+                    // was replaced, there is one too many then, and its
+                    // expiry ends below.
                     if (!c.endpoint_rx_serial_mu.tryLock()) {
-                        if (c.pto_initial_active and c.pto_initial_id == t.id) {
-                            c.pto_initial_active = false;
-                            c.markPtoDirty();
-                        }
+                        c.pto_initial_missed.store(true, .release);
+                        c.markPtoDirty();
                         continue;
                     }
                     defer c.unlockRxSerial();
+                    if (!c.pto_initial_active or c.pto_initial_id != t.id) continue;
                     if (!self.forcing_timer_expiry and !c.handshakePtoDue(.Initial, @intCast(@max(0, nowNsMonotonic())))) {
                         // Early wake-up (NEWGAP-10): re-arm for the real deadline.
                         if (c.pto_initial_active and c.pto_initial_id == t.id) {
@@ -3303,20 +3621,19 @@ pub const Endpoint = struct {
                     c.setPtoExpiredInitial();
                 },
                 .PtoHandshake => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    if (c.closed or !c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
+                    if (c.closed or c.handshake_spaces_discarded.load(.acquire)) continue;
                     // Serialized with the receive path's Handshake packets
                     // without waiting, as the Initial probe above (SONNY-6654).
                     if (!c.endpoint_rx_serial_mu.tryLock()) {
-                        if (c.pto_handshake_active and c.pto_handshake_id == t.id) {
-                            c.pto_handshake_active = false;
-                            c.markPtoDirty();
-                        }
+                        c.pto_handshake_missed.store(true, .release);
+                        c.markPtoDirty();
                         continue;
                     }
                     defer c.unlockRxSerial();
+                    if (!c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
                     if (!self.forcing_timer_expiry and !c.handshakePtoDue(.Handshake, @intCast(@max(0, nowNsMonotonic())))) {
                         // Early wake-up (NEWGAP-10): re-arm for the real deadline.
                         if (c.pto_handshake_active and c.pto_handshake_id == t.id) {
@@ -3328,10 +3645,10 @@ pub const Endpoint = struct {
                     c.setPtoExpiredHandshake();
                 },
                 .PtoApp => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    if (!c.pto_app_active or c.pto_app_id != t.id) continue;
+                    if (c.closed or !c.pto_app_active or c.pto_app_id != t.id) continue;
                     if (self.forcing_timer_expiry or c.appPtoDue(@intCast(@max(0, nowNsMonotonic())))) {
                         c.setPtoExpiredApp();
                     } else if (c.pto_app_active and c.pto_app_id == t.id) {
@@ -3343,10 +3660,10 @@ pub const Endpoint = struct {
                     }
                 },
                 .LossTime => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    if (c.loss_timer_id != t.id) continue;
+                    if (c.closed or c.loss_timer_id != t.id) continue;
                     // Follow the handshake probe lock order. Never wait
                     // for the receive worker while holding Endpoint.mu.
                     if (!c.endpoint_rx_serial_mu.tryLock()) {
@@ -3358,13 +3675,25 @@ pub const Endpoint = struct {
                     defer c.unlockRxSerial();
                     c.onLossTimerExpired(@intCast(@max(nowNsMonotonic(), 0)));
                 },
+                .HandshakeSend => if (t.conn) |c| {
+                    if (!conns.isLive(c)) continue;
+                    c.lockForEndpoint();
+                    defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    // False: sent in the meantime, for example with an answer.
+                    if (!c.handshakeSendTimerExpired()) continue;
+                    self.markPendingHandshakeSend(c);
+                    self.pending_hs_send_due.store(true, .release);
+                },
+                .PathValidation => if (t.conn) |c| {
+                    if (conns.isLive(c)) self.onPathValidationTimer(c, t.id);
+                },
                 .Pmtud => if (t.conn) |c| {
-                    if (!self.isConnectionLive(c)) continue;
+                    if (!conns.isLive(c)) continue;
                     // A PMTUD probe is a 1-RTT packet: under Connection.mu
                     // like the PTO probes above (SONNY-4379, NEWGAP-22).
                     c.lockForEndpoint();
                     defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-                    c.pmtudOnTimer(self);
+                    if (!c.closed) c.pmtudOnTimer(self);
                 },
             }
         }
@@ -3425,14 +3754,64 @@ pub const Endpoint = struct {
         lifecycle_mod.closeStaleConnectionsForPeer(&ctx, new_conn);
     }
 
-    /// Server-side dead-connection reaper (opt-in via cfg.dead_conn_reap_ms > 0;
-    /// default 0 = no-op). Closes connections whose peer has gone silent past the
-    /// reap budget (a vanished/churned pod that never sent CONNECTION_CLOSE) and
-    /// sweeps same-peer stale connections once a server connection completes its
-    /// handshake (a churned pod reconnecting from a recycled address). Without
-    /// this, a dead peer's connection lingered in `conns` forever — the
-    /// ~12-minute `proto_reader stall` symptom — and blocked the replacement
-    /// peer's fresh handshake (repeating HandshakeError).
+    /// Wake a poll that would sleep past the next connection sweep.
+    fn capTimeoutForSweep(self: *Endpoint, timeout_ms: i32) i32 {
+        if (self.undelivered_due.load(.acquire)) return 0;
+        if (!self.sweep_needed.load(.acquire)) return timeout_ms;
+        const since_ms = @divFloor(conn_mod.idle_mod.nowNs() - self.last_sweep_ns.load(.acquire), std.time.ns_per_ms);
+        const due_ms: i32 = @intCast(std.math.clamp(conn_sweep_interval_ms - since_ms, 1, conn_sweep_interval_ms));
+        return if (timeout_ms < 0) due_ms else @min(timeout_ms, due_ms);
+    }
+
+    /// Whether the application can still accept the closed connection `conn`
+    /// and read what it received. Caller holds `mu`.
+    fn waitsForAccept(conn: *const conn_mod.Connection) bool {
+        return conn.accepted_enqueued and !conn.app_owned and conn.peer_finished_verified;
+    }
+
+    /// Free closed connections that the application never got, one batch. One
+    /// that completed its handshake and waits in the accept queue keeps its
+    /// place until its idle timeout, as if it were still open: the application
+    /// may only be busy. The others go at once: nobody can get them any more,
+    /// or anyone can make them, with a handshake that fails.
+    fn freeUndelivered(self: *Endpoint, now_ns: i64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        // The order of api.destroy's callers; no RX ref is held here.
+        self.pto_lifetime_mu.lockUncancelable(io);
+        defer self.pto_lifetime_mu.unlock(io);
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.unowned_retired == 0) return;
+
+        var batch: [max_undelivered_frees_per_poll_cycle]*conn_mod.Connection = undefined;
+        var n: usize = 0;
+        for (self.retired.items) |c| {
+            if (n == batch.len) break;
+            // `endpoint_destroying`: another thread is freeing it already.
+            if (c.app_owned or c.endpoint_destroying.load(.acquire)) continue;
+            if (waitsForAccept(c)) {
+                c.lockForEndpoint();
+                const pto_ns = c.rec.rtt.computePtoNs();
+                c.mu.unlock(io);
+                const none = self.cfg.max_idle_timeout_ms == 0 and c.idle.peer_timeout_ms.load(.monotonic) == 0;
+                const timeout_ms = if (none) undelivered_timeout_ms else self.cfg.max_idle_timeout_ms;
+                if (!lifecycle_mod.idleExpired(c, timeout_ms, pto_ns, now_ns)) continue;
+                logger.warn("quic: a closed connection reached its idle timeout before the application accepted it", .{});
+            }
+            batch[n] = c;
+            n += 1;
+        }
+        self.destroyConnections(batch[0..n]);
+        // The rest in the next poll cycle.
+        if (n == batch.len) self.undelivered_due.store(true, .release);
+    }
+
+    /// Closes connections past one of their limits (`lifecycle.expiryOf`) and
+    /// sends keep-alives. With cfg.dead_conn_reap_ms (opt-in), also closes older
+    /// same-peer connections once a server connection completes its handshake (a
+    /// churned pod reconnecting from a recycled address). Without this, a dead
+    /// peer's connection lingered in `conns` forever, was probed forever, and
+    /// blocked the replacement peer's fresh handshake (repeating HandshakeError).
     ///
     /// Locking mirrors `processExpiredTimers`: the whole sweep runs under `mu`
     /// (which protects `conns`). `markClosed`/`sendConnectionClose` never remove
@@ -3441,13 +3820,15 @@ pub const Endpoint = struct {
     /// stay valid for the sweep. `closeStaleConnectionsForPeer` and
     /// `sendConnectionClose` are called with `mu` held, matching their contract
     /// and the documented `endpoint.mu -> connection.mu` lock order.
-    fn reapDeadConnections(self: *Endpoint, now_ns: i128) void {
-        const reap_ms = self.cfg.dead_conn_reap_ms;
-        if (reap_ms == 0) return;
+    fn reapDeadConnections(self: *Endpoint, now_ns: i64) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        const limits = lifecycle_mod.Limits{
+            .handshake_timeout_ms = self.cfg.handshake_timeout_ms,
+            .idle_timeout_ms = self.cfg.max_idle_timeout_ms,
+            .dead_conn_reap_ms = self.cfg.dead_conn_reap_ms,
+            .keep_alive_interval_ms = self.cfg.keep_alive_interval_ms,
+        };
 
-        var to_close: std.ArrayList(*conn_mod.Connection) = .empty;
-        defer to_close.deinit(self.allocator);
         var to_sweep_stale: std.ArrayList(*conn_mod.Connection) = .empty;
         defer to_sweep_stale.deinit(self.allocator);
 
@@ -3457,33 +3838,86 @@ pub const Endpoint = struct {
         var it = self.conns.iterator();
         while (it.next()) |e| {
             const c = e.value_ptr.*;
-            if (c.closed) continue;
+            if (c.closed) {
+                // Usually noted already; not if memory ran out meanwhile.
+                notifyConnectionClosed(self, c);
+                continue;
+            }
             // Fast same-peer recovery: a freshly-established SERVER connection
             // closes older connections from the same peer address exactly once
             // (stale_swept latch). Collected here; applied after the iterator is
             // finished so the closeStale sub-iteration never nests a write.
-            if (c.role == .Server and c.app_rx_keys != null and !c.stale_swept) {
-                c.stale_swept = true;
-                to_sweep_stale.append(self.allocator, c) catch {};
+            // It waits until the address is validated, or it could close
+            // connections of an address that the peer only claims, and for the
+            // peer's Finished: 1-RTT keys alone exist before that. Both come
+            // before the latch, which would otherwise be used up.
+            if (limits.dead_conn_reap_ms != 0 and c.role == .Server and c.peer_finished_verified and c.address_validated and !c.stale_swept) {
+                if (to_sweep_stale.append(self.allocator, c)) |_| {
+                    c.stale_swept = true;
+                } else |err| {
+                    // The next sweep tries again.
+                    logger.warn("reapDeadConnections: stale sweep deferred: {s}", .{@errorName(err)});
+                }
             }
-            // Idle reap: no inbound packet within the budget => peer is gone.
-            if (lifecycle_mod.shouldReapIdleConnection(c.last_rx_ns, now_ns, reap_ms)) {
-                to_close.append(self.allocator, c) catch {};
-            }
+            // Without the PTO floor and without Connection.mu first: almost
+            // every connection stays. Closing removes nothing from `conns`.
+            if (lifecycle_mod.expiryOf(c, limits, 0, now_ns) != .keep) expireConnection(c, limits, now_ns);
         }
 
         for (to_sweep_stale.items) |c| self.closeStaleConnectionsForPeer(c);
-        for (to_close.items) |c| {
-            if (c.closed) continue; // may have been closed by a stale sweep above
-            // Under Connection.mu, as every 1-RTT send (SONNY-4379).
-            c.lockForEndpoint();
-            c.sendConnectionClose(0x00, "idle: no packets within dead_conn_reap budget") catch |err| {
-                logger.warn("reapDeadConnections: sendConnectionClose failed: {s}", .{@errorName(err)});
-            };
-            c.markClosed();
-            c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            logger.warn("quic: reaped dead connection — peer silent past {d}ms reap budget", .{reap_ms});
+    }
+
+    /// Decide again under Connection.mu, which excludes a packet arriving
+    /// meanwhile, and act on the result. Caller holds `mu`.
+    fn expireConnection(c: *conn_mod.Connection, limits: lifecycle_mod.Limits, now_ns: i64) void {
+        // Under Connection.mu, as every 1-RTT send (SONNY-4379).
+        c.lockForEndpoint();
+        defer c.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        switch (lifecycle_mod.expiryOf(c, limits, c.rec.rtt.computePtoNs(), now_ns)) {
+            .keep => {},
+            .send_keep_alive => c.sendControlFrames(&.{ping_frame}),
+            // Silent, like the idle timeout: a server's peer address is not
+            // validated, and a client's server did not answer at all.
+            .handshake_timeout => {
+                if (c.last_handshake_error == null) c.last_handshake_error = error.HandshakeTimeout;
+                c.markClosedBecause(.handshake_timeout);
+            },
+            // RFC 9000 §10.1: closed silently and its state discarded.
+            .idle_timeout => c.markClosedBecause(.idle_timeout),
+            .dead_peer => {
+                c.setCloseReason(.peer_silent); // before the send, which closes
+                c.sendConnectionClose(0x00, "idle: no packets within dead_conn_reap budget") catch |err| {
+                    logger.warn("reapDeadConnections: sendConnectionClose failed: {s}", .{@errorName(err)});
+                };
+                c.markClosed();
+                logger.warn("quic: reaped dead connection — peer silent past {d}ms reap budget", .{limits.dead_conn_reap_ms});
+            },
         }
+    }
+
+    /// Record that `conn` is in `retired`. Caller holds `mu`.
+    fn noteRetired(self: *Endpoint, conn: *conn_mod.Connection) void {
+        if (conn.retired) return;
+        conn.retired = true;
+        if (!conn.app_owned) {
+            self.unowned_retired += 1;
+            if (!waitsForAccept(conn)) self.undelivered_due.store(true, .release);
+        } else {
+            // Its memory is the application's concern now.
+            conn.releaseHalfOpenSlot();
+            conn.releaseUnvalidatedSlot();
+        }
+    }
+
+    fn reserveForPrune(
+        self: *Endpoint,
+        snapshot: *std.ArrayList(*conn_mod.Connection),
+        set: *std.AutoHashMap(*conn_mod.Connection, void),
+        count: usize,
+    ) !void {
+        try snapshot.ensureTotalCapacity(self.allocator, count);
+        try set.ensureTotalCapacity(@intCast(count));
+        try self.retired.ensureUnusedCapacity(self.allocator, count);
     }
 
     /// Remove all map entries / timers referencing connections that have transitioned to closed state.
@@ -3493,11 +3927,15 @@ pub const Endpoint = struct {
 
         var closed_snapshot: std.ArrayList(*conn_mod.Connection) = .empty;
         defer closed_snapshot.deinit(self.allocator);
+        var closed_set = std.AutoHashMap(*conn_mod.Connection, void).init(self.allocator);
+        defer closed_set.deinit();
 
+        // Reserve everything first. A connection that left closed_conn_set but
+        // did not reach `retired` would never be freed.
         self.closed_conn_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        closed_snapshot.ensureTotalCapacity(self.allocator, self.closed_conn_set.count()) catch |err| {
+        self.reserveForPrune(&closed_snapshot, &closed_set, self.closed_conn_set.count()) catch |err| {
             self.closed_conn_mu.unlock(std.Io.Threaded.global_single_threaded.io());
-            logger.debugPrint("[ENDPOINT] closed snapshot allocation failed: {s}\n", .{@errorName(err)});
+            logger.warn("closed connections stay until the next poll: {s}", .{@errorName(err)});
             return;
         };
         var cit = self.closed_conn_set.iterator();
@@ -3510,12 +3948,6 @@ pub const Endpoint = struct {
 
         if (closed_snapshot.items.len == 0) return;
 
-        var closed_set = std.AutoHashMap(*conn_mod.Connection, void).init(self.allocator);
-        defer closed_set.deinit();
-        closed_set.ensureTotalCapacity(@intCast(closed_snapshot.items.len)) catch |err| {
-            logger.debugPrint("[ENDPOINT] closed set allocation failed: {s}\n", .{@errorName(err)});
-            return;
-        };
         for (closed_snapshot.items) |conn| {
             if (conn.closed) closed_set.putAssumeCapacity(conn, {});
         }
@@ -3527,7 +3959,7 @@ pub const Endpoint = struct {
         while (map_it.next()) |entry| {
             if (closed_set.contains(entry.value_ptr.*)) {
                 keys_to_remove.append(self.allocator, entry.key_ptr.*) catch |err| {
-                    logger.err("closed prune keys.append failed (OOM): {s}", .{@errorName(err)});
+                    logger.warn("closed connection stays in the table until the next sweep: {s}", .{@errorName(err)});
                 };
             }
         }
@@ -3538,19 +3970,7 @@ pub const Endpoint = struct {
         self.timer_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
-        var ti: usize = 0;
-        while (ti < self.timers.items.len) {
-            const timer = self.timers.items[ti];
-            if (timer.conn) |timer_conn| {
-                if (closed_set.contains(timer_conn)) {
-                    if (timer.paced) if (timer.payload) |payload| self.allocator.free(payload);
-                    _ = self.removeTimerAtLocked(ti);
-                    continue;
-                }
-            }
-            ti += 1;
-        }
-        timerHeapifyAll(&self.timers, &self.timer_index);
+        timersRemoveConns(&self.timers, &self.timer_index, self.allocator, &closed_set);
 
         var retired_seen = std.AutoHashMap(*conn_mod.Connection, void).init(self.allocator);
         defer retired_seen.deinit();
@@ -3568,10 +3988,8 @@ pub const Endpoint = struct {
             const conn = entry.key_ptr.*;
             if (use_retired_seen) {
                 if (retired_seen.contains(conn)) continue;
-                self.retired.append(self.allocator, conn) catch |err| {
-                    logger.err("retired.append failed (OOM): {s}", .{@errorName(err)});
-                    continue;
-                };
+                self.retired.appendAssumeCapacity(conn);
+                self.noteRetired(conn);
                 retired_seen.putAssumeCapacity(conn, {});
             } else {
                 var already_retired = false;
@@ -3582,9 +4000,8 @@ pub const Endpoint = struct {
                     }
                 }
                 if (!already_retired) {
-                    self.retired.append(self.allocator, conn) catch |err| {
-                        logger.err("retired.append failed (OOM): {s}", .{@errorName(err)});
-                    };
+                    self.retired.appendAssumeCapacity(conn);
+                    self.noteRetired(conn);
                 }
             }
         }
@@ -3671,6 +4088,21 @@ pub const testing_hooks = struct {
     /// while it still holds an endpoint RX ref on `c`.
     pub fn queueDeferredAccepted(ep: *Endpoint, c: *conn_mod.Connection) void {
         ep.maybeQueueDeferredAccepted(c);
+    }
+
+    /// Add a timer with a deadline and connection of the test's choice.
+    pub fn pushTimer(ep: *Endpoint, timer: Timer) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        ep.timer_mu.lockUncancelable(io);
+        defer ep.timer_mu.unlock(io);
+        try ep.pushTimerLocked(timer);
+    }
+
+    /// The sweep that poll runs once per second, at a time of the test's
+    /// choice: `idle_mod.nowNs()` plus the time that should have passed.
+    pub fn sweepConnections(ep: *Endpoint, now_ns: i64) void {
+        ep.reapDeadConnections(now_ns);
+        ep.freeUndelivered(now_ns);
     }
 };
 

@@ -102,6 +102,11 @@ fn createTestConnection() !*conn_mod.Connection {
     conn.hs_rx_keys = null;
     conn.hs_tx_keys = null;
     conn.closed = false;
+    conn.open_slot = .init(null); // markClosed gives the slot back
+    conn.half_open_slot = .init(null);
+    conn.close_reason = .init(std.math.maxInt(u8)); // none yet
+    conn.idle = .init(0);
+    conn.endpoint_rx_refs = .init(0);
     conn.rec = recovery.Recovery.init(test_allocator);
     conn.path_mtu = 1200;
     conn.path_validation_pending = false;

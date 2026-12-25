@@ -59,9 +59,7 @@ const Net = struct {
         errdefer alloc.free(self.cert);
         self.key = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/key.pem", .{self.tmp.sub_path});
         errdefer alloc.free(self.key);
-        // listen() does not release its configuration yet (Q3-04), so only
-        // what is allocated after it is checked for leaks.
-        self.server = try .init(std.heap.page_allocator, .{
+        self.server = try .init(alloc, .{
             .address = "127.0.0.1",
             .port = 0,
             .cert_path = self.cert,
@@ -71,7 +69,6 @@ const Net = struct {
         });
         errdefer self.server.deinit();
         try self.server.listen();
-        self.server.allocator = alloc;
         self.client = .init(alloc);
         errdefer self.client.deinit();
         try self.client.connectInsecure("127.0.0.1", api.getPort(self.server.endpoint.?), true);
@@ -663,7 +660,7 @@ fn expectClientCloses(pair: *support.Pair) !void {
         try failAfter(deadline);
     }
     // It closed because it was told to, not because it refused the server.
-    try testing.expectEqual(@as(?anyerror, null), pair.conn.last_handshake_error);
+    try testing.expectEqual(@as(?anyerror, error.ConnectionClosedByPeer), pair.conn.last_handshake_error);
 }
 
 test "a server that closes during the handshake says so in both kinds of packet" {

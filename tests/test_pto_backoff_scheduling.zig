@@ -442,3 +442,124 @@ test "loss expiry resends only expired control frames and preserves later in-fli
     try std.testing.expect(conn.ctrl_retx.get(3).?.max_data);
     try std.testing.expect(!conn.ctrl_retx.get(3).?.max_streams_bidi);
 }
+
+/// A client connection with an ack-eliciting packet in flight in each of the
+/// Initial and Handshake spaces, and no timer.
+fn seedHandshakeFlights(ep: *api.QuicEndpoint) !*conn_mod.Connection {
+    const conn = try ep.connectClient("127.0.0.1:4433");
+    conn.address_validated = true;
+    conn.hs_tx_keys = .{ .key = @splat(1), .iv = @splat(2), .hp = @splat(3) };
+    const now_ns: u64 = @as(u64, @intCast(try nowMs())) * std.time.ns_per_ms;
+    for ([_]Space{ .Initial, .Handshake }) |space| try conn.rec.onPacketSent(space, 0, 1200, true, now_ns);
+    conn.markPtoDirty();
+    return conn;
+}
+
+test "handshake timers wait for the mutex of the receive path" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const config = api.QuicConfig{ .alpn = &.{"h3"} };
+    var ep = try api.QuicEndpoint.init(std.testing.allocator, "127.0.0.1:0", &config);
+    defer ep.deinit();
+    const conn = try seedHandshakeFlights(&ep);
+    {
+        conn.endpoint_rx_serial_mu.lockUncancelable(io);
+        defer conn.endpoint_rx_serial_mu.unlock(io);
+        for (0..2) |_| {
+            _ = try ep.pollWithStats(0);
+            try std.testing.expect(!conn.pto_initial_active and !conn.pto_handshake_active);
+            try std.testing.expectEqual(@as(usize, 0), ep.timers.items.len);
+            try std.testing.expect(conn.pto_dirty.load(.acquire));
+        }
+    }
+    _ = try ep.pollWithStats(0);
+    try std.testing.expect(conn.pto_initial_active and conn.pto_handshake_active);
+    try std.testing.expectEqual(@as(usize, 2), ep.timers.items.len);
+    try std.testing.expect(!conn.pto_dirty.load(.acquire));
+}
+
+test "a handshake timer that expires while the receive path is busy is armed again" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const config = api.QuicConfig{ .alpn = &.{"h3"} };
+    var ep = try api.QuicEndpoint.init(std.testing.allocator, "127.0.0.1:0", &config);
+    defer ep.deinit();
+    const conn = try seedHandshakeFlights(&ep);
+    _ = try ep.pollWithStats(0);
+    const before = [_]u64{ conn.pto_initial_id, conn.pto_handshake_id };
+    try std.testing.expect(before[0] != 0 and before[1] != 0);
+    {
+        conn.endpoint_rx_serial_mu.lockUncancelable(io);
+        defer conn.endpoint_rx_serial_mu.unlock(io);
+        ep.forceExpireAllTimers();
+        // These fields belong to whoever holds the mutex.
+        try std.testing.expect(conn.pto_initial_active and conn.pto_handshake_active);
+        try std.testing.expectEqual(before, [_]u64{ conn.pto_initial_id, conn.pto_handshake_id });
+    }
+    try std.testing.expectEqual(@as(u32, 0), conn.rec.pto_count);
+    _ = try ep.pollWithStats(0);
+    try std.testing.expect(conn.pto_initial_active and conn.pto_handshake_active);
+    try std.testing.expect(conn.pto_initial_id != before[0] and conn.pto_handshake_id != before[1]);
+    try std.testing.expectEqual(@as(usize, 2), ep.timers.items.len);
+}
+
+test "after the handshake the timers do not wait for the receive path" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const config = api.QuicConfig{ .alpn = &.{"h3"} };
+    var ep = try api.QuicEndpoint.init(std.testing.allocator, "127.0.0.1:0", &config);
+    defer ep.deinit();
+    const conn = try seedHandshakeFlights(&ep);
+    conn.initial_keys_dropped = true;
+    conn.discardSpaceRecovery(.Initial);
+    conn.hs_tx_keys = null;
+    conn.discardSpaceRecovery(.Handshake);
+    const now_ns: u64 = @as(u64, @intCast(try nowMs())) * std.time.ns_per_ms;
+    try conn.rec.onPacketSent(.Application, 0, 1200, true, now_ns);
+    conn.markPtoDirty();
+
+    conn.endpoint_rx_serial_mu.lockUncancelable(io);
+    defer conn.endpoint_rx_serial_mu.unlock(io);
+    _ = try ep.pollWithStats(0);
+    try std.testing.expect(conn.pto_app_active);
+    try std.testing.expectEqual(@as(usize, 1), ep.timers.items.len);
+    try std.testing.expect(!conn.pto_dirty.load(.acquire));
+}
+
+test "a poll does not sleep while a connection waits for its timers" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const config = api.QuicConfig{ .alpn = &.{"h3"} };
+    var ep = try api.QuicEndpoint.init(std.testing.allocator, "127.0.0.1:0", &config);
+    defer ep.deinit();
+    const conn = try seedHandshakeFlights(&ep);
+    {
+        // As an application thread that sends the first packet.
+        conn.endpoint_rx_serial_mu.lockUncancelable(io);
+        defer conn.endpoint_rx_serial_mu.unlock(io);
+        _ = try ep.pollWithStats(0);
+        // Not a busy loop either while the mutex is held.
+        ShortWait.install(&ep);
+        _ = try ep.pollWithStats(60_000);
+        try std.testing.expect(ShortWait.last_ms > 0 and ShortWait.last_ms <= 10);
+    }
+    _ = try ep.pollWithStats(60_000);
+    try std.testing.expect(ShortWait.last_ms > 0 and ShortWait.last_ms <= 10);
+    try std.testing.expect(conn.pto_initial_active and conn.pto_handshake_active);
+}
+
+/// Records how long a poll wants to wait, and does not wait.
+const ShortWait = struct {
+    var last_ms: i32 = 0;
+
+    fn install(ep: *api.QuicEndpoint) void {
+        // A sweep that is due soon would shorten the wait as well.
+        ep.sweep_needed.store(false, .release);
+        ep.last_sweep_ns.store(std.math.maxInt(i64), .release);
+        ep.transport.pollFn = poll;
+    }
+
+    fn poll(_: *anyopaque, timeout_ms: i32) anyerror!void {
+        last_ms = timeout_ms;
+    }
+};

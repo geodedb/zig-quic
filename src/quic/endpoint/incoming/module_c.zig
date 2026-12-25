@@ -18,6 +18,7 @@ const decryptShortHeaderWithKeyRotation = incoming_b.decryptShortHeaderWithKeyRo
 const promoteToNextKeys = incoming_b.promoteToNextKeys;
 const processFrames = incoming_b2.processFrames;
 const generateAndSendAck = incoming_b2.generateAndSendAck;
+const sendPathResponse = incoming_b2.sendPathResponse;
 const FrameProcessResult = incoming_b2.FrameProcessResult;
 const AckContext = incoming_b2.AckContext;
 
@@ -78,6 +79,7 @@ inline fn elapsedTimingNsSince(start_ns: i128) u64 {
     return @intCast(end_ns - start_ns);
 }
 
+/// For tests only: it holds no reference to the connection.
 pub fn processShortHeader(
     ctx: *RxContext,
     peer: conn_mod.SockAddr,
@@ -85,6 +87,7 @@ pub fn processShortHeader(
     ecn_bits: ?u8,
     send_fn: SendFn,
 ) void {
+    if (!@import("builtin").is_test) @compileError("tests only: use processShortHeaderResolved with a reference");
     const lookup_result = lookup.findConnectionByDcid(
         ctx.conns,
         peer,
@@ -113,6 +116,23 @@ fn shortHeaderPayloadCanProcessWithoutRxSerial(payload: []const u8) bool {
     }
 
     return true;
+}
+
+/// Whether a packet has a frame that is not a probing one. PATH_CHALLENGE,
+/// PATH_RESPONSE, NEW_CONNECTION_ID and PADDING only probe a path; any other
+/// frame means that the peer now uses it (RFC 9000 §9.1, §9.2).
+fn hasNonProbingFrame(payload: []const u8) bool {
+    var idx: usize = 0;
+    while (idx < payload.len) {
+        const decoded = frame.decodeOne(payload[idx..]) catch return false;
+        switch (decoded.f) {
+            .padding, .path_challenge, .path_response, .new_connection_id => {},
+            else => return true,
+        }
+        if (decoded.n == 0) return false;
+        idx += decoded.n;
+    }
+    return false;
 }
 
 // CANARY: REQ=REQ-QUIC-HC-049; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ShortHeaderLookupReuse; STATUS=TESTED; TEST=test_quic_short_header_reuses_endpoint_lookup; OWNER=transport; UPDATED=2026-05-26
@@ -188,17 +208,27 @@ pub fn processShortHeaderResolved(
     }
 
     // =============================================================================
-    // STEP 2: ECN and Anti-Amplification Tracking (RFC 3168, RFC 9000 §8.1)
+    // STEP 2: Address check (RFC 9000 §9)
     // =============================================================================
 
-    // Process ECN bits if provided (RFC 3168)
-    if (ecn_bits) |e| conn.onEcnMark(.Application, e);
-
-    // Anti-amplification RX crediting is deferred until AFTER the packet's AEAD
-    // tag is verified (RFC 9000 §8.1: only bytes in successfully processed
-    // packets count toward the unvalidated-address budget). Crediting here,
-    // before decryption, would let an off-path spoofer inflate the 3x send
-    // allowance with unauthenticated datagrams. See the post-decrypt site below.
+    // The address changes only under endpoint_rx_serial_mu, so this holds
+    // until the packet is processed, however the connection was found. The
+    // new address, ECN marks, the anti-amplification credit and the time of
+    // the last packet count only after the AEAD tag is verified below: until
+    // then the datagram can come from anyone.
+    const from_new_address = !conn_mod.SockAddr.eq(&conn.peer, &peer);
+    // A client MUST discard packets from an unknown server address (§9), and
+    // an endpoint that forbids active migration does not follow its peer.
+    if (from_new_address and (conn.role == .Client or conn.disable_active_migration_advertised)) {
+        logger.debugPrint("path: dropped packet from a new address (dcid_len={d})\n", .{lookup_result.dcid_len});
+        if (shortHeaderDiagnosticsEnabled()) {
+            std.debug.print(
+                "short-header diag drop=new_address peer_port={d} bytes={d} dcid_len={d}\n",
+                .{ peerPort(peer), bytes.len, lookup_result.dcid_len },
+            );
+        }
+        return;
+    }
 
     // Test-only debug: log short-header match and ECN bits/keys state
     if (ctx.test_capture_enabled) {
@@ -294,22 +324,18 @@ pub fn processShortHeaderResolved(
                 },
             );
         }
-        if (err == error.StatelessReset) {
+        // A reset token belongs to the peer's address (RFC 9000 §10.3.1).
+        if (err == error.StatelessReset and !from_new_address) {
             if (ctx.test_capture_enabled) {
                 logger.debugPrint("stateless-reset: closing connection\n", .{});
             }
-            conn.markClosed();
+            conn.markClosedBecause(.closed_by_peer);
         }
         return;
     };
     if (ctx.short_header_timing) |timing| {
         timing.decrypt_ns += elapsedTimingNsSince(decrypt_start_ns);
     }
-
-    // Anti-amplification: the packet authenticated above, so credit its bytes
-    // to the unvalidated-address RX budget now (RFC 9000 §8.1). This mirrors the
-    // Initial-packet path, which also credits only after a successful decrypt.
-    conn.addRxUnvalidated(bytes.len);
 
     const dec_res = decrypt_result.decoded;
     const used_next = decrypt_result.used_next;
@@ -413,20 +439,34 @@ pub fn processShortHeaderResolved(
     // dec_res.packet_number is already expanded by decryptShortHeaderWithKeyRotation
     const pn_full: u64 = dec_res.packet_number;
 
-    // PHASE 42 PART 20: Capture PN state BEFORE tracking for duplicate/gap detection
+    // PHASE 42 PART 20: Capture PN state BEFORE tracking for reorder/gap detection
     const prev_largest_pn = conn.pn_app.max;
     const had_any_before = conn.pn_app.have_any;
 
+    // Anyone can send a copy of an authentic packet: a duplicate is discarded,
+    // as is a packet too old to tell (RFC 9000 §12.3). It gets no ACK either.
+    // Each packet is acknowledged at least once (§13.2.1); if that ACK is
+    // lost, the peer sends the data again under a new number.
+    if (!conn.isNewPnApp(pn_full)) {
+        conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        logger.debugPrint("1-RTT duplicate discarded: pn={}, prev_largest={}\n", .{ pn_full, prev_largest_pn });
+        return;
+    }
+    // Credit its bytes to the unvalidated-address RX budget (RFC 9000 §8.1),
+    // as the Initial-packet path does after a successful decrypt. A packet
+    // from another address counts for that one, if it moves there.
+    if (!from_new_address) conn.addRxUnvalidated(bytes.len);
+    if (ecn_bits) |e| conn.onEcnMark(.Application, e);
     conn.trackRecvPnApp(pn_full);
 
     // PHASE 42 PART 20: Comprehensive packet number tracking debug logging
-    // This helps identify duplicate PNs (AEAD failures) and packet loss (gaps)
-    const is_duplicate = (pn_full <= prev_largest_pn and had_any_before);
+    // This helps identify reordering and packet loss (gaps)
+    const is_reordered = (pn_full <= prev_largest_pn and had_any_before);
     const has_gap = (pn_full > prev_largest_pn + 1 and had_any_before);
     const gap_size: i64 = if (has_gap) @as(i64, @intCast(pn_full)) - @as(i64, @intCast(prev_largest_pn)) - 1 else 0;
 
-    if (is_duplicate) {
-        logger.debugPrint("[P42-20-PN-DUP] ⚠️  DUPLICATE PN! pn={}, prev_largest={}, gap_from_largest={}\n", .{
+    if (is_reordered) {
+        logger.debugPrint("[P42-20-PN-REORDER] pn={}, prev_largest={}, gap_from_largest={}\n", .{
             pn_full,
             prev_largest_pn,
             @as(i64, @intCast(prev_largest_pn)) - @as(i64, @intCast(pn_full)),
@@ -461,6 +501,15 @@ pub fn processShortHeaderResolved(
     // calls pushStreamFrame() which acquires conn.mu (non-recursive mutex).
     conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
 
+    // RFC 9000 §9.3: only the non-probing packet with the highest packet
+    // number moves the connection. The callback
+    // takes Endpoint.mu, which comes before Connection.mu.
+    if (from_new_address and (!had_any_before or pn_full > prev_largest_pn) and hasNonProbingFrame(dec_res.payload)) {
+        if (ctx.peer_moved_fn) |move| {
+            if (ctx.endpoint_ctx) |ep| move(ep, conn, peer, bytes[1..][0..observed_dcid_len], bytes.len);
+        }
+    }
+
     // STREAM and ACK handlers already take the connection mutex around their
     // shared state. Releasing the endpoint RX serializer here lets poll workers
     // deliver application stream data for the same connection without queuing
@@ -493,6 +542,13 @@ pub fn processShortHeaderResolved(
     };
     if (ctx.short_header_timing) |timing| {
         timing.frame_process_ns += elapsedTimingNsSince(frame_start_ns);
+    }
+
+    // PATH_RESPONSE keeps endpoint_rx_serial_mu held (see above).
+    if (frame_result.path_validated) {
+        if (ctx.path_validated_fn) |validated| {
+            if (ctx.endpoint_ctx) |ep| validated(ep, conn);
+        }
     }
 
     if (ctx.test_capture_enabled) {
@@ -568,12 +624,19 @@ pub fn processShortHeaderResolved(
 
     // Handle CONNECTION_CLOSE frame (RFC 9000 §10.2)
     if (frame_result.saw_close) {
-        conn.markClosed();
+        // Our own close, for a frame that was refused, has its reason already.
+        conn.markClosedBecause(.closed_by_peer);
 
         if (ctx.test_capture_enabled) {
             logger.debugPrint("❌ CONNECTION_CLOSE received, closing connection\n", .{});
         }
         return; // Stop processing further
+    }
+
+    if (frame_result.path_challenge) |data| {
+        sendPathResponse(conn, peer, data, bytes.len, send_fn) catch |err| {
+            logger.warn("PATH_RESPONSE send failed: {s}", .{@errorName(err)});
+        };
     }
 
     // =============================================================================
@@ -618,7 +681,8 @@ pub fn processShortHeaderResolved(
         var ack_ctx = AckContext{
             .allocator = ctx.allocator,
             .conn = conn,
-            .peer = peer,
+            // Not the packet's address, which the connection may not use.
+            .peer = conn.peer,
             .send_fn = send_fn,
             .cfg = ctx.cfg,
             .test_capture_enabled = ctx.test_capture_enabled,

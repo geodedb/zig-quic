@@ -213,6 +213,7 @@ pub const H3Server = struct {
                 // A stream is reported again whenever data arrived.
                 const id = api.acceptStream(self.conn) catch |err| switch (err) {
                     error.WouldBlock => return moved,
+                    error.ConnectionClosed => return err,
                 };
                 const entry = try self.streams.getOrPut(self.server.allocator, id);
                 if (entry.found_existing) continue;
@@ -241,6 +242,7 @@ pub const H3Server = struct {
                 if (s.recv_done) return turn > 0;
                 const n = api.readStream(self.conn, s.id, &buf) catch |err| switch (err) {
                     error.WouldBlock => return turn > 0,
+                    error.ConnectionClosed => return err,
                     // The connection has dropped the stream.
                     error.InvalidStream => 0,
                 };
@@ -463,6 +465,10 @@ pub const H3Server = struct {
     /// connection, the protocol error of the client. A failure of one request
     /// does not affect the others.
     pub fn serveConnection(self: *H3Server, ep: *api.QuicEndpoint, conn: *api.QuicConnection) !void {
+        self.serveUntilError(ep, conn) catch |err| if (err != error.ConnectionClosed) return err;
+    }
+
+    fn serveUntilError(self: *H3Server, ep: *api.QuicEndpoint, conn: *api.QuicConnection) !void {
         var own = OwnStreams{};
         try own.advance(conn);
         api.flush(ep, 5);

@@ -88,7 +88,27 @@ test "RFC 9000 §4 - StreamRx insert multiple segments" {
     try rx.insert(&test_allocator, 5, "Second");
     try rx.insert(&test_allocator, 11, "Third");
 
+    // A run of contiguous data is one segment, however many frames carried it
+    // (SONNY-6649).
+    try testing.expectEqual(@as(usize, 1), rx.bufs.items.len);
+    try testing.expectEqual(@as(u64, 0), rx.bufs.items[0].off);
+    try testing.expectEqualStrings("FirstSecondThird", rx.bufs.items[0].data);
+    try testing.expectEqual(@as(u64, 16), rx.buffered_bytes);
+}
+
+test "RFC 9000 §4 - StreamRx keeps segments with holes between them apart" {
+    var rx = stream.StreamRx.init();
+    defer rx.deinit(&test_allocator);
+
+    rx.insert(&test_allocator, 20, "Third");
+    rx.insert(&test_allocator, 0, "First");
+    rx.insert(&test_allocator, 10, "Second");
+
     try testing.expectEqual(@as(usize, 3), rx.bufs.items.len);
+    for ([_]u64{ 0, 10, 20 }, [_][]const u8{ "First", "Second", "Third" }, rx.bufs.items) |off, data, seg| {
+        try testing.expectEqual(off, seg.off);
+        try testing.expectEqualStrings(data, seg.data);
+    }
 }
 
 test "RFC 9000 §4 - StreamRx insert out-of-order" {
@@ -97,11 +117,20 @@ test "RFC 9000 §4 - StreamRx insert out-of-order" {
     rx.bufs = std.ArrayList(stream.Segment).empty;
     defer rx.deinit(&test_allocator);
 
-    try rx.insert(&test_allocator, 10, "Third");
+    try rx.insert(&test_allocator, 11, "Third");
     try rx.insert(&test_allocator, 0, "First");
     try rx.insert(&test_allocator, 5, "Second");
 
-    try testing.expectEqual(@as(usize, 3), rx.bufs.items.len);
+    // Data is appended to the segment it follows (SONNY-6649). A segment that
+    // was there first stays its own: "Second" ends where "Third" begins.
+    try testing.expectEqual(@as(usize, 2), rx.bufs.items.len);
+    try testing.expectEqual(@as(u64, 0), rx.bufs.items[0].off);
+    try testing.expectEqualStrings("FirstSecond", rx.bufs.items[0].data);
+    try testing.expectEqual(@as(u64, 11), rx.bufs.items[1].off);
+    try testing.expectEqualStrings("Third", rx.bufs.items[1].data);
+
+    rx.tryDrain(&test_allocator);
+    try testing.expectEqualStrings("FirstSecondThird", rx.inbox.items);
 }
 
 // =============================================================================

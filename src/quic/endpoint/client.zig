@@ -24,6 +24,7 @@ const conn_mod = @import("quic_conn");
 const packet = @import("quic_packet");
 const frame = @import("quic_frame");
 const ks = @import("quic_tls");
+const tls13 = @import("quic_tls13");
 const types = @import("types");
 const handshake_integration = @import("handshake_integration");
 
@@ -178,7 +179,6 @@ pub fn createClientConnection(
 
     // Initialize TLS Context for modular TLS 1.3 (Phase 21.2)
     // Client doesn't need certificates (server auth only)
-    const tls13 = @import("quic_tls13");
     var ctx_value: ?tls13.Context = handshake_integration.createTlsContext(
         allocator.*,
         .Client,
@@ -274,13 +274,7 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
 
     logger.debugPrint("[Client TX] Initial keys derived\n", .{});
 
-    // #163: stack buffer for frame assembly; no heap churn per send.
-    // 2048 covers CRYPTO chunk + PADDING to the RFC 9000 §14.1 1200 B floor.
-    var frame_buf: [2048]u8 = undefined;
-    var fbs = @import("compat").fixedBufWriter(&frame_buf);
-    const fw = fbs.writer();
-
-    // Build CRYPTO frame carrying ClientHello
+    // Build CRYPTO frames carrying ClientHello
     // Note: Transport parameters must be set up by caller before calling sendInitialProbe
 
     const tls_ctx = c.tls_context orelse {
@@ -297,10 +291,9 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
             try tls_ctx.setTransportParameters(tp_bytes);
         }
 
-        // Start client handshake (generates ClientHello).
-        tls_ctx.startClientHandshake() catch |err| {
-            logger.debugPrint("sendInitialProbe: Context startClientHandshake error: {}\n", .{err});
-        };
+        // Start client handshake (generates ClientHello). No effect once it
+        // has started; an error is final, so a later probe cannot succeed.
+        try tls_ctx.startClientHandshake();
 
         // Poll for the generated ClientHello.
         break :blk c.pollTlsCrypto(ctx.allocator.*, .Initial) catch |err| err_blk: {
@@ -309,65 +302,39 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
         };
     };
 
-    var crypto_range: struct { offset: u64 = 0, len: usize = 0 } = .{};
-    if (crypto_data) |data| {
-        defer ctx.allocator.free(data);
-        const base_off = c.crypto_tx_off_initial;
-        _ = (frame.Frame{ .crypto = .{ .offset = base_off, .data = data } }).write(fw) catch 0;
-        if (c.crypto_retx_initial) |prev| {
-            ctx.allocator.free(prev);
-            c.crypto_retx_initial = null;
-        }
-        c.crypto_retx_initial = ctx.allocator.dupe(u8, data) catch null;
-        c.crypto_retx_initial_off = base_off;
-        c.crypto_tx_off_initial += @intCast(data.len);
-        crypto_range = .{ .offset = base_off, .len = data.len };
-    } else {
-        fw.writeByte(@intFromEnum(frame.FrameType.PING)) catch |err| {
-            logger.err("Initial PING frame append failed: {s}", .{@errorName(err)});
+    const data = crypto_data orelse {
+        var ping: [1]u8 = .{@intFromEnum(frame.FrameType.PING)};
+        _ = try sendInitialFrames(ctx, &ping, tx_keys);
+        return;
+    };
+    // Kept before it is sent: a probe timeout sends what is missing.
+    c.adoptFlight(.Initial, data);
+    var from: u64 = 0;
+    var sent_any = false;
+    while (c.unsentCrypto(.Initial, from, c.maxCryptoChunk(.Initial))) |unsent| {
+        from = unsent.offset + unsent.data.len;
+        // #163: stack buffer for frame assembly; no heap churn per send.
+        var frame_buf: [conn_mod.handshake_datagram_size]u8 = undefined;
+        var fbs = @import("compat").fixedBufWriter(&frame_buf);
+        _ = try (frame.Frame{ .crypto = .{ .offset = unsent.offset, .data = unsent.data } }).write(fbs.writer());
+        const pn = sendInitialFrames(ctx, fbs.getWritten(), tx_keys) catch |err| {
+            if (!sent_any) return err;
+            // The server has a part of the ClientHello. The rest counts as
+            // lost, and the next probe timeout sends it.
+            logger.warn("ClientHello sent in part: {s}", .{@errorName(err)});
+            return;
         };
+        c.noteCryptoSent(.Initial, pn, unsent.offset, unsent.data.len);
+        sent_any = true;
     }
+}
 
-    // Use any stored Retry token if present
-    const token_slice: []const u8 = c.initial_token.items;
-
-    // RFC 9000 §14.1: Client MUST expand Initial packets to at least 1200 bytes
-    // Calculate header overhead to determine required padding
-    const dcid_len = c.peer_initial_dcid.len;
-    const scid_len = c.our_scid.len;
-    const pn_len: usize = 2; // Using 2-byte PN
-
-    // Header: first(1) + version(4) + dcid_len(1) + dcid + scid_len(1) + scid
-    const base_header: usize = 1 + 4 + 1 + dcid_len + 1 + scid_len;
-
-    // Token: varint length + token bytes
-    // For tokens < 64 bytes, varint is 1 byte. For < 16384, it's 2 bytes.
-    const token_varint_len: usize = if (token_slice.len == 0) 1 else if (token_slice.len < 64) 1 else 2;
-    const token_overhead = token_varint_len + token_slice.len;
-
-    // Ciphertext overhead: AEAD tag
-    const aead_tag_len: usize = 16;
-
-    // Length varint: for ~1200 byte packets, this is typically 2 bytes (values < 16384)
-    const length_varint_len: usize = 2;
-
-    // Total overhead = header + token + length varint + PN + AEAD tag
-    const overhead = base_header + token_overhead + length_varint_len + pn_len + aead_tag_len;
-
-    // Minimum packet size per RFC 9000 §14.1
-    const min_packet_size: usize = 1200;
-
-    // Calculate required plaintext size
-    const min_plaintext_size = if (overhead < min_packet_size) min_packet_size - overhead else 0;
-
-    // Add PADDING frames to reach minimum size. RFC 9000 §14.1 requires
-    // client Initial datagrams to be >= 1200 bytes.
-    if (fbs.pos < min_plaintext_size) {
-        fw.writeByteNTimes(@intFromEnum(frame.FrameType.PADDING), min_plaintext_size - fbs.pos) catch |err| {
-            logger.err("Initial PADDING append failed: {s}", .{@errorName(err)});
-        };
-    }
-
+/// Send `frames` in an Initial packet, padded so that its datagram has exactly
+/// 1200 bytes (RFC 9000 §14.1). Returns the packet number.
+fn sendInitialFrames(ctx: *ClientContext, frames: []const u8, tx_keys: packet.InitialKeys) !u64 {
+    const c = ctx.conn;
+    var payload: [conn_mod.handshake_datagram_size]u8 = @splat(@intFromEnum(frame.FrameType.PADDING));
+    @memcpy(payload[0..frames.len], frames);
     const pkt = try packet.encodeInitialProtected(
         ctx.allocator.*,
         c.version,
@@ -375,30 +342,59 @@ pub fn sendInitialProbe(ctx: *ClientContext) !void {
         // After a Retry, peer_initial_dcid is updated to the SCID from the Retry per RFC 9000 §17.2.5.
         c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len],
         c.our_scid.bytes[0..c.our_scid.len],
-        token_slice,
+        c.initial_token.items, // of a Retry, if there was one
         @as(u32, @truncate(c.pn_initial_tx)),
         2,
-        fbs.getWritten(),
+        payload[0..@max(frames.len, conn_mod.handshake_datagram_size -| c.packetOverhead(.Initial))],
         tx_keys,
     );
-
-    logger.debugPrint("client: built Initial pn={} dcid=\n", .{c.pn_initial_tx});
-    for (c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len]) |b| {
-        logger.debugPrint("{X:0>2}\n", .{b});
-    }
-    logger.debugPrint(" scid=\n", .{});
-    for (c.our_scid.bytes[0..c.our_scid.len]) |b| {
-        logger.debugPrint("{X:0>2}\n", .{b});
-    }
-    logger.debugPrint(" payload_len={}\n", .{fbs.pos});
-
     defer ctx.allocator.free(pkt);
     // After a failed send the number is skipped (RFC 9000 §12.3 permits it).
     const pn = c.pn_initial_tx;
     c.pn_initial_tx +%= 1;
-    const sent = try ctx.send_fn(ctx.sender_ctx, ctx.peer, pkt);
-    c.noteCryptoSent(.Initial, pn, crypto_range.offset, crypto_range.len);
+    const sent = try c.sendThrough(ctx.sender_ctx, ctx.send_fn, ctx.peer, pkt);
     c.onPacketSent(.Initial, pn, sent, true);
+    return pn;
+}
+
+/// What a Retry replaces in a connection (RFC 9000 §17.2.5.3).
+pub const RetryRestart = struct {
+    tls: tls13.Context,
+    client_hello: []u8,
+    token: std.ArrayList(u8),
+};
+
+/// Build a TLS context with its ClientHello, and copy the token. The
+/// connection does not change, so its handshake can continue after an error.
+/// The caller holds the connection's endpoint_rx_serial_mu.
+pub fn prepareRetry(allocator: std.mem.Allocator, c: *conn_mod.Connection, cfg: anytype, token: []const u8) !RetryRestart {
+    if (c.tls_context == null) return error.NoTlsContext;
+    var token_copy: std.ArrayList(u8) = .empty;
+    errdefer token_copy.deinit(allocator);
+    try token_copy.appendSlice(allocator, token);
+
+    var fresh = try handshake_integration.createTlsContext(
+        allocator,
+        .Client,
+        cfg.alpn,
+        &.{}, // set below: the context keeps its own copy
+        null,
+        null,
+        cfg.allow_insecure,
+        false,
+        cfg.inline_client_cert_der,
+        cfg.inline_client_priv_key,
+        cfg.inline_ca_chain_der, // GAP-0838: CA trust anchors
+    );
+    errdefer fresh.deinit();
+    if (c.server_name) |name| fresh.config.server_name = name;
+    if (c.local_transport_params_raw) |params| try fresh.setTransportParameters(params);
+    handshake_integration.setCurrentConnection(c);
+    defer handshake_integration.clearCurrentConnection();
+    try fresh.startClientHandshake();
+    // Before the copy of `fresh`, because it empties a buffer in there.
+    const client_hello = try fresh.pollCrypto(allocator, .Initial);
+    return .{ .tls = fresh, .client_hello = client_hello, .token = token_copy };
 }
 
 /// Helper function to hash bytes (for connection lookup).

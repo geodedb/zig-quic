@@ -281,6 +281,49 @@ pub fn expectHandshakeClose(ep: *endpoint_mod.Endpoint, conn: *Connection, code:
     try testing.expect(found);
 }
 
+/// Length of the Handshake packet at the start of `bytes`
+/// (RFC 9000 §17.2.4).
+pub fn handshakePacketLen(bytes: []const u8) !usize {
+    var r: std.Io.Reader = .fixed(bytes);
+    r.toss(5); // first byte and version
+    r.toss(try r.takeByte()); // destination connection ID
+    r.toss(try r.takeByte()); // source connection ID
+    const len = try SendFault.takeVarint(&r);
+    return r.seek + @as(usize, @intCast(len));
+}
+
+pub const OpenedHandshake = struct { packet_number: u64, payload: []u8 };
+
+/// Remove the protection of one Handshake packet (RFC 9001 §5.3, §5.4). The
+/// caller owns the payload. Packet numbers must fit the encoded length.
+pub fn openHandshakePacket(bytes: []const u8, keys: packet.InitialKeys) !OpenedHandshake {
+    var r: std.Io.Reader = .fixed(bytes);
+    r.toss(5);
+    r.toss(try r.takeByte());
+    r.toss(try r.takeByte());
+    _ = try SendFault.takeVarint(&r);
+    const pn_at = r.seek;
+    const copy = try testing.allocator.dupe(u8, bytes);
+    defer testing.allocator.free(copy);
+    var mask: [16]u8 = undefined;
+    std.crypto.core.aes.Aes128.initEnc(keys.hp).encrypt(&mask, bytes[pn_at + 4 ..][0..16]);
+    copy[0] ^= mask[0] & 0x0f;
+    const pn_len: usize = (copy[0] & 3) + 1;
+    var pn: u64 = 0;
+    for (copy[pn_at..][0..pn_len], mask[1..][0..pn_len]) |*byte, m| {
+        byte.* ^= m;
+        pn = pn << 8 | byte.*;
+    }
+    const Aead = std.crypto.aead.aes_gcm.Aes128Gcm;
+    var nonce = keys.iv;
+    for (0..8) |i| nonce[4 + i] ^= @truncate(pn >> @intCast(56 - 8 * i));
+    const sealed = copy[pn_at + pn_len ..];
+    const payload = try testing.allocator.alloc(u8, sealed.len - Aead.tag_length);
+    errdefer testing.allocator.free(payload);
+    try Aead.decrypt(payload, sealed[0..payload.len], sealed[payload.len..][0..Aead.tag_length].*, copy[0 .. pn_at + pn_len], nonce, keys.key);
+    return .{ .packet_number = pn, .payload = payload };
+}
+
 /// Append a CRYPTO frame.
 pub fn appendCrypto(out: *std.ArrayList(u8), offset: u64, data: []const u8) !void {
     var header: [32]u8 = undefined;

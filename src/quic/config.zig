@@ -76,17 +76,56 @@ pub const QuicConfig = struct {
     // opt into a larger initial application window to avoid response fan-out
     // stalls. Values below 2 are clamped by Recovery.
     initial_congestion_window_packets: u16 = 10,
-    // Transport idle timeout (RFC 9000 §10.1) and UDP payload limit (RFC 9000 §14.1)
+    /// Idle timeout that this endpoint advertises and enforces (RFC 9000
+    /// §10.1); 0 advertises none. The smaller non-zero value of both peers
+    /// applies, but at least three PTOs (30 s at most). A connection without a
+    /// packet from the peer for that long closes silently. To keep a quiet
+    /// connection, raise this on both sides or set `keep_alive_interval_ms` on
+    /// one.
     max_idle_timeout_ms: u32 = 30000,
+    /// Send a PING when an established connection was quiet for this long
+    /// (RFC 9000 §10.1.2), at most half of the idle timeout. 0 = never. Only
+    /// a peer that answers is kept: without an answer no further PING follows
+    /// and the idle timeout ends the connection. Resolution: one second.
+    keep_alive_interval_ms: u32 = 0,
+    /// Close a connection whose handshake is not complete after this time.
+    /// 0 = no limit: then only the idle timeout ends a handshake, and each
+    /// packet of the peer extends that one. It also ends a server's handshake
+    /// whose client sent CONNECTION_CLOSE in an Initial packet: a server ignores
+    /// that, because anyone who sees the first packet can forge it.
+    ///
+    /// The probes of a lost flight go out after about 1, 3, 7 and 15 s, so 30 s
+    /// covers four losses in a row, and a busy host. The time does not bound the
+    /// memory that unfinished handshakes hold. Caps on their number do:
+    /// `max_half_open_connections` for all of them, and for clients whose
+    /// address is not validated a lower one, above which a server answers with
+    /// a Retry (`max_unvalidated_connections` in endpoint/incoming.zig).
+    handshake_timeout_ms: u32 = 30000,
+    /// Server: how many connections may be in the handshake at once. Further
+    /// Initial packets are dropped, and the client sends them again.
+    /// Established connections do not count. 0 = only `max_connections`.
+    /// 1024 half-open connections hold some 100 MB with their TLS state.
+    max_half_open_connections: usize = 1024,
+    // UDP payload limit (RFC 9000 §14.1)
     max_udp_payload: u16 = 1350,
-    // TLS certificate chain/key (server) and trust anchors (client) (RFC 9001 §4.4)
+    // Paths of TLS files. The endpoint does NOT read these files; use the
+    // inline_* fields below. `cert_path` has one effect: when it is set,
+    // Endpoint.init gives the endpoint the server role. QuicTransport loads
+    // the files at its own cert_path and key_path into the inline fields.
     cert_path: ?[]const u8 = null,
     key_path: ?[]const u8 = null,
+    /// The endpoint does not load this file; QuicTransport and
+    /// QuicClient.connectEx do. Whoever sets it here also has to load the CAs
+    /// into `inline_ca_chain_der` (client) or `inline_client_ca_der` (server),
+    /// else the endpoint fails with error.CaPathNotLoaded. A server also needs
+    /// `require_client_cert`, else error.CaPathWithoutRequireClientCert.
     ca_path: ?[]const u8 = null,
     /// Controls TLS certificate validation only. When true, self-signed and
     /// expired certificates are accepted. Does NOT affect Retry integrity
     /// verification, connection ID matching, or amplification protection.
     /// For development and testing only — never enable in production.
+    /// Refused with error.InsecureTestingNotEnabled unless the build sets
+    /// `-Dtls-insecure-testing=true`.
     /// (RFC 9001 §4.4)
     allow_insecure: bool = false,
     // AEAD usage limit overrides (tests/dev). RFC 9001 §6.6 supplies defaults.
@@ -100,11 +139,13 @@ pub const QuicConfig = struct {
     // opt in. When > 0, the endpoint poll loop reaps any connection that has
     // received no packet for this long (RFC 9000 §10.1/§10.2 idle close, applied
     // RX-only so a peer we keep blindly sending to is still reaped) and closes
-    // same-peer stale connections when a fresh server handshake completes. This
+    // older same-peer connections when a fresh server handshake completes. This
     // recovers a churned/rescheduled peer (e.g. a k8s pod that moved to a new IP
     // or whose old pod vanished without a CONNECTION_CLOSE) instead of leaving its
     // dead connection in the table forever. Only opt in on endpoints whose peers
     // are never legitimately quiet for the budget (e.g. raft, ~50ms heartbeats).
+    // Unlike `max_idle_timeout_ms` it is not advertised, so a quiet peer that is
+    // alive cannot know about it, and the peer gets a CONNECTION_CLOSE.
     dead_conn_reap_ms: u64 = 0,
     // CANARY: REQ=REQ-QUIC-HC-063; FEATURE="QUIC High-Concurrency Requests"; ASPECT=DeferredServerAccept; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
     // Server-side accept policy. When true, a newly created server connection
@@ -123,16 +164,24 @@ pub const QuicConfig = struct {
     inline_client_priv_key: ?[]const u8 = null,
     // Client trust anchors: DER-encoded CA certificate chain (RFC 9001 §4.4, RFC 5280 §6.1).
     // When set, the client adds these to its trust store AND completes a leaf-only
-    // server chain with them before path validation. Loaded from `ca_path` by the
-    // caller (e.g. geode cluster TLS) so the api-client path actually honors the CA.
+    // server chain with them before path validation. The caller has to load them
+    // (geode's cluster TLS does); the endpoint does not read `ca_path`. null leaves only the
+    // process-wide trust store, which trusts nothing unless the application sets it.
+    // An empty list is refused with error.EmptyTrustAnchors.
+    // Known limit with tls v0.1.32, here and in inline_client_ca_der: of several
+    // CAs with the issuer's name only the first is tried, and the connection is
+    // refused if it is the wrong one. During a CA key change, the CA that issued
+    // the current certificates must come first; with peers from both CAs, no
+    // order works for all of them until tls v0.1.33.
     // Backing memory must outlive every TLS context created from this config.
     inline_ca_chain_der: ?[]const []const u8 = null,
     // mTLS server: DER CA certificates trusted for CLIENT certificates (RFC 8446
     // §4.4.2, RFC 5280 §6.1). Handed to every server connection's TLS context
     // as its trust anchors, so only these CAs are trusted for client
     // certificates and a client chain sent without its CA is completed from
-    // them (SONNY-6457). null keeps the process-global trust store. Backing
-    // memory must outlive every TLS context created from this config.
+    // them (SONNY-6457). null keeps the process-global trust store; an empty
+    // list is refused with error.EmptyTrustAnchors. Backing memory must outlive
+    // every TLS context created from this config.
     inline_client_ca_der: ?[]const []const u8 = null,
     // Exempt localhost (127.0.0.1 / ::1) from anti-amplification and address validation.
     // Default true preserves existing behaviour; set false to enforce strict RFC 9000 §8.1
@@ -143,4 +192,20 @@ pub const QuicConfig = struct {
     // replayed 0-RTT data. Default true for production safety; set false only
     // for testing or when the application layer handles replay protection.
     zero_rtt_anti_replay: bool = true,
+
+    pub const TrustAnchorError = error{ EmptyTrustAnchors, CaPathNotLoaded, CaPathWithoutRequireClientCert };
+
+    /// Refuse settings with which the process-wide trust store would decide
+    /// although the caller named CAs: an empty list, which TLS treats like
+    /// none, and a `ca_path` without the list of this role. Like QuicTransport,
+    /// refuse a server's `ca_path` if clients would not be authenticated.
+    pub fn checkTrustAnchors(self: *const QuicConfig, is_server: bool) TrustAnchorError!void {
+        for ([_]?[]const []const u8{ self.inline_ca_chain_der, self.inline_client_ca_der }) |list| {
+            if (list) |ders| if (ders.len == 0) return error.EmptyTrustAnchors;
+        }
+        if (self.ca_path == null) return;
+        if (is_server and !self.require_client_cert) return error.CaPathWithoutRequireClientCert;
+        const own = if (is_server) self.inline_client_ca_der else self.inline_ca_chain_der;
+        if (own == null) return error.CaPathNotLoaded;
+    }
 };

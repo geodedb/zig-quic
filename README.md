@@ -201,6 +201,7 @@ while (true) {
 var client = transport.QuicClient.init(allocator);
 defer client.deinit();
 
+// Trusts only the CAs in this PEM file
 try client.connectEx("127.0.0.1", 4433, "certs/ca.crt", null, null);
 const stream = try client.openStream(true);
 defer stream.close();
@@ -225,7 +226,7 @@ zig build examples
 
 # Run client (in another terminal)
 ./zig-out/bin/client-transport 127.0.0.1 4433 certs/ca.crt
-# Or, for local testing only:
+# Or, for local testing only (build with -Dtls-insecure-testing=true):
 # ./zig-out/bin/client-transport 127.0.0.1 4433 --insecure
 ```
 
