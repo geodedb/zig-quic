@@ -175,6 +175,38 @@ fn destroy(ep: *Endpoint, c: *Connection) void {
     api.destroy(ep, c);
 }
 
+test "a connection that is closed or destroyed takes its own entries from the table and visits no other" {
+    try support.skipUnsupported();
+    var client = Client{};
+    try client.start();
+    defer client.stop();
+    const table = &client.ep.conns;
+    // An entry whose connection is marked as every one that is being freed. A
+    // pass over the whole table would remove it.
+    var allocator = a;
+    var stranger: Connection = undefined;
+    stranger.init(&allocator, .Client, -1, elsewhere);
+    defer stranger.deinit();
+    stranger.endpoint_destroying.store(true, .release);
+    const foreign = Key{ .peer_hash = 1, .dcid_hash = 1 };
+    try table.put(foreign, &stranger);
+    defer _ = table.remove(foreign);
+
+    destroy(&client.ep, try client.connect(4));
+    try testing.expectEqual(@as(usize, 1), table.count());
+
+    // One entry that the endpoint did not make: only a search finds it.
+    const c = try client.connect(4);
+    const unknown = Key{ .peer_hash = 2, .dcid_hash = 2 };
+    try table.put(unknown, c);
+    c.markClosed();
+    client.ep.forceExpireAllTimers();
+    try testing.expectEqual(@as(usize, 2), table.count());
+    try testing.expect(table.remove(unknown));
+    try testing.expect(table.contains(foreign));
+    destroy(&client.ep, c);
+}
+
 test "without memory for the index, no connection or connection ID is half registered" {
     try support.skipUnsupported();
     var client = Client{};

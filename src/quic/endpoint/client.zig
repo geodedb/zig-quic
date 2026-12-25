@@ -170,6 +170,7 @@ pub fn createClientConnection(
         .peer_hash = peer_hash,
         .dcid_hash = hashBytes(c.our_scid.bytes[0..c.our_scid.len]),
     };
+    c.handshake_dcid_hashes = .{ key_d.dcid_hash, key_s.dcid_hash };
     conns_map.put(key_d, c) catch return error.OutOfMemory;
     conns_map.put(key_s, c) catch {
         _ = conns_map.remove(key_d);

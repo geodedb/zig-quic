@@ -1016,6 +1016,9 @@ pub const Connection = struct {
     path_validation_timer_id: u64 = 0,
     /// True after retries are exhausted without a matching PATH_RESPONSE.
     path_validation_failed: bool = false,
+    /// Hashes of the connection IDs in the map entries that the endpoint made
+    /// together with the connection. The IDs themselves can change later.
+    handshake_dcid_hashes: [2]?u64 = .{ null, null },
     /// Hash of the connection ID in the map entry that the last address
     /// change added for `peer`; null while `peer` is the first address.
     peer_dcid_hash: ?u64 = null,
@@ -1503,6 +1506,7 @@ pub const Connection = struct {
         self.path_validation_limit_ns = 0;
         self.path_validation_timer_id = 0;
         self.path_validation_failed = false;
+        self.handshake_dcid_hashes = .{ null, null };
         self.peer_dcid_hash = null;
         self.last_validated_path = null;
         self.reset_tokens = .empty;

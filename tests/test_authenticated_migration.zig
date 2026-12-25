@@ -472,6 +472,40 @@ test "a moved connection is found by the connection ID that the peer uses" {
     try testing.expect(found == s.conn);
 }
 
+test "a connection leaves no map entry behind, wherever it moved before" {
+    try support.skipUnsupported();
+    // Ports to send from, 0 for the first address. The connection ID changes
+    // with each address, as it should (RFC 9000 §9.5).
+    const routes = [_][]const u16{ &.{}, &.{4001}, &.{ 4001, 4002 }, &.{ 4001, 0 }, &.{ 4001, 4002, 0, 4003 } };
+    for (routes) |route| for ([_]bool{ false, true }) |validate| for ([_]bool{ false, true }) |close| {
+        var s: Setup = undefined;
+        try s.init(.{});
+        defer s.deinit();
+        var used: usize = 0;
+        for (route) |port| {
+            const from = if (port == 0) s.home else address(port);
+            used += 1;
+            while (!s.conn.local_cids[used].in_use) used += 1;
+            const pkt = try s.clientPacketTo(s.conn.local_cids[used].cid.bytes[0..8], &ping);
+            defer a.free(pkt);
+            s.server.testInject(from, pkt);
+            try testing.expect(s.at(from));
+            if (validate and !s.conn.address_validated) try s.answerChallenge(from);
+        }
+        if (close) {
+            s.conn.markClosed();
+            s.server.forceExpireAllTimers();
+            try testing.expectEqual(@as(usize, 0), s.server.conns.count());
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        s.server.mu.lockUncancelable(io);
+        api.destroy(s.server, s.conn);
+        s.server.mu.unlock(io);
+        try testing.expectEqual(@as(usize, 0), s.server.conns.count());
+        try testing.expectEqual(@as(usize, 0), s.server.local_cids.count());
+    };
+}
+
 test "disable_active_migration refuses a new address" {
     try support.skipUnsupported();
     var s: Setup = undefined;

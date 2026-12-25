@@ -123,8 +123,7 @@ test "destroyBatch under Endpoint.mu does not deadlock with a pinned poll worker
 
     const conn = try gpa.create(Connection);
     conn.init(&gpa, .Server, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
-    try ep.conns.put(.{ .peer_hash = 7, .dcid_hash = 70 }, conn);
-    try ep.conns.put(.{ .peer_hash = 7, .dcid_hash = 71 }, conn);
+    try ep_mod.testing_hooks.putConnection(ep, conn, &.{ 70, 71 });
 
     var shared = Shared{ .ep = ep, .conn = conn };
     const worker = try std.Thread.spawn(.{}, pollWorker, .{&shared});

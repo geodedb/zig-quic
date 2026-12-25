@@ -1730,10 +1730,10 @@ pub const Endpoint = struct {
         // Non-blocking: nothing waits under `mu` here.
         for (batch) |conn| conn.markEndpointDestroying();
 
-        // Phase 2: detach — sweep the connection map ONCE, removing every key
-        // whose owner is being destroyed, then drop members from the accepted +
-        // retired lists (one pass each). After this no endpoint table can lead a
-        // new lookup or an accept() caller to a member.
+        // Phase 2: detach — remove the map entries of each member by their keys,
+        // then drop members from the accepted + retired lists (one pass each).
+        // After this no endpoint table can lead a new lookup or an accept()
+        // caller to a member.
         self.detachDestroyingConnections(batch);
 
         // Phase 3: wait for poll workers that pinned a member BEFORE Phase 1.
@@ -1761,6 +1761,7 @@ pub const Endpoint = struct {
         // Order preserved from the per-conn destroy tail: all map/list removal
         // happens before any deinit, so no freed pointer is reachable from the
         // endpoint.
+        if (builtin.mode == .Debug) self.assertNotInTable(batch);
         self.dropDestroyingFromRouteCache(batch);
         self.removeTimersOfDestroying();
         for (batch) |conn| {
@@ -1774,17 +1775,27 @@ pub const Endpoint = struct {
     /// Remove every map/list entry owned by a connection that is being
     /// destroyed. Caller holds `mu`.
     fn detachDestroyingConnections(self: *Endpoint, batch: []const *conn_mod.Connection) void {
-        for (batch) |conn| unregisterLocalCids(conn);
-        self.sweepDestroyingFromConnMap(batch);
+        for (batch) |conn| self.removeFromTables(conn);
         dropDestroyingFromConnList(&self.accepted);
         dropDestroyingFromConnList(&self.retired);
     }
 
-    /// No connection ID leads to `conn` any more. Caller holds `mu`.
-    fn unregisterLocalCids(conn: *conn_mod.Connection) void {
+    /// No connection ID leads to `conn` any more, and `conns` has no entry for
+    /// it. It has entries only for its current address and the last validated
+    /// one, so their keys are known and no other entry is visited. Needs no
+    /// memory. Caller holds `mu`.
+    fn removeFromTables(self: *Endpoint, conn: *conn_mod.Connection) void {
         conn.lockForEndpoint();
         defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
         conn.unregisterLocalCids();
+        self.removePathEntries(conn, .{ .peer = conn.peer, .dcid_hash = conn.peer_dcid_hash });
+        if (conn.last_validated_path) |last| self.removePathEntries(conn, last);
+    }
+
+    /// An entry that outlived its connection would lead to freed memory.
+    fn assertNotInTable(self: *Endpoint, batch: []const *conn_mod.Connection) void {
+        var it = self.conns.valueIterator();
+        while (it.next()) |c| std.debug.assert(std.mem.indexOfScalar(*conn_mod.Connection, batch, c.*) == null);
     }
 
     /// Drop `conn` from the closed / PTO-dirty / pending-handshake side sets,
@@ -1806,42 +1817,6 @@ pub const Endpoint = struct {
         self.pending_hs_send_mu.lockUncancelable(io);
         if (self.pending_hs_send_set.remove(conn)) _ = self.pending_hs_send_count.fetchSub(1, .acq_rel);
         self.pending_hs_send_mu.unlock(io);
-    }
-
-    /// Remove every `conns` entry whose owner is currently `endpoint_destroying`
-    /// in a single O(N + keys) pass. Zig hash maps forbid remove-during-iterate,
-    /// so the doomed keys are collected first. On allocation failure it falls
-    /// back to the allocation-free per-conn exhaustive scan so a destroy can
-    /// never be skipped under memory pressure (correctness over speed).
-    /// If another destroy batch is waiting with `mu` released, its members are
-    /// swept here too; that is harmless, they must leave the map anyway.
-    fn sweepDestroyingFromConnMap(self: *Endpoint, batch: []const *conn_mod.Connection) void {
-        var doomed: std.ArrayList(Key) = .empty;
-        defer doomed.deinit(self.allocator);
-        if (doomed.ensureTotalCapacity(self.allocator, self.conns.count())) |_| {
-            var it = self.conns.iterator();
-            while (it.next()) |entry| {
-                if (entry.value_ptr.*.endpoint_destroying.load(.acquire)) {
-                    doomed.appendAssumeCapacity(entry.key_ptr.*);
-                }
-            }
-            for (doomed.items) |k| _ = self.conns.remove(k);
-        } else |_| {
-            for (batch) |conn| {
-                while (true) {
-                    var it = self.conns.iterator();
-                    var removed = false;
-                    while (it.next()) |entry| {
-                        if (entry.value_ptr.* == conn) {
-                            _ = self.conns.remove(entry.key_ptr.*);
-                            removed = true;
-                            break;
-                        }
-                    }
-                    if (!removed) break;
-                }
-            }
-        }
     }
 
     /// Drop every `endpoint_destroying` member from a connection list in one
@@ -3267,17 +3242,11 @@ pub const Endpoint = struct {
     }
 
     /// Remove the map entries for `path` of `c`. Their keys are known, so the
-    /// map is not searched: the connection IDs of the handshake and the one
-    /// that the change to this address recorded. Caller holds `mu`.
+    /// map is not searched: the hashes that were recorded when the connection
+    /// was made and when it moved to this address. Caller holds `mu`.
     fn removePathEntries(self: *Endpoint, c: *conn_mod.Connection, path: conn_mod.PeerPath) void {
         const peer_hash = hashSockaddr(&path.peer.storage, path.peer.len);
-        const dcid_hashes = [_]?u64{
-            hashBytes(c.our_scid.bytes[0..c.our_scid.len]),
-            hashBytes(c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len]),
-            hashBytes(c.original_dcid.bytes[0..c.original_dcid.len]),
-            path.dcid_hash,
-        };
-        for (dcid_hashes) |maybe_hash| {
+        for (c.handshake_dcid_hashes ++ .{path.dcid_hash}) |maybe_hash| {
             const key = Key{ .peer_hash = peer_hash, .dcid_hash = maybe_hash orelse continue };
             if (self.conns.get(key) == c) _ = self.conns.remove(key);
         }
@@ -3965,23 +3934,9 @@ pub const Endpoint = struct {
         for (closed_snapshot.items) |conn| {
             if (!conn.closed) continue;
             closed_set.putAssumeCapacity(conn, {});
-            unregisterLocalCids(conn);
+            self.removeFromTables(conn);
         }
         if (closed_set.count() == 0) return;
-
-        var keys_to_remove: std.ArrayList(Key) = .empty;
-        defer keys_to_remove.deinit(self.allocator);
-        var map_it = self.conns.iterator();
-        while (map_it.next()) |entry| {
-            if (closed_set.contains(entry.value_ptr.*)) {
-                keys_to_remove.append(self.allocator, entry.key_ptr.*) catch |err| {
-                    logger.warn("closed connection stays in the table until the next sweep: {s}", .{@errorName(err)});
-                };
-            }
-        }
-        for (keys_to_remove.items) |key| {
-            _ = self.conns.remove(key);
-        }
 
         self.timer_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -4121,21 +4076,33 @@ pub const testing_hooks = struct {
         ep.freeUndelivered(now_ns);
     }
 
-    /// Replace the connection ID that `c` chose for its handshake, everywhere.
-    pub fn replaceInitialCid(ep: *Endpoint, c: *conn_mod.Connection, cid: []const u8) !void {
+    /// Put `c` into the connection table, for its address and connection IDs
+    /// with these hashes, 3 at most: what a handshake and a move leave there.
+    pub fn putConnection(ep: *Endpoint, c: *conn_mod.Connection, dcid_hashes: []const u64) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         ep.mu.lockUncancelable(io);
         defer ep.mu.unlock(io);
-        c.lockForEndpoint();
-        defer c.mu.unlock(io);
-        const peer_hash = hashSockaddr(&c.peer.storage, c.peer.len);
-        _ = ep.conns.remove(.{ .peer_hash = peer_hash, .dcid_hash = hashBytes(c.our_scid.bytes[0..c.our_scid.len]) });
-        c.unregisterLocalCids();
-        c.our_scid = .{ .len = @intCast(cid.len) };
-        @memcpy(c.our_scid.bytes[0..cid.len], cid);
-        c.installInitialLocalCid();
-        try c.registerLocalCids(&ep.local_cids);
-        try ep.conns.put(.{ .peer_hash = peer_hash, .dcid_hash = hashBytes(cid) }, c);
+        for (dcid_hashes, 0..) |dcid_hash, i| {
+            (if (i < 2) &c.handshake_dcid_hashes[i] else &c.peer_dcid_hash).* = dcid_hash;
+            try ep.conns.put(.{ .peer_hash = hashSockaddr(&c.peer.storage, c.peer.len), .dcid_hash = dcid_hash }, c);
+        }
+    }
+
+    /// Replace the connection ID that `c` chose for its handshake, everywhere.
+    pub fn replaceInitialCid(ep: *Endpoint, c: *conn_mod.Connection, cid: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        {
+            ep.mu.lockUncancelable(io);
+            defer ep.mu.unlock(io);
+            ep.removeFromTables(c);
+            c.lockForEndpoint();
+            defer c.mu.unlock(io);
+            c.our_scid = .{ .len = @intCast(cid.len) };
+            @memcpy(c.our_scid.bytes[0..cid.len], cid);
+            c.installInitialLocalCid();
+            try c.registerLocalCids(&ep.local_cids);
+        }
+        try putConnection(ep, c, &.{ c.handshake_dcid_hashes[0].?, hashBytes(cid) });
     }
 };
 

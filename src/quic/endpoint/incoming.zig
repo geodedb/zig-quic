@@ -633,6 +633,9 @@ pub fn prepareInitialConnection(
             return .consumed;
         };
 
+        const our_key = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(c_new.our_scid.bytes[0..c_new.our_scid.len]) };
+        c_new.handshake_dcid_hashes = .{ key.dcid_hash, our_key.dcid_hash };
+
         // Register connection in map by peer + client DCID (reusing ph and key from outer scope)
         _ = ctx.conns.put(key, c_new) catch {
             c_new.deinit();
@@ -641,7 +644,6 @@ pub fn prepareInitialConnection(
         };
 
         // Also register by peer + server SCID for Handshake packet lookup
-        const our_key = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(c_new.our_scid.bytes[0..c_new.our_scid.len]) };
         _ = ctx.conns.put(our_key, c_new) catch {
             // Remove the first registration so the connection is not left half-registered.
             _ = ctx.conns.remove(key);
