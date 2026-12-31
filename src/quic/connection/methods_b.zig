@@ -9,6 +9,7 @@ const logger = @import("quic_logger");
 const builtin = @import("builtin");
 const crypto_utils = @import("crypto_utils.zig");
 const stream_mod = @import("stream.zig");
+const stream_end_mod = @import("stream_end.zig");
 const max_limit = @import("recv_credit.zig").max_limit;
 const key_update = @import("quic_key_update");
 
@@ -635,6 +636,12 @@ pub fn bind(comptime Connection: type) type {
         }
 
         /// openStream for callers that hold Connection.mu.
+        ///
+        /// OutOfStreams means one of two things. Usually the peer's stream
+        /// limit is reached, and MAX_STREAMS makes room. A bidirectional
+        /// stream is also refused while the peer has not ended
+        /// `max_aborted_local_streams` streams that we tore down; MAX_STREAMS
+        /// does not help then, and no STREAMS_BLOCKED is sent.
         pub fn openStreamUnlocked(self: *Connection, bidi: bool) !u64 {
             if (self.closed) return error.ConnectionClosed;
             if (bidi) {
@@ -647,22 +654,27 @@ pub fn bind(comptime Connection: type) type {
                     self.sendControlFrames(fbs.getWritten());
                     return error.OutOfStreams;
                 }
+                if (self.tooManyAbortedStreams()) return error.OutOfStreams;
                 const stream_num: u64 = self.opened_bidi;
                 const initiator_bit: u64 = if (self.role == .Server) 1 else 0; // bit0
                 const dir_bit: u64 = 0; // bidi => bit1 = 0
                 const stream_id: u64 = (stream_num << 2) | initiator_bit | (dir_bit << 1);
-                self.opened_bidi += 1;
-                if (stream_id == 0) {
-                    if (self.stream_opened) return error.OutOfStreams;
-                    self.stream_opened = true;
+                if (stream_id == 0 and self.stream_opened) {
+                    self.opened_bidi += 1;
+                    return error.OutOfStreams;
                 }
-                _ = self.ensureStreamRx(stream_id);
+                // Without memory the stream is not opened, and nothing about
+                // it may stay behind: MAX_STREAM_DATA would name it.
+                _ = try self.ensureStreamRx(stream_id);
                 self.ensureStreamTxInit();
                 if (self.stream_txs.getPtr(stream_id) == null) {
                     // PHASE 42 PART 10: Initialize per-stream peer window
                     // Propagate OOM -- callers already handle errors from openStream.
+                    errdefer _ = self.streams_rx.remove(stream_id);
                     _ = try self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(stream_id) });
                 }
+                self.opened_bidi += 1;
+                if (stream_id == 0) self.stream_opened = true;
                 return stream_id;
             } else {
                 if (self.opened_uni >= self.peer_max_streams_uni) {
@@ -673,7 +685,6 @@ pub fn bind(comptime Connection: type) type {
                 const initiator_bit: u64 = if (self.role == .Server) 1 else 0; // bit0
                 const dir_bit: u64 = 1; // uni => bit1 = 1
                 const stream_id: u64 = (stream_num << 2) | initiator_bit | (dir_bit << 1);
-                self.opened_uni += 1;
                 // TX-only from our perspective, but install TX state for writeStream()
                 self.ensureStreamTxInit();
                 if (self.stream_txs.getPtr(stream_id) == null) {
@@ -681,6 +692,7 @@ pub fn bind(comptime Connection: type) type {
                     // Propagate OOM -- callers already handle errors from openStream.
                     _ = try self.stream_txs.put(stream_id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(stream_id) });
                 }
+                self.opened_uni += 1;
                 return stream_id;
             }
         }
@@ -764,8 +776,8 @@ pub fn bind(comptime Connection: type) type {
                     const is_client_initiated = (id & 1) == 0;
                     if (self.role == .Server and is_client_initiated) {
                         // Server responding on client-initiated stream - just mark opened, don't call openStream
+                        _ = try self.ensureStreamRx(id);
                         self.stream_opened = true;
-                        _ = self.ensureStreamRx(id);
                         self.ensureStreamTxInit();
                         if (self.stream_txs.getPtr(id) == null) {
                             // Propagate OOM -- writeStream already returns errors.
@@ -790,7 +802,7 @@ pub fn bind(comptime Connection: type) type {
                     const is_uni = (id & 0x2) != 0; // receive-only when the client opened it
                     if (self.role == .Server and is_client_initiated and !is_uni) {
                         // Server responding on client-initiated stream - initialize TX state
-                        _ = self.ensureStreamRx(id);
+                        _ = try self.ensureStreamRx(id);
                         // Propagate OOM -- writeStream already returns errors.
                         _ = try self.stream_txs.put(id, .{ .peer_max_stream_data = self.initialPeerStreamLimit(id) });
                     } else {
@@ -809,7 +821,9 @@ pub fn bind(comptime Connection: type) type {
             // Check if handshake is complete and app keys are ready
             if (!self.hasConfirmedAppTxKeys()) {
                 // If handshake is not complete, return 0 to indicate no data sent
-                // The caller can retry later when the connection is ready
+                // The caller can retry later when the connection is ready,
+                // which a closed one never is.
+                if (self.closed) return error.ConnectionClosed;
                 trace("DEBUG writeStream: No confirmed app TX keys yet\n", .{});
                 return 0;
             }
@@ -991,6 +1005,27 @@ pub fn bind(comptime Connection: type) type {
             return self.readStreamUnlocked(id, buf);
         }
 
+        /// As readStream, but tell how the stream ended: `error.StreamReset`
+        /// or `error.StreamEndUnknown` where readStream returns 0.
+        pub fn readStreamResult(self: *Connection, id: u64, buf: []u8) !stream_mod.StreamRead {
+            self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            const rx = (if (self.streams_rx_init) self.streams_rx.getPtr(id) else null) orelse {
+                const n = try self.readStreamUnlocked(id, buf);
+                return switch (self.retiredStreamEnd(id)) {
+                    .finished => .{ .len = n, .fin = true },
+                    .reset => error.StreamReset,
+                    .unknown => error.StreamEndUnknown,
+                };
+            };
+            // Before the read: it may release the state of the stream.
+            const reset = rx.state == .ResetRead;
+            if (reset and rx.available() == 0) return error.StreamReset;
+            const fin = !reset and rx.isFinished() and rx.available() <= buf.len;
+            if (fin) rx.end_reported = true;
+            return .{ .len = try self.readStreamUnlocked(id, buf), .fin = fin };
+        }
+
         /// Internal unlocked version of readStream (caller must hold mu)
         pub fn readStreamUnlocked(self: *Connection, id: u64, buf: []u8) !usize {
             trace("[CONN-PTR-READ] conn=0x{x} stream_id={} buf_len={}\n", .{ @intFromPtr(self), id, buf.len });
@@ -1140,15 +1175,6 @@ pub fn bind(comptime Connection: type) type {
             // Like closeStream; the stream stays open and can be reset later.
             try self.requirePeerStreamCredit(id);
             const tx = self.app_tx_keys.?;
-            // Mark stream as aborted
-            if (id == 0) {
-                self.stream_send_state = .ResetSent;
-                self.stream_send_aborted = true;
-            } else {
-                if (self.stream_txs.getPtr(id)) |st| {
-                    try st.recordResetSent();
-                }
-            }
             // Use per-stream offset as final_size
             const final_size: u64 = if (id == 0) self.stream_send_off else self.stream_txs.getPtr(id).?.off;
             // #163: stack buffer for single RESET_STREAM frame (< 40 bytes).
@@ -1173,7 +1199,14 @@ pub fn bind(comptime Connection: type) type {
             );
             const pkt = packet_storage[0..pkt_len];
             const sent_pn = self.pn_app_tx;
+            // If this fails, the stream stays open and can be reset later.
             _ = try self.send(pkt);
+            if (id == 0) {
+                self.stream_send_state = .ResetSent;
+                self.stream_send_aborted = true;
+            } else if (self.stream_txs.getPtr(id)) |st| {
+                try st.recordResetSent();
+            }
             // Sent again until acknowledged (RFC 9000 §13.3; SONNY-6486).
             self.noteControlPacket(sent_pn, fbs.getWritten());
             self.onShortHeaderPacketSent(pkt.len, true);
@@ -1248,7 +1281,7 @@ pub fn bind(comptime Connection: type) type {
         /// Handle a received RESET_STREAM for RX-side teardown. Marks RX aborted, caps final size,
         /// discards any buffered segments beyond final_size, and treats the stream as finished.
         /// Process incoming RESET_STREAM updating RX state and freeing buffers.
-        pub fn handleResetStream(self: *Connection, stream_id: u64, app_error_code: u64, final_size: u64) error{ FinalSizeError, FlowControlError, StreamLimitExceeded, StreamStateError }!void {
+        pub fn handleResetStream(self: *Connection, stream_id: u64, app_error_code: u64, final_size: u64) error{ FinalSizeError, FlowControlError, StreamLimitExceeded, StreamStateError, OutOfMemory }!void {
             _ = app_error_code; // surfaced to app layer out of scope here
             // Frame dispatch releases mu; take it like pushStreamFrame does.
             const io = std.Io.Threaded.global_single_threaded.io();
@@ -1259,19 +1292,18 @@ pub fn bind(comptime Connection: type) type {
             // a peer stream beyond our limit is STREAM_LIMIT_ERROR (§4.6).
             // The limit check also bounds the implicitly opened ids that
             // admitStream records (SONNY-6486).
-            if (!self.isPeerInitiatedStream(stream_id)) {
-                if ((stream_id & 0x2) != 0) return error.StreamStateError;
-                if ((stream_id >> 2) >= self.opened_bidi) return error.StreamStateError;
-            }
-            try self.validatePeerStreamLimit(stream_id);
+            try self.validateRecvStream(stream_id);
             // A retired stream already finished (SONNY-6478).
-            if (!self.admitStream(stream_id)) return self.dropRetiredData(stream_id, final_size, true);
+            if (!try self.admitStream(stream_id)) return self.dropRetiredData(stream_id, final_size, true);
             // Only stream 0 supported in this slice, but apply generically.
-            var s = self.ensureStreamRx(stream_id);
+            var s = try self.ensureStreamRx(stream_id);
+            errdefer self.countSegments(s);
             // Validate the final size BEFORE mutating receive state (RFC 9000
             // §4.5). A FINAL_SIZE_ERROR aborts the connection; the dispatcher
             // maps the returned error to CONNECTION_CLOSE 0x06.
             try s.recordReset(final_size);
+            // It came after the FIN and all data: the stream is complete.
+            if (s.state != .ResetRead) return;
             // §4.5: the final size counts against flow control like data.
             if (final_size > s.highest_off) {
                 const stream_window: u64 = if (s.initial_window_size > 0) s.initial_window_size else self.local_max_stream_data;
@@ -1318,7 +1350,7 @@ pub fn bind(comptime Connection: type) type {
             }
             // If current contiguous received offset is behind final_size but contiguous data exists,
             // try to drain up to final_size to allow app to read buffered bytes.
-            s.tryDrain(self.allocator);
+            try s.tryDrain(self.allocator);
             if (s.recv_off < final_size) {
                 // We didn't have contiguous data up to final_size; treat the gap as discarded.
                 s.recv_off = final_size;
@@ -1328,30 +1360,54 @@ pub fn bind(comptime Connection: type) type {
             for (s.bufs.items) |seg| stream_mod.freeSegment(self.allocator.*, seg);
             s.bufs.clearAndFree(self.allocator.*);
             s.buffered_bytes = 0;
+            self.countSegments(s);
             self.creditDiscarded(s, s.available());
             if (stream_id == 0) self.stream_recv_fin = true;
-            self.maybeRetireStream(stream_id);
+            self.retireResetStream(stream_id);
             self.flushMaxData();
         }
 
-        /// Explicitly tear down stream RX state and clear flags for the given stream.
-        /// Safe to call multiple times; no-op if stream not present.
-        /// Tear down local bookkeeping for a stream (called after FIN/RESET & application consumption).
+        /// Give up stream `stream_id` and release its state at once. No-op for
+        /// a stream without state, so it can be repeated.
         ///
         /// Not needed for streams that finish normally: those are retired
-        /// automatically once both directions are done (SONNY-6478). This
-        /// releases the state at once, retires the id (later frames for it are
-        /// ignored) and, for a peer-initiated stream, returns its stream-count
-        /// credit. Unread data and what the peer still sends on the stream
-        /// return to the connection window. Later writes return StreamStopped.
+        /// automatically once both directions are done (SONNY-6478). Later
+        /// writes return StreamStopped.
+        ///
+        /// The peer is told to end what is still open: STOP_SENDING for our
+        /// receive side, RESET_STREAM for our send side (stream_end.zig).
+        /// Unread data and data that still arrives return to the connection
+        /// window, each byte once.
+        ///
+        /// A stream of the peer keeps its slot of the stream limit until its
+        /// final size is known, which is what the answer to STOP_SENDING
+        /// brings. Nothing forces a peer to answer. What bounds one that does
+        /// not: its slots, so it leaves at most as many such streams behind as
+        /// we let it open, and then opens no more; and the last limit it got
+        /// for each stream, which no longer rises. What it sends up to there
+        /// is counted and dropped, not stored. Our own streams are bounded by
+        /// `max_aborted_local_streams`.
         ///
         /// The caller must hold `Connection.mu`, unlike for readStream,
         /// closeStream and resetStream, which take it. This changes the credit
-        /// counters and may send MAX_DATA and MAX_STREAMS; without the lock a
-        /// packet number, and so an AEAD nonce, could be used twice.
+        /// counters and sends packets; without the lock a packet number, and
+        /// so an AEAD nonce, could be used twice.
         pub fn teardownStream(self: *Connection, stream_id: u64) void {
-            self.noteStreamAborted(stream_id);
-            self.releaseStreamState(stream_id);
+            if (self.hasStreamState(stream_id)) {
+                // A write can create state for a stream that the peer has not
+                // opened. It counts as opened now, or a later frame of the
+                // peer would bring the stream back.
+                if (self.admitStream(stream_id)) |_| {} else |err| {
+                    logger.err("stream {d} is not recorded as opened: {s}", .{ stream_id, @errorName(err) });
+                }
+                const end = stream_end_mod.StreamEnd{
+                    .id = stream_id,
+                    .final_size = self.unendedSendSize(stream_id),
+                    .stop = self.noteStreamAborted(stream_id),
+                };
+                self.releaseStreamState(stream_id);
+                self.endStreamAtPeer(end);
+            }
             if (stream_id == 0) {
                 self.stream_opened = false;
                 self.stream_send_aborted = false;
@@ -1552,7 +1608,7 @@ pub fn bind(comptime Connection: type) type {
         pub fn armRecoveryTimers(self: *Connection, ep: anytype) void {
             const in_handshake = !self.handshake_spaces_discarded.load(.acquire);
             if (in_handshake and !self.endpoint_rx_serial_mu.tryLock()) return self.markPtoDirty();
-            defer if (in_handshake) self.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            defer if (in_handshake) self.unlockRxSerial();
             self.armHandshakeSendTimer(ep);
             if (computeAndMaybeArmLossTimer(self, ep, in_handshake)) return;
             if (in_handshake) {
@@ -1913,6 +1969,37 @@ pub fn bind(comptime Connection: type) type {
             self.markClosed();
         }
 
+        /// Close the connection for the application and tell the peer. Takes
+        /// Connection.mu. A connection that is already closed stays silent
+        /// (RFC 9000 §10.2.2).
+        ///
+        /// Without 1-RTT keys the peer is told in Handshake and Initial
+        /// packets, and the connection is closed also when that fails. A
+        /// client whose handshake is not confirmed sends a Handshake packet
+        /// in addition: the server may still wait for the client's Finished
+        /// (RFC 9000 §10.2.3).
+        pub fn closeByApplication(self: *Connection, app_error_code: u64, reason: []const u8) !void {
+            const has_app_keys = blk: {
+                self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+                defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                if (self.closed) return;
+                if (self.hasConfirmedAppTxKeys()) {
+                    try self.sendConnectionClose(app_error_code, reason);
+                    if (self.role == .Server or self.handshake_done_seen) return;
+                    self.early_close_requested.store(true, .seq_cst);
+                    break :blk true;
+                }
+                self.early_close_requested.store(true, .seq_cst);
+                self.markClosed();
+                break :blk false;
+            };
+            self.flushEarlyClose() catch |err| {
+                if (!has_app_keys) return err;
+                // The peer was told in the 1-RTT packet.
+                logger.warn("Handshake CONNECTION_CLOSE not sent: {s}", .{@errorName(err)});
+            };
+        }
+
         /// Derive handshake keys for QUIC from current TLS secrets.
         pub fn deriveHandshakeKeys(self: *Connection, version_v2: bool) void {
             if (self.hs_client == null or self.hs_server == null) return;
@@ -1949,6 +2036,9 @@ pub fn bind(comptime Connection: type) type {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.lockForEndpoint();
             defer self.mu.unlock(io);
+            // A closed connection may have given up its keys for good
+            // (enforceConfidentialityLimit).
+            if (self.closed) return;
             // Assign rx/tx according to role
             const rx_secret = if (self.role == .Server) client_app else server_app;
             const tx_secret = if (self.role == .Server) server_app else client_app;
@@ -1984,6 +2074,8 @@ pub fn bind(comptime Connection: type) type {
             self.tx_key_gen = 0;
             self.rx_key_gen = 0;
             self.rx_key_gen_start_pn = 0;
+            self.rx_key_gen_acked = false;
+            self.aead_tx_encrypted_count = 0;
             self.tx_sent_packets_since_key = 0;
             self.tx_sent_bytes_since_key = 0;
             self.tx_update_in_progress = false;
@@ -2044,6 +2136,7 @@ pub fn bind(comptime Connection: type) type {
                 self.sendControlFrames(fbs.getWritten());
                 // Nothing was sent: pushCrypto sends it, or defers it.
                 if (self.pn_app_tx == sent_pn) return;
+                self.last_sent_max_streams_bidi = @max(self.last_sent_max_streams_bidi, self.local_max_streams_bidi);
                 self.handshake_done_pn = sent_pn;
                 self.handshake_done_sent = true;
             }
@@ -2098,8 +2191,21 @@ pub fn bind(comptime Connection: type) type {
         }
 
         pub fn maybeTriggerKeyUpdateOnSend(self: *Connection, bytes_sent: usize) void {
-            if (self.app_tx_keys == null or self.app_tx_secret == null) return;
-            if (self.disable_auto_key_update) return;
+            if (!mayInitiateKeyUpdate(self)) return;
+            // Simple thresholds (tunable): after 512 packets or 1 MiB
+            self.tx_sent_packets_since_key +%= 1;
+            self.tx_sent_bytes_since_key +%= @intCast(bytes_sent);
+            const pkt_thr: u64 = 512;
+            const byte_thr: u64 = 1024 * 1024;
+            if (self.tx_sent_packets_since_key >= pkt_thr or self.tx_sent_bytes_since_key >= byte_thr) {
+                _ = advanceTxKeysOnce(self);
+            }
+        }
+
+        /// Whether this endpoint may initiate a key update now.
+        fn mayInitiateKeyUpdate(self: *const Connection) bool {
+            if (self.app_tx_keys == null or self.app_tx_secret == null) return false;
+            if (self.disable_auto_key_update) return false;
             // RFC 9001 §6.1: "An endpoint MUST NOT initiate a key update
             // prior to having confirmed the handshake (Section 4.1.2)." A
             // server confirms it when the handshake completes, a client when
@@ -2109,43 +2215,29 @@ pub fn bind(comptime Connection: type) type {
                 .Server => self.peer_finished_verified,
                 .Client => self.handshake_done_seen,
             };
-            if (!confirmed) return;
-            // Do not trigger another while an update is in progress
-            if (self.tx_update_in_progress) return;
-            // Simple thresholds (tunable): after 64 packets or 64 KiB
-            self.tx_sent_packets_since_key +%= 1;
-            self.tx_sent_bytes_since_key +%= @intCast(bytes_sent);
-            const pkt_thr: u64 = 512;
-            const byte_thr: u64 = 1024 * 1024;
-            if (self.tx_sent_packets_since_key >= pkt_thr or self.tx_sent_bytes_since_key >= byte_thr) {
-                // Start TX update: derive next secret and keys, toggle tx key phase
-                // PHASE 57 PART 11D: Use QUIC "quic ku" label, not TLS "traffic upd" (RFC 9001 §6)
-                const current_secret = self.app_tx_secret.?;
-                const hash = hashForSecret(&current_secret) catch return;
-                const next_secret = key_update.deriveNextTrafficSecret(hash, &current_secret) catch return;
+            // RFC 9001 §6.1: nor a subsequent one before a packet sent with
+            // the current keys was acknowledged.
+            return confirmed and !self.tx_update_in_progress;
+        }
 
-                // PHASE 57 PART 10: Preserve CURRENT HP key - RFC 9001 §6 and quic-go confirm HP is NOT rotated
-                const preserved_hp = self.app_tx_keys.?.hp;
-
-                const t = ks.deriveKeyIvHpHash(hash, &next_secret, self.version_v2);
-                if (self.app_tx_keys) |kprev| self.tx_prev_keys = kprev;
-                self.app_tx_keys = .{ .key = t.key, .iv = t.iv, .hp = preserved_hp };
-                self.app_tx_secret = next_secret;
-                self.maybeEmitTxKeyUpdateLog(&next_secret);
-                self.tx_key_phase = !self.tx_key_phase;
-                self.tx_key_gen += 1;
-                self.tx_update_in_progress = true;
-                // First PN in the new phase is the next sent PN value. The
-                // caller must have counted the packet that triggered the
-                // update already (onShortHeaderPacketSent increments
-                // pn_app_tx first): that packet went out with the old keys,
-                // and an ACK for it must not complete this update.
-                self.tx_update_start_pn = self.pn_app_tx;
-                // Reset counters for next epoch
-                self.tx_sent_packets_since_key = 0;
-                self.tx_sent_bytes_since_key = 0;
-                logger.debugPrint("keyupdate: triggered phase={d} start_pn={d}\n", .{ @intFromBool(self.tx_key_phase), self.tx_update_start_pn });
+        /// The current send keys are close to the confidentiality limit:
+        /// update them, or, if that is not possible, use their last packet
+        /// for CONNECTION_CLOSE (RFC 9001 §6.6). Caller holds mu.
+        pub fn enforceConfidentialityLimit(self: *Connection) void {
+            @branchHint(.cold);
+            if (mayInitiateKeyUpdate(self) and advanceTxKeysOnce(self)) return;
+            const limit = self.aead_confidentiality_limit;
+            if (self.aead_tx_encrypted_count +| 1 < limit) return;
+            // Sending the close counts too, and comes back here at the limit.
+            if (self.aead_tx_encrypted_count < limit) {
+                self.sendConnectionClose(Connection.aead_limit_reached_code, "AEAD confidentiality limit reached") catch |err| {
+                    logger.warn("AEAD_LIMIT_REACHED CONNECTION_CLOSE not sent: {s}", .{@errorName(err)});
+                };
             }
+            self.markClosed();
+            // "MUST stop using those keys": without keys nothing can be sent.
+            if (self.app_tx_keys) |*k| zeroKeys(k);
+            self.app_tx_keys = null;
         }
 
         pub fn maybeFinalizeKeyUpdateOnAck(self: *Connection, largest_acked: u64) void {
@@ -2176,6 +2268,17 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
+        /// Whether a packet that the next receive keys opened is a permitted
+        /// key update. An answer to our own update always is. A peer that
+        /// initiates a second update must first have received an
+        /// acknowledgment for a packet of the current phase, so we must have
+        /// sent one; otherwise it is a KEY_UPDATE_ERROR (RFC 9001 §6.2).
+        pub fn peerKeyUpdateAllowed(self: *const Connection) bool {
+            if (self.tx_key_gen > self.rx_key_gen) return true;
+            return self.rx_key_gen == 0 or self.rx_key_gen_acked;
+        }
+
+        /// Update the send keys to the next generation (RFC 9001 §6.1).
         fn advanceTxKeysOnce(self: *Connection) bool {
             const current_secret = self.app_tx_secret.?;
             const hash = hashForSecret(&current_secret) catch return false;
@@ -2194,7 +2297,14 @@ pub fn bind(comptime Connection: type) type {
             self.tx_key_phase = !self.tx_key_phase;
             self.tx_key_gen += 1;
             self.tx_update_in_progress = true;
+            // The first packet number in the new phase is the next one sent.
+            // An update that a sent packet triggers must run after that
+            // packet was counted (onShortHeaderPacketSent increments
+            // pn_app_tx first): it went out with the old keys, and an ACK
+            // for it must not complete this update.
             self.tx_update_start_pn = self.pn_app_tx;
+            // The confidentiality limit is per key (RFC 9001 §6.6).
+            self.aead_tx_encrypted_count = 0;
             self.tx_sent_packets_since_key = 0;
             self.tx_sent_bytes_since_key = 0;
             logger.debugPrint("[PHASE57-TX] Synced TX keys to phase={} start_pn={}\n", .{

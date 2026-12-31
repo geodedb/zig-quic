@@ -68,21 +68,21 @@ fn closeStreamStateError(ctx: *FrameContext) FrameResult {
     return .{ .saw_close = true };
 }
 
-/// True if `sid` is a unidirectional stream initiated by the peer — i.e. a
-/// stream on which we are the receiver and never the sender. MAX_STREAM_DATA for
-/// such a stream is a STREAM_STATE_ERROR (RFC 9000 §19.10).
-fn isPeerInitiatedUniStream(conn: *const conn_mod.Connection, sid: u64) bool {
-    const is_uni = (sid & 0x2) != 0;
-    if (!is_uni) return false;
-    const initiated_by_client = (sid & 0x1) == 0;
-    const peer_is_client = (conn.role == .Server);
-    return initiated_by_client == peer_is_client;
+/// Close the connection for an error that a frame caused on a stream. The
+/// packet is not acknowledged then, so data that could not be stored does not
+/// count as delivered.
+fn closeForStreamError(ctx: *FrameContext, err: anyerror) FrameResult {
+    return switch (err) {
+        error.FlowControlError => closeWithError(ctx, 0x03, "FLOW_CONTROL_ERROR"),
+        error.StreamLimitExceeded => closeWithError(ctx, 0x04, "STREAM_LIMIT_ERROR"),
+        error.StreamStateError => closeStreamStateError(ctx),
+        error.FinalSizeError => closeWithError(ctx, 0x06, "FINAL_SIZE_ERROR"),
+        else => blk: {
+            logger.err("closing the connection, a stream frame failed: {s}", .{@errorName(err)});
+            break :blk closeWithError(ctx, 0x01, "INTERNAL_ERROR");
+        },
+    };
 }
-
-/// Upper bound on pre-created (not-yet-locally-opened) stream_txs entries, to
-/// bound memory against a peer flooding MAX_STREAM_DATA for stream IDs we will
-/// never open (QC-05). Comfortably exceeds realistic concurrent stream counts.
-const max_pre_created_stream_tx: usize = 16384;
 
 /// Context for frame processing.
 /// Focused context pattern - only includes what's needed for frame handling.
@@ -217,23 +217,8 @@ pub fn handleStream(
     logger.debugPrint("Calling conn.pushStreamFrame()...\n", .{});
     ctx.conn.pushStreamFrame(s.stream_id, off, s.data, s.fin) catch |err| {
         logger.debugPrint("ERROR: pushStreamFrame failed: {}\n", .{err});
-        // RFC 9000 §4.1-§4.2: a receive-side flow-control violation is a
-        // connection error of type FLOW_CONTROL_ERROR (0x03). Emit the
-        // CONNECTION_CLOSE here (pushStreamFrame has released conn.mu by now;
-        // sendCloseLocked takes it) and report the close so the receive path
-        // stops processing this connection.
-        if (err == error.FlowControlError) {
-            sendCloseLocked(ctx, 0x03, "FLOW_CONTROL_ERROR") catch |close_err| {
-                logger.debugPrint("Failed to send CONNECTION_CLOSE for flow-control error: {}\n", .{close_err});
-                ctx.conn.markClosed();
-            };
-            return .{ .saw_close = true };
-        }
-        // RFC 9000 §4.5 / §4.6 (SONNY-6486): these used to drop the packet
-        // without an ACK or a close.
-        if (err == error.FinalSizeError) return closeWithError(ctx, 0x06, "FINAL_SIZE_ERROR");
-        if (err == error.StreamLimitExceeded) return closeWithError(ctx, 0x04, "STREAM_LIMIT_ERROR");
-        return err;
+        // pushStreamFrame has released conn.mu by now; the close takes it.
+        return closeForStreamError(ctx, err);
     };
     logger.debugPrint("pushStreamFrame returned successfully\n", .{});
     return .{ .saw_ack_eliciting = true, .saw_stream = true };
@@ -354,13 +339,15 @@ pub fn handleMaxStreamData(
 ) FrameResult {
     // Application threads use the same limits, maps and lists.
     ctx.conn.lockForEndpoint();
-    const valid = applyMaxStreamData(ctx, m);
+    const result = applyMaxStreamData(ctx, m);
     ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-    return if (valid) .{ .saw_ack_eliciting = true } else closeStreamStateError(ctx);
+    result catch |err| return closeForStreamError(ctx, err);
+    return .{ .saw_ack_eliciting = true };
 }
 
-/// False if we cannot send on the stream. Caller holds Connection.mu.
-fn applyMaxStreamData(ctx: *FrameContext, m: frame.MaxStreamData) bool {
+/// Caller holds Connection.mu.
+fn applyMaxStreamData(ctx: *FrameContext, m: frame.MaxStreamData) error{ StreamStateError, StreamLimitExceeded, OutOfMemory }!void {
+    try ctx.conn.validateSendStream(m.stream_id);
     // Stream 0 uses dedicated flow-control state in Connection.peer_max_stream_data.
     // Keep this in sync so legacy stream-0 senders can make forward progress.
     if (m.stream_id == 0) {
@@ -375,11 +362,7 @@ fn applyMaxStreamData(ctx: *FrameContext, m: frame.MaxStreamData) bool {
 
     // PHASE 57 PART 11: Update per-stream send-side flow control window (RFC 9000 §4.2)
     // RFC 9000 §4.1: MAX_STREAM_DATA can only increase the limit
-    // Check if stream_txs is initialized before accessing
-    if (!ctx.conn.stream_txs_init) {
-        logger.debugPrint("[FC-TX] Received MAX_STREAM_DATA(stream={}, max={}) but stream_txs not initialized\n", .{ m.stream_id, m.max });
-        return true;
-    }
+    ctx.conn.ensureStreamTxInit();
     if (ctx.conn.stream_txs.getPtr(m.stream_id)) |tx| {
         if (m.max > tx.peer_max_stream_data) {
             const old_max = tx.peer_max_stream_data;
@@ -394,31 +377,17 @@ fn applyMaxStreamData(ctx: *FrameContext, m: frame.MaxStreamData) bool {
             logger.debugPrint("[FC-TX] Received MAX_STREAM_DATA(stream={}, max={}) ignored (current={})\n", .{ m.stream_id, m.max, tx.peer_max_stream_data });
         }
     } else {
-        // RFC 9000 §19.10 (QC-05): MAX_STREAM_DATA only applies to streams we can
-        // send on. A frame for a peer-initiated unidirectional stream (which is
-        // receive-only for us) is a STREAM_STATE_ERROR.
-        if (isPeerInitiatedUniStream(ctx.conn, m.stream_id)) {
-            return false;
-        }
-        // Credit for a retired stream is moot; do not recreate its state
-        // (SONNY-6478).
-        if (ctx.conn.isStreamRetired(m.stream_id)) return true;
-        // QC-05: bound pre-created TX state so a peer cannot grow stream_txs
-        // without limit by advertising windows for streams we will never open.
-        if (ctx.conn.stream_txs.count() >= max_pre_created_stream_tx) {
-            logger.debugPrint("[FC-TX] stream_txs at cap ({}); ignoring MAX_STREAM_DATA for stream {}\n", .{ max_pre_created_stream_tx, m.stream_id });
-            return true;
-        }
+        // The frame opens a stream of the peer (RFC 9000 §3.2). The stream
+        // limit bounds how many get state this way (QC-05). Credit for a
+        // retired stream is moot; do not recreate its state (SONNY-6478).
+        if (!try ctx.conn.admitStream(m.stream_id)) return;
         // Stream not yet created on our side - store for when it is created
         // Create TX state entry with the advertised limit
         logger.debugPrint("[FC-TX] Received MAX_STREAM_DATA(stream={}, max={}) creating TX state\n", .{ m.stream_id, m.max });
         // A frame below the initial limit does not lower it (RFC 9000 §4.1).
         const limit = @max(m.max, ctx.conn.initialPeerStreamLimit(m.stream_id));
-        ctx.conn.stream_txs.put(m.stream_id, .{ .peer_max_stream_data = limit }) catch {
-            logger.debugPrint("[FC-TX] Failed to create TX state for stream {}\n", .{m.stream_id});
-        };
+        try ctx.conn.stream_txs.put(m.stream_id, .{ .peer_max_stream_data = limit });
     }
-    return true;
 }
 
 /// Handle MAX_DATA frame (RFC 9000 §19.9).
@@ -455,6 +424,7 @@ fn raiseStreamLimit(conn: *conn_mod.Connection, limit: *u64, opened: *const u64,
     limit.* = max;
     if (!held) return;
     conn.wakeStreams();
+    conn.flushStreamEnds();
     conn.advertiseInitialFlowControl();
 }
 
@@ -525,11 +495,11 @@ pub fn handleDataBlocked(ctx: *FrameContext, db: frame.DataBlocked) FrameResult 
 /// stream we cannot receive on is STREAM_STATE_ERROR (§19.13); otherwise any
 /// credit the peer has not seen is sent again.
 pub fn handleStreamDataBlocked(ctx: *FrameContext, sdb: frame.StreamDataBlocked) FrameResult {
-    const is_uni = (sdb.stream_id & 0x2) != 0;
-    if (is_uni and !ctx.conn.isPeerInitiatedStream(sdb.stream_id)) return closeStreamStateError(ctx);
     ctx.conn.lockForEndpoint();
-    defer ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-    ctx.conn.onStreamDataBlocked(sdb.stream_id, sdb.limit);
+    const valid = ctx.conn.validateRecvStream(sdb.stream_id);
+    if (valid) |_| ctx.conn.onStreamDataBlocked(sdb.stream_id, sdb.limit) else |_| {}
+    ctx.conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    valid catch |err| return closeForStreamError(ctx, err);
     return .{ .saw_ack_eliciting = true };
 }
 
@@ -599,12 +569,7 @@ fn handleStopSending(ctx: *FrameContext, ss: frame.StopSending) FrameResult {
 fn handleResetStreamFrame(ctx: *FrameContext, rs: frame.ResetStream) FrameResult {
     // RFC 9000 §4.5 (NEW-SEC-02): an inconsistent RESET_STREAM final size is a
     // FINAL_SIZE_ERROR (0x06).
-    ctx.conn.handleResetStream(rs.stream_id, rs.error_code, rs.final_size) catch |err| switch (err) {
-        error.FinalSizeError => return closeWithError(ctx, 0x06, "FINAL_SIZE_ERROR"),
-        error.FlowControlError => return closeWithError(ctx, 0x03, "FLOW_CONTROL_ERROR"),
-        error.StreamLimitExceeded => return closeWithError(ctx, 0x04, "STREAM_LIMIT_ERROR"),
-        error.StreamStateError => return closeStreamStateError(ctx),
-    };
+    ctx.conn.handleResetStream(rs.stream_id, rs.error_code, rs.final_size) catch |err| return closeForStreamError(ctx, err);
     return .{ .saw_ack_eliciting = true };
 }
 

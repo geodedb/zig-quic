@@ -692,6 +692,11 @@ const max_undelivered_frees_per_poll_cycle: usize = 64;
 /// then, but this one can only be read, and its memory must come back.
 const undelivered_timeout_ms: u64 = 30_000;
 
+/// The shortest packet with a short header that can be read: the first byte, an
+/// empty connection ID, and the sample for header protection, which starts 4
+/// bytes after the ID and has 16 (RFC 9001 §5.4.2).
+const min_short_header_len: usize = 1 + 4 + 16;
+
 /// A PING frame (RFC 9000 §19.2).
 const ping_frame: u8 = 0x01;
 
@@ -763,6 +768,7 @@ pub const Endpoint = struct {
     //              leaf lock: it is released before timer callbacks run)
     //       mu -> {closed_conn_mu, pto_dirty_mu, pending_hs_send_mu,
     //              short-header route-cache slot mu}   (leaf locks)
+    //       connection.mu -> local_cids.mu   (leaf lock, also taken under mu)
     //       connection.endpoint_rx_serial_mu -> mu   (onAuthenticatedPeerMoved);
     //       under mu only tryLock it, as the timers do
     //
@@ -801,6 +807,9 @@ pub const Endpoint = struct {
 
     // Connection Management Map (protected by mu)
     conns: std.AutoHashMap(Key, *conn_mod.Connection),
+    /// Finds a connection by any connection ID that it issued. It has its own
+    /// lock, see there.
+    local_cids: conn_mod.LocalCidIndex,
     // CANARY: REQ=REQ-QUIC-HC-098; FEATURE="QUIC High-Concurrency Requests"; ASPECT=ShortHeaderRouteCache; STATUS=IMPL; TEST=test-quic-high-concurrency-e2e; OWNER=transport; UPDATED=2026-05-27
     //
     // Established 1-RTT packets dominate high-fanout workloads. Cache resolved
@@ -861,8 +870,6 @@ pub const Endpoint = struct {
     undelivered_due: std.atomic.Value(bool) = .init(false),
     // How often expired timers searched the connection table. (protected by mu)
     timer_conn_searches: usize = 0,
-    // How often a Retry searched the connection table. (protected by mu)
-    retry_conn_searches: usize = 0,
     // How often a destroy searched the whole route cache. (protected by mu)
     route_cache_searches: usize = 0,
 
@@ -913,8 +920,18 @@ pub const Endpoint = struct {
     // null when disabled or when the endpoint is a client.
     anti_replay_cache: ?*conn_mod.AntiReplayCache = null,
 
+    // The Retry tokens that this server has accepted (RFC 9000 §8.1.4). It has
+    // its own leaf mutex. null when the endpoint is a client.
+    retry_token_cache: ?*token_mod.RetryTokenCache = null,
+
     // Note: mu_owner removed — timer ops now use separate timer_mu so
     // re-entrancy tracking is no longer needed.
+
+    /// For a server. A client does not use the secret.
+    fn checkTokenSecret(cfgp: *const cfg.QuicConfig) error{TokenSecretTooShort}!void {
+        const secret = cfgp.token_secret orelse return;
+        if (secret.len < cfg.min_token_secret_len) return error.TokenSecretTooShort;
+    }
 
     /// Initialize a UDP endpoint bound to bind_addr (e.g., "127.0.0.1:0").
     ///
@@ -945,6 +962,7 @@ pub const Endpoint = struct {
         const transport = udp.asTransport();
 
         const endpoint_role = if (is_server) EndpointRole.Server else EndpointRole.Client;
+        if (is_server) try checkTokenSecret(cfgp);
 
         logger.debugPrint("Endpoint role determined as: {any}\n", .{endpoint_role});
 
@@ -967,6 +985,13 @@ pub const Endpoint = struct {
             alloc.destroy(c);
         };
 
+        const retry_tokens: ?*token_mod.RetryTokenCache = if (is_server) blk: {
+            const cache = try alloc.create(token_mod.RetryTokenCache);
+            cache.* = .{};
+            break :blk cache;
+        } else null;
+        errdefer if (retry_tokens) |c| alloc.destroy(c);
+
         const short_route_cache = try alloc.alloc(ShortHeaderRouteCacheSlot, shortHeaderRouteCacheSlotCount(endpoint_role));
         errdefer alloc.free(short_route_cache);
         for (short_route_cache) |*slot| slot.* = .{};
@@ -979,6 +1004,7 @@ pub const Endpoint = struct {
             .timers = .empty,
             .timer_index = std.AutoHashMap(u64, usize).init(alloc),
             .conns = std.AutoHashMap(Key, *conn_mod.Connection).init(alloc),
+            .local_cids = .init(alloc),
             .short_header_route_cache = short_route_cache,
             .short_header_timing_enabled = envFlag("GEODE_QUIC_SHORT_HEADER_TIMING"),
             .pto_dirty_set = std.AutoHashMap(*conn_mod.Connection, void).init(alloc),
@@ -994,6 +1020,7 @@ pub const Endpoint = struct {
             .role = endpoint_role,
             .generated_token_secret = generated_secret,
             .anti_replay_cache = arc,
+            .retry_token_cache = retry_tokens,
         };
     }
 
@@ -1013,6 +1040,7 @@ pub const Endpoint = struct {
         crypto_backend.assertActive();
         try handshake_integration.checkInsecureAllowed(cfgp.allow_insecure);
         try cfgp.checkTrustAnchors(endpoint_role == .Server);
+        if (endpoint_role == .Server) try checkTokenSecret(cfgp);
 
         // Generate cryptographically random token secret if not provided in config.
         var generated_secret: [32]u8 = undefined;
@@ -1032,6 +1060,13 @@ pub const Endpoint = struct {
             alloc.destroy(c);
         };
 
+        const retry_tokens: ?*token_mod.RetryTokenCache = if (is_server) blk: {
+            const cache = try alloc.create(token_mod.RetryTokenCache);
+            cache.* = .{};
+            break :blk cache;
+        } else null;
+        errdefer if (retry_tokens) |c| alloc.destroy(c);
+
         const short_route_cache = try alloc.alloc(ShortHeaderRouteCacheSlot, shortHeaderRouteCacheSlotCount(endpoint_role));
         errdefer alloc.free(short_route_cache);
         for (short_route_cache) |*slot| slot.* = .{};
@@ -1043,6 +1078,7 @@ pub const Endpoint = struct {
             .timers = .empty,
             .timer_index = std.AutoHashMap(u64, usize).init(alloc.*),
             .conns = std.AutoHashMap(Key, *conn_mod.Connection).init(alloc.*),
+            .local_cids = .init(alloc.*),
             .short_header_route_cache = short_route_cache,
             .short_header_timing_enabled = envFlag("GEODE_QUIC_SHORT_HEADER_TIMING"),
             .pto_dirty_set = std.AutoHashMap(*conn_mod.Connection, void).init(alloc.*),
@@ -1058,6 +1094,7 @@ pub const Endpoint = struct {
             .role = endpoint_role,
             .generated_token_secret = generated_secret,
             .anti_replay_cache = arc,
+            .retry_token_cache = retry_tokens,
         };
     }
 
@@ -1154,6 +1191,7 @@ pub const Endpoint = struct {
         self.retired.deinit(self.allocator);
         self.allocator.free(self.short_header_route_cache);
         self.conns.deinit();
+        self.local_cids.deinit();
         self.pto_dirty_set.deinit();
         self.pending_hs_send_set.deinit();
         self.closed_conn_set.deinit();
@@ -1167,6 +1205,7 @@ pub const Endpoint = struct {
             cache.deinit();
             self.allocator.destroy(cache);
         }
+        if (self.retry_token_cache) |cache| self.allocator.destroy(cache);
 
         // Phase 8c: Close transport (which closes underlying socket)
         self.transport.close();
@@ -1392,6 +1431,7 @@ pub const Endpoint = struct {
         var rx_ctx = incoming.RxContext{
             .allocator = &self.allocator,
             .conns = &self.conns,
+            .local_cids = &self.local_cids,
             .accepted = &self.accepted,
             .cfg = &self.cfg,
             .send_fn = struct {
@@ -1438,6 +1478,7 @@ pub const Endpoint = struct {
             .half_open_count = &self.half_open_count,
             .unowned_retired = &self.unowned_retired,
             .anti_replay_cache = self.anti_replay_cache,
+            .retry_token_cache = self.retry_token_cache,
         };
 
         var opened: ?incoming.OpenedInitial = null;
@@ -1469,7 +1510,7 @@ pub const Endpoint = struct {
         defer conn.releaseEndpointRxRef();
 
         conn.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer conn.unlockRxSerial();
 
         incoming.processInitialResolved(&rx_ctx, norm_peer, bytes, version, header, token_bytes, conn, opened);
         return rx_ctx.stateless_reply_sent;
@@ -1491,6 +1532,7 @@ pub const Endpoint = struct {
         var rx_ctx = incoming.RxContext{
             .allocator = &self.allocator,
             .conns = &self.conns,
+            .local_cids = &self.local_cids,
             .accepted = &self.accepted,
             .cfg = &self.cfg,
             .send_fn = struct {
@@ -1541,27 +1583,15 @@ pub const Endpoint = struct {
 
             const ph = hashSockaddr(&norm_peer.storage, norm_peer.len);
             const key = Key{ .peer_hash = ph, .dcid_hash = hashBytes(header.dcid) };
-            var conn_opt: ?*conn_mod.Connection = null;
-            if (self.conns.getPtr(key)) |entry| {
-                conn_opt = entry.*;
-            } else if (header.dcid.len == 0) {
-                var iter = self.conns.iterator();
-                while (iter.next()) |entry| {
-                    if (entry.key_ptr.peer_hash == ph) {
-                        conn_opt = entry.value_ptr.*;
-                        break;
-                    }
-                }
-            }
-
-            const c = conn_opt orelse return;
+            // An empty ID has an entry too, if the connection chose it.
+            const c = self.conns.get(key) orelse return;
             if (!c.acquireEndpointRxRef()) return;
             break :blk c;
         };
         defer conn.releaseEndpointRxRef();
 
         conn.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        defer conn.unlockRxSerial();
 
         incoming.processHandshakeResolved(&rx_ctx, norm_peer, bytes, version, ecn_bits, rx_ctx.send_fn, conn);
     }
@@ -1678,7 +1708,8 @@ pub const Endpoint = struct {
     /// therefore not rely on `mu` staying held across this call: anything they
     /// snapshotted under `mu` before the call must be re-validated after it.
     /// Other locks the caller holds (geode: `pto_lifetime_mu`,
-    /// its pending-destroy mutex) stay held; no RX-ref holder takes those.
+    /// its pending-destroy mutex) stay held, so no RX-ref holder may take
+    /// those, not even in an RX-ready callback.
     pub fn destroyConnections(self: *Endpoint, batch: []const *conn_mod.Connection) void {
         if (batch.len == 0) return;
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -1689,10 +1720,10 @@ pub const Endpoint = struct {
         // Non-blocking: nothing waits under `mu` here.
         for (batch) |conn| conn.markEndpointDestroying();
 
-        // Phase 2: detach — sweep the connection map ONCE, removing every key
-        // whose owner is being destroyed, then drop members from the accepted +
-        // retired lists (one pass each). After this no endpoint table can lead a
-        // new lookup or an accept() caller to a member.
+        // Phase 2: detach — remove the map entries of each member by their keys,
+        // then drop members from the accepted + retired lists (one pass each).
+        // After this no endpoint table can lead a new lookup or an accept()
+        // caller to a member.
         self.detachDestroyingConnections(batch);
 
         // Phase 3: wait for poll workers that pinned a member BEFORE Phase 1.
@@ -1720,6 +1751,7 @@ pub const Endpoint = struct {
         // Order preserved from the per-conn destroy tail: all map/list removal
         // happens before any deinit, so no freed pointer is reachable from the
         // endpoint.
+        if (builtin.mode == .Debug) self.assertNotInTable(batch);
         self.dropDestroyingFromRouteCache(batch);
         self.removeTimersOfDestroying();
         for (batch) |conn| {
@@ -1733,9 +1765,27 @@ pub const Endpoint = struct {
     /// Remove every map/list entry owned by a connection that is being
     /// destroyed. Caller holds `mu`.
     fn detachDestroyingConnections(self: *Endpoint, batch: []const *conn_mod.Connection) void {
-        self.sweepDestroyingFromConnMap(batch);
+        for (batch) |conn| self.removeFromTables(conn);
         dropDestroyingFromConnList(&self.accepted);
         dropDestroyingFromConnList(&self.retired);
+    }
+
+    /// No connection ID leads to `conn` any more, and `conns` has no entry for
+    /// it. It has entries only for its current address and the last validated
+    /// one, so their keys are known and no other entry is visited. Needs no
+    /// memory. Caller holds `mu`.
+    fn removeFromTables(self: *Endpoint, conn: *conn_mod.Connection) void {
+        conn.lockForEndpoint();
+        defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        conn.unregisterLocalCids();
+        self.removePathEntries(conn, .{ .peer = conn.peer, .dcid_hash = conn.peer_dcid_hash });
+        if (conn.last_validated_path) |last| self.removePathEntries(conn, last);
+    }
+
+    /// An entry that outlived its connection would lead to freed memory.
+    fn assertNotInTable(self: *Endpoint, batch: []const *conn_mod.Connection) void {
+        var it = self.conns.valueIterator();
+        while (it.next()) |c| std.debug.assert(std.mem.indexOfScalar(*conn_mod.Connection, batch, c.*) == null);
     }
 
     /// Drop `conn` from the closed / PTO-dirty / pending-handshake side sets,
@@ -1757,42 +1807,6 @@ pub const Endpoint = struct {
         self.pending_hs_send_mu.lockUncancelable(io);
         if (self.pending_hs_send_set.remove(conn)) _ = self.pending_hs_send_count.fetchSub(1, .acq_rel);
         self.pending_hs_send_mu.unlock(io);
-    }
-
-    /// Remove every `conns` entry whose owner is currently `endpoint_destroying`
-    /// in a single O(N + keys) pass. Zig hash maps forbid remove-during-iterate,
-    /// so the doomed keys are collected first. On allocation failure it falls
-    /// back to the allocation-free per-conn exhaustive scan so a destroy can
-    /// never be skipped under memory pressure (correctness over speed).
-    /// If another destroy batch is waiting with `mu` released, its members are
-    /// swept here too; that is harmless, they must leave the map anyway.
-    fn sweepDestroyingFromConnMap(self: *Endpoint, batch: []const *conn_mod.Connection) void {
-        var doomed: std.ArrayList(Key) = .empty;
-        defer doomed.deinit(self.allocator);
-        if (doomed.ensureTotalCapacity(self.allocator, self.conns.count())) |_| {
-            var it = self.conns.iterator();
-            while (it.next()) |entry| {
-                if (entry.value_ptr.*.endpoint_destroying.load(.acquire)) {
-                    doomed.appendAssumeCapacity(entry.key_ptr.*);
-                }
-            }
-            for (doomed.items) |k| _ = self.conns.remove(k);
-        } else |_| {
-            for (batch) |conn| {
-                while (true) {
-                    var it = self.conns.iterator();
-                    var removed = false;
-                    while (it.next()) |entry| {
-                        if (entry.value_ptr.* == conn) {
-                            _ = self.conns.remove(entry.key_ptr.*);
-                            removed = true;
-                            break;
-                        }
-                    }
-                    if (!removed) break;
-                }
-            }
-        }
     }
 
     /// Drop every `endpoint_destroying` member from a connection list in one
@@ -1817,7 +1831,7 @@ pub const Endpoint = struct {
         ecn_bits: ?u8,
     ) incoming.ShortHeaderTimingStats {
         var timing = incoming.ShortHeaderTimingStats{};
-        if (bytes.len == 0 or (bytes[0] & 0x80) != 0) return timing;
+        if (bytes.len < min_short_header_len or (bytes[0] & 0x80) != 0) return timing;
 
         const detailed_timing = self.short_header_timing_enabled;
         const norm_peer = normalizeAddr(&peer.storage, peer.len);
@@ -1839,7 +1853,7 @@ pub const Endpoint = struct {
 
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
 
-            lookup_result = lookup.findConnectionByDcid(&self.conns, norm_peer, bytes, null);
+            lookup_result = lookup.findConnectionByDcid(&self.local_cids, &self.conns, norm_peer, bytes, null);
             if (lookup_result.conn == null) {
                 self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
                 if (shortHeaderDiagnosticsEnabled()) {
@@ -1878,6 +1892,7 @@ pub const Endpoint = struct {
         var rx_ctx = incoming.RxContext{
             .allocator = &self.allocator,
             .conns = &self.conns,
+            .local_cids = &self.local_cids,
             .accepted = &self.accepted,
             .cfg = &self.cfg,
             .send_fn = struct {
@@ -1960,6 +1975,7 @@ pub const Endpoint = struct {
             self.cfg,
             version,
             &self.conns,
+            &self.local_cids,
             ph,
         );
 
@@ -2021,7 +2037,7 @@ pub const Endpoint = struct {
         if (!already_pending) _ = self.pending_hs_send_count.fetchAdd(1, .release);
     }
 
-    /// Look up a connection by peer address + short-header packet bytes.
+    /// Look up a connection by the connection ID in a short-header packet.
     ///
     /// Thin public wrapper over `endpoint/lookup.findConnectionByDcid` that
     /// exposes the connection-table routing path (RFC 9000 §5.1 / §5.2) for
@@ -2045,7 +2061,7 @@ pub const Endpoint = struct {
         peer: conn_mod.SockAddr,
         packet_bytes: []const u8,
     ) ?*conn_mod.Connection {
-        return lookup.findConnectionByDcid(&self.conns, peer, packet_bytes, null).conn;
+        return lookup.findConnectionByDcid(&self.local_cids, &self.conns, peer, packet_bytes, null).conn;
     }
 
     /// Transmit minimal Initial packet (PING) to elicit Version Negotiation or SH.
@@ -2054,7 +2070,7 @@ pub const Endpoint = struct {
     pub fn clientSendInitialProbe(self: *Endpoint, c: *conn_mod.Connection) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         c.endpoint_rx_serial_mu.lockUncancelable(io);
-        defer c.endpoint_rx_serial_mu.unlock(io);
+        defer c.unlockRxSerial();
         try self.clientSendInitialProbeSerialized(c);
     }
 
@@ -2583,7 +2599,7 @@ pub const Endpoint = struct {
                 // can drain pollCrypto while another worker is appending
                 // to the same TLS outbound CRYPTO ArrayList.
                 c.endpoint_rx_serial_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-                defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                defer c.unlockRxSerial();
 
                 if (c.closed) continue;
 
@@ -2647,60 +2663,19 @@ pub const Endpoint = struct {
         io_mod.drainReadable(&ctx);
     }
 
-    /// Linux-only: drain MSG_ERRQUEUE to handle ICMP PTB and apply DPLPMTUD clamps.
-    fn drainErrorQueue(self: *Endpoint) void {
-        // Delegate to io module using thread-local for self reference
-        current_io_endpoint = self;
-
-        const IcmpWrapper = struct {
-            fn handle(peer: conn_mod.SockAddr, quoted: []const u8, mtu: u16) void {
-                if (current_io_endpoint) |ep| {
-                    ep.handleIcmpPtb(peer, quoted, mtu);
-                }
-            }
-        };
-
-        const ProcessWrapper = struct {
-            fn process(_: conn_mod.SockAddr, _: []const u8, _: ?u8) void {
-                // Not used for error queue
-            }
-        };
-
-        // Phase 8c: Legacy IO path - pass -1 for sock_fd (I/O now via transport)
-        const ctx = io_mod.IoContext{
-            .sock_fd = -1,
-            .process_fn = ProcessWrapper.process,
-            .icmp_ptb_fn = IcmpWrapper.handle,
-            .epoll_fd = self.epoll_fd,
-        };
-        io_mod.drainErrorQueue(&ctx);
-        current_io_endpoint = null;
-    }
-
-    /// appears in a plausible short-header QUIC at some reasonable offset.
-    /// Takes `mu`, so that no connection is freed during the search.
+    /// Lower the MTU of the connection to `peer` whose ID appears after a byte
+    /// that can start a short header, near the start of `quoted_udp_payload`.
+    /// Takes `mu`, so that no connection is freed meanwhile.
     fn handleIcmpPtb(self: *Endpoint, peer: conn_mod.SockAddr, quoted_udp_payload: []const u8, reported_mtu: u16) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        const ph = hashSockaddr(&peer.storage, peer.len);
-        var it = self.conns.iterator();
-        while (it.next()) |e| {
-            const c = e.value_ptr.*;
-            if (e.key_ptr.*.peer_hash != ph) continue;
-            const dcid_len: usize = c.our_scid.len;
-            if (dcid_len == 0 or quoted_udp_payload.len < 1 + dcid_len) continue;
-            // Scan first 64 bytes for a plausible short header match
-            const scan_max: usize = @min(quoted_udp_payload.len, 64);
-            var off: usize = 0;
-            while (off + 1 + dcid_len <= scan_max) : (off += 1) {
-                const first = quoted_udp_payload[off];
-                if ((first & 0x80) != 0) continue; // not short header
-                if (std.mem.eql(u8, c.our_scid.bytes[0..dcid_len], quoted_udp_payload[off + 1 .. off + 1 + dcid_len])) {
-                    c.onIcmpPacketTooBig(reported_mtu);
-                    return;
-                }
-            }
+        // The quote may begin with IP headers.
+        const quoted = quoted_udp_payload[0..@min(quoted_udp_payload.len, 64)];
+        for (quoted, 1..) |first, dcid_off| {
+            if ((first & 0x80) != 0) continue; // not short header
+            const c = (self.local_cids.find(quoted[dcid_off..]) orelse continue).conn;
+            if (conn_mod.SockAddr.eq(&c.peer, &peer)) return c.onIcmpPacketTooBig(reported_mtu);
         }
     }
 
@@ -2795,42 +2770,21 @@ pub const Endpoint = struct {
         };
         defer c.releaseEndpointRxRef();
         c.endpoint_rx_serial_mu.lockUncancelable(io);
-        defer c.endpoint_rx_serial_mu.unlock(io);
+        defer c.unlockRxSerial();
         if (c.closed) return;
         self.applyRetry(c, bytes, version, scid, token_bytes);
     }
 
     /// The client connection whose Initial packets carried `retry_dcid` as
-    /// source connection ID. A connection that this endpoint accepted never
-    /// matches: only servers send Retry (RFC 9000 §17.2.5). Caller holds `mu`.
+    /// source connection ID: connectClient registers each under it. A connection
+    /// that this endpoint accepted never matches: only servers send Retry
+    /// (RFC 9000 §17.2.5). Caller holds `mu`.
     fn findRetryConnection(self: *Endpoint, peer: conn_mod.SockAddr, retry_dcid: []const u8) ?*conn_mod.Connection {
-        const matches = struct {
-            fn matches(candidate: *const conn_mod.Connection, dcid: []const u8) bool {
-                return candidate.role == .Client and
-                    std.mem.eql(u8, candidate.our_scid.bytes[0..candidate.our_scid.len], dcid);
-            }
-        }.matches;
-        // Client connections are keyed by peer+our_scid when created, so
-        // normal Retry routing is one hash lookup even during very large
-        // fan-out.
-        const ph = hashSockaddr(&peer.storage, peer.len);
-        if (retry_dcid.len > 0) {
-            if (self.conns.get(.{ .peer_hash = ph, .dcid_hash = hashBytes(retry_dcid) })) |candidate| {
-                if (matches(candidate, retry_dcid)) return candidate;
-            }
-        }
-        // A server may have opened connections too, but connectClient registers
-        // each under its ID. Anybody can send a Retry with an unknown ID, so
-        // that must not search the connections of all clients.
-        if (self.role == .Server) return null;
-        // Fallback to same-peer candidates if an older or test-only path failed
-        // to register the client's SCID key.
-        self.retry_conn_searches += 1;
-        var it = self.conns.iterator();
-        while (it.next()) |e| {
-            if (e.key_ptr.peer_hash == ph and matches(e.value_ptr.*, retry_dcid)) return e.value_ptr.*;
-        }
-        return null;
+        const key = Key{ .peer_hash = hashSockaddr(&peer.storage, peer.len), .dcid_hash = hashBytes(retry_dcid) };
+        const c = self.conns.get(key) orelse return null;
+        // The entry can also be that of the server's connection ID.
+        const own = std.mem.eql(u8, c.our_scid.bytes[0..c.our_scid.len], retry_dcid);
+        return if (c.role == .Client and own) c else null;
     }
 
     /// Restart the handshake with the server's token. Caller holds
@@ -3013,6 +2967,7 @@ pub const Endpoint = struct {
         var rx_ctx = incoming.RxContext{
             .allocator = &self.allocator,
             .conns = &self.conns,
+            .local_cids = &self.local_cids,
             .accepted = &self.accepted,
             .cfg = &self.cfg,
             .send_fn = struct {
@@ -3226,17 +3181,11 @@ pub const Endpoint = struct {
     }
 
     /// Remove the map entries for `path` of `c`. Their keys are known, so the
-    /// map is not searched: the connection IDs of the handshake and the one
-    /// that the change to this address recorded. Caller holds `mu`.
+    /// map is not searched: the hashes that were recorded when the connection
+    /// was made and when it moved to this address. Caller holds `mu`.
     fn removePathEntries(self: *Endpoint, c: *conn_mod.Connection, path: conn_mod.PeerPath) void {
         const peer_hash = hashSockaddr(&path.peer.storage, path.peer.len);
-        const dcid_hashes = [_]?u64{
-            hashBytes(c.our_scid.bytes[0..c.our_scid.len]),
-            hashBytes(c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len]),
-            hashBytes(c.original_dcid.bytes[0..c.original_dcid.len]),
-            path.dcid_hash,
-        };
-        for (dcid_hashes) |maybe_hash| {
+        for (c.handshake_dcid_hashes ++ .{path.dcid_hash}) |maybe_hash| {
             const key = Key{ .peer_hash = peer_hash, .dcid_hash = maybe_hash orelse continue };
             if (self.conns.get(key) == c) _ = self.conns.remove(key);
         }
@@ -3321,7 +3270,7 @@ pub const Endpoint = struct {
         // The peer's address changes only under this mutex. A receive worker
         // may hold it and wait for `mu`: never wait for it here.
         if (!c.endpoint_rx_serial_mu.tryLock()) return self.schedulePathValidationTimer(c, path_validation_busy_retry_ms);
-        defer c.endpoint_rx_serial_mu.unlock(io);
+        defer c.unlockRxSerial();
         const now_ns: u64 = if (self.forcing_timer_expiry) c.path_validation_deadline_ns else @intCast(@max(nowNsMonotonic(), 0));
         _ = c.onPathValidationTimeout(now_ns);
         if (c.path_validation_failed) self.leaveFailedPath(c);
@@ -3441,19 +3390,18 @@ pub const Endpoint = struct {
 
         // Fire callbacks under mu only (already held by caller).
         //
-        // UAF guard: a Timer captures a raw `*Connection`. If the connection
-        // was freed between schedule and fire (e.g. client goes silent
-        // mid-handshake and the server tears down the Connection in a prior
-        // poll cycle), dereferencing `t.conn` would be a use-after-free.
-        // Validate the pointer against the live connection set (`conns`) and
-        // the retired-but-not-destroyed list (`retired`) before touching it.
-        // Dead connections produce a no-op; live ones still PTO-expire.
-        // The result holds until the end of this function: a connection is
-        // freed only by destroyConnections, which takes mu.
+        // A timer holds the address of its connection. destroyConnections
+        // removes the timers of a connection before it frees it. The check
+        // here guards against a use after free if a connection is ever freed
+        // in another way: a timer whose connection is in neither `conns` nor
+        // `retired` does nothing. It costs one walk over both for each call
+        // that has such timers, so for up to max_expired_timers_per_call of
+        // them, and ends early once it has found all their connections. The
+        // result holds until the end of this function, because `mu` is held.
         var conn_buf: [max_expired_timers_per_call]usize = undefined;
         var conns = TimerConns.init(&conn_buf, expired_buf[0..expired_count]);
         self.markLive(&conns);
-        //
+
         // #165 + #183 closure: collect paced sends into a sendBatch buffer
         // so a single `sendmmsg` syscall flushes up to UdpBatchCap packets at
         // once (Linux).
@@ -3581,7 +3529,7 @@ pub const Endpoint = struct {
                         c.markPtoDirty();
                         continue;
                     }
-                    defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    defer c.unlockRxSerial();
                     if (!c.pto_initial_active or c.pto_initial_id != t.id) continue;
                     if (!self.forcing_timer_expiry and !c.handshakePtoDue(.Initial, @intCast(@max(0, nowNsMonotonic())))) {
                         // Early wake-up (NEWGAP-10): re-arm for the real deadline.
@@ -3605,7 +3553,7 @@ pub const Endpoint = struct {
                         c.markPtoDirty();
                         continue;
                     }
-                    defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    defer c.unlockRxSerial();
                     if (!c.pto_handshake_active or c.pto_handshake_id != t.id) continue;
                     if (!self.forcing_timer_expiry and !c.handshakePtoDue(.Handshake, @intCast(@max(0, nowNsMonotonic())))) {
                         // Early wake-up (NEWGAP-10): re-arm for the real deadline.
@@ -3645,7 +3593,7 @@ pub const Endpoint = struct {
                         c.markPtoDirty();
                         continue;
                     }
-                    defer c.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                    defer c.unlockRxSerial();
                     c.onLossTimerExpired(@intCast(@max(nowNsMonotonic(), 0)));
                 },
                 .HandshakeSend => if (t.conn) |c| {
@@ -3721,7 +3669,6 @@ pub const Endpoint = struct {
             // real caller via the dead-connection reaper.)
             .allocator = self.allocator,
             .conns = &self.conns,
-            .timers = &self.timers,
             .retired = &self.retired,
         };
         lifecycle_mod.closeStaleConnectionsForPeer(&ctx, new_conn);
@@ -3922,23 +3869,11 @@ pub const Endpoint = struct {
         if (closed_snapshot.items.len == 0) return;
 
         for (closed_snapshot.items) |conn| {
-            if (conn.closed) closed_set.putAssumeCapacity(conn, {});
+            if (!conn.closed) continue;
+            closed_set.putAssumeCapacity(conn, {});
+            self.removeFromTables(conn);
         }
         if (closed_set.count() == 0) return;
-
-        var keys_to_remove: std.ArrayList(Key) = .empty;
-        defer keys_to_remove.deinit(self.allocator);
-        var map_it = self.conns.iterator();
-        while (map_it.next()) |entry| {
-            if (closed_set.contains(entry.value_ptr.*)) {
-                keys_to_remove.append(self.allocator, entry.key_ptr.*) catch |err| {
-                    logger.warn("closed connection stays in the table until the next sweep: {s}", .{@errorName(err)});
-                };
-            }
-        }
-        for (keys_to_remove.items) |key| {
-            _ = self.conns.remove(key);
-        }
 
         self.timer_mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
         defer self.timer_mu.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -4076,6 +4011,35 @@ pub const testing_hooks = struct {
     pub fn sweepConnections(ep: *Endpoint, now_ns: i64) void {
         ep.reapDeadConnections(now_ns);
         ep.freeUndelivered(now_ns);
+    }
+
+    /// Put `c` into the connection table, for its address and connection IDs
+    /// with these hashes, 3 at most: what a handshake and a move leave there.
+    pub fn putConnection(ep: *Endpoint, c: *conn_mod.Connection, dcid_hashes: []const u64) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        ep.mu.lockUncancelable(io);
+        defer ep.mu.unlock(io);
+        for (dcid_hashes, 0..) |dcid_hash, i| {
+            (if (i < 2) &c.handshake_dcid_hashes[i] else &c.peer_dcid_hash).* = dcid_hash;
+            try ep.conns.put(.{ .peer_hash = hashSockaddr(&c.peer.storage, c.peer.len), .dcid_hash = dcid_hash }, c);
+        }
+    }
+
+    /// Replace the connection ID that `c` chose for its handshake, everywhere.
+    pub fn replaceInitialCid(ep: *Endpoint, c: *conn_mod.Connection, cid: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        {
+            ep.mu.lockUncancelable(io);
+            defer ep.mu.unlock(io);
+            ep.removeFromTables(c);
+            c.lockForEndpoint();
+            defer c.mu.unlock(io);
+            c.our_scid = .{ .len = @intCast(cid.len) };
+            @memcpy(c.our_scid.bytes[0..cid.len], cid);
+            c.installInitialLocalCid();
+            try c.registerLocalCids(&ep.local_cids);
+        }
+        try putConnection(ep, c, &.{ c.handshake_dcid_hashes[0].?, hashBytes(cid) });
     }
 };
 

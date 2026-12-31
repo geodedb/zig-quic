@@ -39,6 +39,7 @@ pub const AckRange = frame.AckRange;
 pub const AckError = @import("connection/methods_b.zig").AckError;
 pub const ackErrorCloseCode = @import("connection/methods_b.zig").ackErrorCloseCode;
 pub const PmtudState = pmtud_mod.PmtudState;
+pub const LocalCidIndex = @import("connection/local_cid_index.zig").LocalCidIndex(Connection);
 
 /// PATH_CHALLENGE frames for one path: one per PTO within the time limit of
 /// three PTOs (RFC 9000 §8.2.4).
@@ -146,6 +147,13 @@ pub const SockAddr = struct {
             return storage_bytes[8..24];
         }
         return &[_]u8{};
+    }
+
+    /// The UDP port, or 0 when the address family has none.
+    pub fn getPort(self: *const SockAddr) u16 {
+        if (self.family() != posix.AF.INET and self.family() != posix.AF.INET6) return 0;
+        // Both families have it at offset 2, after family:u16.
+        return std.mem.readInt(u16, std.mem.asBytes(&self.storage)[2..4], .big);
     }
 };
 
@@ -304,7 +312,13 @@ const AckDesc = struct { largest: u64, first_range: u64, ranges: []const frame.A
 const stream_mod = @import("connection/stream.zig");
 const ctrl_retx_mod = @import("connection/ctrl_retx.zig");
 const recv_credit_mod = @import("connection/recv_credit.zig");
+const stream_end_mod = @import("connection/stream_end.zig");
+const segment_limit_mod = @import("connection/segment_limit.zig");
 pub const crypto_retx = @import("connection/crypto_retx.zig");
+const stream_retire = @import("connection/stream_retire.zig");
+const stream_discard = @import("connection/stream_discard.zig");
+pub const max_remembered_ends = stream_retire.max_remembered_ends;
+pub const StreamRead = @import("connection/stream.zig").StreamRead;
 /// The size of a full handshake datagram, see crypto_retx.zig.
 pub const handshake_datagram_size = crypto_retx.datagram_size;
 pub const max_retry_token = crypto_retx.max_retry_token;
@@ -515,7 +529,12 @@ pub const Connection = struct {
     /// the endpoint-global map lock has been released. This keeps legacy
     /// connection-local frame handlers single-threaded without letting one
     /// active connection hold Endpoint.mu and block unrelated peers.
+    /// Release it with `unlockRxSerial`.
     endpoint_rx_serial_mu: std.Io.Mutex = std.Io.Mutex.init,
+    /// The application closed the connection and the peer may not be able to
+    /// read 1-RTT packets yet. Whoever holds `endpoint_rx_serial_mu` sends the
+    /// CONNECTION_CLOSE (see `flushEarlyClose`).
+    early_close_requested: std.atomic.Value(bool) = .init(false),
     // CANARY: REQ=REQ-QUIC-HC-137; FEATURE="High-Concurrency Handshake"; ASPECT=TlsContextSerialization; STATUS=TESTED; TEST=pending_hs_send_retry_waits_for_rx_serial_mutex; OWNER=transport; UPDATED=2026-05-28
     /// Serializes access to the vendor TLS Context. The TLS Context documents
     /// processCrypto/pollCrypto as single-threaded and its outbound CRYPTO
@@ -615,6 +634,9 @@ pub const Connection = struct {
     /// and a smaller packet number was protected with the previous keys,
     /// otherwise with the next keys (RFC 9001 §6.3, §6.5).
     rx_key_gen_start_pn: u64 = 0,
+    /// Whether an acknowledgment went out since the current receive keys were
+    /// installed. Until then the peer may not update again (RFC 9001 §6.2).
+    rx_key_gen_acked: bool = false,
     tx_sent_packets_since_key: u64 = 0,
     // Disable automatic key update (replaces QUIC_DISABLE_AUTO_KEY_UPDATE env var)
     disable_auto_key_update: bool = false,
@@ -913,6 +935,8 @@ pub const Connection = struct {
     /// Peer-initiated stream ids opened implicitly (RFC 9000 §3.2) by a
     /// higher-numbered stream and not used yet.
     peer_stream_gaps: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// How the retired streams ended, for a reader that asks late.
+    stream_ends: stream_retire.EndMemory = .{},
     /// Diagnostic counter: streams whose state has been released.
     streams_retired: u64 = 0,
     /// Control frames (MAX_*, RESET_STREAM) in flight by packet number, for
@@ -929,6 +953,15 @@ pub const Connection = struct {
     conn_consumed_total: u64 = 0,
     /// Torn down streams on which the peer may still send.
     aborted_recv: std.AutoHashMapUnmanaged(u64, recv_credit_mod.AbortedRecv) = .empty,
+    /// How many of them we opened.
+    aborted_local: usize = 0,
+    /// Out-of-order segments of all streams (connection/segment_limit.zig).
+    buffered_segments: usize = 0,
+    /// Packets dropped because they would have added too many.
+    segment_refusals: u64 = 0,
+    /// Ends of streams that the peer could not be told yet
+    /// (connection/stream_end.zig).
+    pending_stream_ends: std.ArrayList(stream_end_mod.StreamEnd) = .empty,
     /// When DATA_BLOCKED was last answered.
     data_blocked_answered_ns: i128 = 0,
     // Address validation / anti-amplification
@@ -983,6 +1016,9 @@ pub const Connection = struct {
     path_validation_timer_id: u64 = 0,
     /// True after retries are exhausted without a matching PATH_RESPONSE.
     path_validation_failed: bool = false,
+    /// Hashes of the connection IDs in the map entries that the endpoint made
+    /// together with the connection. The IDs themselves can change later.
+    handshake_dcid_hashes: [2]?u64 = .{ null, null },
     /// Hash of the connection ID in the map entry that the last address
     /// change added for `peer`; null while `peer` is the first address.
     peer_dcid_hash: ?u64 = null,
@@ -990,9 +1026,6 @@ pub const Connection = struct {
     /// §9.3.2). Written like `peer`: under endpoint_rx_serial_mu, Endpoint.mu
     /// and `mu`.
     last_validated_path: ?PeerPath = null,
-    /// Track NEW_TOKEN issuance per RFC 9000 §19.7 (servers advertise address validation tokens).
-    new_token_pending: bool = false,
-    new_token_sent: bool = false,
     // Stateless reset tokens advertised by peer via NEW_CONNECTION_ID
     /// Peer-advertised stateless reset tokens (RFC 9000 §10.3, §19.15).
     reset_tokens: std.ArrayList(ResetTokenEntry) = .empty,
@@ -1058,9 +1091,11 @@ pub const Connection = struct {
     pmtud_timer_id: u64 = 0,
 
     // --- AEAD usage limits (RFC 9001 §6.6) ---
-    /// Total number of 1-RTT packets encrypted with current TX keys (RFC 9001 §6.6 confidentiality limit).
+    /// 1-RTT packets encrypted with the current send keys; restarts with
+    /// each key update (RFC 9001 §6.6 confidentiality limit).
     aead_tx_encrypted_count: u64 = 0,
-    /// Total number of packets that failed authentication on RX (integrity limit counter per §6.6).
+    /// Received packets that failed authentication, across all keys; never
+    /// restarts (RFC 9001 §6.6 integrity limit).
     aead_rx_invalid_count: u64 = 0,
     /// 1-RTT packet protection removals attempted (header protection removal
     /// plus AEAD open, one per key set tried), successful or not. A received
@@ -1068,8 +1103,8 @@ pub const Connection = struct {
     /// work an off-path sender can cause with undecryptable packets.
     rx_short_decrypt_attempts: std.atomic.Value(u64) = .init(0),
     /// Applied limits (derived from cipher suite and optionally overridden by config).
-    aead_confidentiality_limit: u64 = (1 << 23), // AES-GCM default
-    aead_integrity_limit: u64 = (1 << 52),
+    aead_confidentiality_limit: u64 = aes_gcm_confidentiality_limit,
+    aead_integrity_limit: u64 = aes_gcm_integrity_limit,
 
     // --- Negotiated transport parameters (peer provided) ---
     transport_params_applied: bool = false,
@@ -1092,6 +1127,9 @@ pub const Connection = struct {
     /// Active locally issued Connection IDs currently valid for use by peer (sequence space starts at 0).
     /// Index 0 corresponds to the original Source Connection ID (our_scid) used in Initial.
     local_cids: [8]LocalCid = [_]LocalCid{.{}} ** 8,
+    /// Where the endpoint finds this connection by its `local_cids`, while they
+    /// are registered there. Protected by `mu`, as they are.
+    local_cid_index: ?*LocalCidIndex = null,
     /// Peer-advertised destination Connection IDs received via NEW_CONNECTION_ID.
     peer_cids: [8]PeerCid = [_]PeerCid{.{}} ** 8,
     /// Number of entries in local_cids that are considered active (<= active_connection_id_limit, <= local_cids.len).
@@ -1154,6 +1192,9 @@ pub const Connection = struct {
     /// ACK or a STREAM packet carrying a piggybacked ACK.
     pub fn markAppAckSent(self: *Connection) void {
         self.app_ack_eliciting_since_ack = 0;
+        // The ACK covers the packet that started the current receive keys,
+        // and the send keys were updated before it (RFC 9001 §6.2).
+        self.rx_key_gen_acked = true;
     }
 
     /// RFC 9000 §13.2.1 says an endpoint SHOULD ACK after at least two
@@ -1324,6 +1365,7 @@ pub const Connection = struct {
         self.mu_endpoint_waiters = .init(0);
         self.sent_history_mu = std.Io.Mutex.init;
         self.endpoint_rx_serial_mu = std.Io.Mutex.init;
+        self.early_close_requested = .init(false);
         self.tls_context_mu = std.Io.Mutex.init;
         self.id = 0;
         self.role = role;
@@ -1464,10 +1506,9 @@ pub const Connection = struct {
         self.path_validation_limit_ns = 0;
         self.path_validation_timer_id = 0;
         self.path_validation_failed = false;
+        self.handshake_dcid_hashes = .{ null, null };
         self.peer_dcid_hash = null;
         self.last_validated_path = null;
-        self.new_token_pending = false;
-        self.new_token_sent = false;
         self.reset_tokens = .empty;
         // CC default to NewReno; endpoint can flip use_cubic.
         self.use_cubic = false;
@@ -1499,6 +1540,7 @@ pub const Connection = struct {
         self.tx_key_gen = 0;
         self.rx_key_gen = 0;
         self.rx_key_gen_start_pn = 0;
+        self.rx_key_gen_acked = false;
         self.tx_sent_packets_since_key = 0;
         self.last_stream_data_blocked_limit = 0;
         self.last_data_blocked_limit = 0;
@@ -1511,6 +1553,7 @@ pub const Connection = struct {
         self.peer_stream_next = .{ 0, 0 };
         self.peer_streams_retired = .{ 0, 0 };
         self.peer_stream_gaps = .empty;
+        self.stream_ends = .{};
         self.streams_retired = 0;
         self.ctrl_retx = .empty;
         self.tx_sent_bytes_since_key = 0;
@@ -1550,6 +1593,7 @@ pub const Connection = struct {
         self.app_echo_sent = false;
         // Initialize connection ID management
         self.local_cids = [_]LocalCid{.{}} ** 8;
+        self.local_cid_index = null;
         self.peer_cids = [_]PeerCid{.{}} ** 8;
         self.active_local_cids = 1;
         self.active_peer_cid_sequence = null;
@@ -1584,6 +1628,10 @@ pub const Connection = struct {
         self.conn_recv_highest_total = 0;
         self.conn_consumed_total = 0;
         self.aborted_recv = .empty;
+        self.aborted_local = 0;
+        self.pending_stream_ends = .empty;
+        self.buffered_segments = 0;
+        self.segment_refusals = 0;
         self.data_blocked_answered_ns = 0;
         self.address_validated = (role == .Client); // Clients don't need address validation
         self.bytes_rx_unvalidated = 0;
@@ -1626,8 +1674,8 @@ pub const Connection = struct {
         self.aead_tx_encrypted_count = 0;
         self.aead_rx_invalid_count = 0;
         self.rx_short_decrypt_attempts = .init(0);
-        self.aead_confidentiality_limit = (1 << 23);
-        self.aead_integrity_limit = (1 << 52);
+        self.aead_confidentiality_limit = aes_gcm_confidentiality_limit;
+        self.aead_integrity_limit = aes_gcm_integrity_limit;
         // Initialize transport params
         self.transport_params_applied = false;
         self.ack_delay_exponent = 3;
@@ -1655,14 +1703,14 @@ pub const Connection = struct {
     /// This updates the TLS context so ClientHello includes SNI and hostname checks run.
     pub fn setServerName(self: *Connection, server_name: []const u8) !void {
         if (server_name.len == 0) return;
-        if (self.server_name) |old| {
-            self.allocator.free(old);
-        }
+        // Without memory the previous name stays valid.
         const owned = try self.allocator.dupe(u8, server_name);
+        const old = self.server_name;
         self.server_name = owned;
         if (self.tls_context) |tls_ctx| {
             tls_ctx.config.server_name = owned;
         }
+        if (old) |name| self.allocator.free(name);
     }
 
     /// Release resources held by this Connection (payloads, maps, TLS state).
@@ -1670,6 +1718,9 @@ pub const Connection = struct {
     pub fn deinit(self: *Connection) void {
         if (self.deinit_called) return;
         self.deinit_called = true;
+        // The endpoint has done this already, unless it failed to set the
+        // connection up. An entry must not outlive its connection.
+        self.unregisterLocalCids();
         // Not earlier: until here a closed connection holds its memory.
         self.releaseUnvalidatedSlot();
         self.releaseOpenSlot();
@@ -1806,10 +1857,13 @@ pub const Connection = struct {
                 s.deinit(self.allocator);
             }
             self.streams_rx.deinit();
+            self.buffered_segments = 0;
         }
         if (self.stream_txs_init) self.stream_txs.deinit();
         self.peer_stream_gaps.deinit(self.allocator.*);
         self.aborted_recv.deinit(self.allocator.*);
+        self.stream_ends.deinit(self.allocator.*);
+        self.pending_stream_ends.deinit(self.allocator.*);
         self.deinitControlTracking();
         self.retx_diag.deinit(self.allocator.*);
         if (self.app_stream_retx_init) {
@@ -2133,7 +2187,10 @@ pub const Connection = struct {
     /// Peers can later retire sequence 0 and switch to CIDs we advertise with
     /// NEW_CONNECTION_ID. Keeping sequence 0 in the same inventory as later
     /// local CIDs lets lookup and lifecycle code reason over one active set.
+    ///
+    /// Call it before `registerLocalCids`.
     pub fn installInitialLocalCid(self: *Connection) void {
+        std.debug.assert(self.local_cid_index == null);
         self.local_cids[0] = .{};
         self.local_cids[0].in_use = true;
         self.local_cids[0].sequence = 0;
@@ -2147,6 +2204,33 @@ pub const Connection = struct {
         self.active_local_cids = @max(self.active_local_cids, 1);
         self.next_cid_sequence = @max(self.next_cid_sequence, 1);
         self.issued_cids = @max(self.issued_cids, 1);
+    }
+
+    /// Let `index` lead to this connection by each of its connection IDs, those
+    /// that it issues later included. On failure none of them is registered.
+    /// Caller holds `mu`, or nobody else has the connection yet.
+    pub fn registerLocalCids(self: *Connection, index: *LocalCidIndex) !void {
+        std.debug.assert(self.local_cid_index == null);
+        for (&self.local_cids, 0..) |*local, i| {
+            if (!local.in_use) continue;
+            index.add(local.cid.bytes[0..local.cid.len], self) catch |err| {
+                for (self.local_cids[0..i]) |*added| {
+                    if (added.in_use) index.remove(added.cid.bytes[0..added.cid.len], self);
+                }
+                return err;
+            };
+        }
+        self.local_cid_index = index;
+    }
+
+    /// Undo `registerLocalCids`. IDs that are issued from now on are not
+    /// registered either. Repeatable; caller as there.
+    pub fn unregisterLocalCids(self: *Connection) void {
+        const index = self.local_cid_index orelse return;
+        self.local_cid_index = null;
+        for (&self.local_cids) |*local| {
+            if (local.in_use) index.remove(local.cid.bytes[0..local.cid.len], self);
+        }
     }
 
     /// Return the DCID length if a short-header packet targets any active local
@@ -2284,10 +2368,11 @@ pub const Connection = struct {
     /// application work without participating in QUIC's connection lock order.
     ///
     /// It runs inside a poll, on a thread that holds a reference to the
-    /// connection. It must not connect, destroy a connection or poll on the
-    /// same endpoint: that can wait for this thread itself. `ctx` must outlive
-    /// the connection, because clearRxReadyNotifier does not wait for a
-    /// callback that is running.
+    /// connection: only hand over the work. It must not connect, destroy a
+    /// connection or poll on the same endpoint: that can wait for this thread
+    /// itself. The server objects of `transport.zig` wait for polls and return
+    /// `error.CalledFromPoll` here. `ctx` must outlive the connection, because
+    /// clearRxReadyNotifier does not wait for a callback that is running.
     pub fn setRxReadyNotifier(
         self: *Connection,
         ctx: *anyopaque,
@@ -2386,6 +2471,15 @@ pub const Connection = struct {
         const ctx = self.close_notify_ctx orelse return;
         f(ctx, self);
     }
+
+    /// AEAD_AES_128_GCM and AEAD_AES_256_GCM limits for packets of any size
+    /// (RFC 9001 §6.6, Appendix B.1): packets encrypted with one key, and
+    /// packets that fail authentication in one connection.
+    pub const aes_gcm_confidentiality_limit: u64 = 1 << 23;
+    pub const aes_gcm_integrity_limit: u64 = 1 << 52;
+    /// Transport error codes for key updates and AEAD limits (RFC 9000 §20.1).
+    pub const key_update_error_code: u64 = 0x0e;
+    pub const aead_limit_reached_code: u64 = 0x0f;
 
     /// Configure optional AEAD usage limits overriding cipher defaults (tests / policy tuning).
     pub fn setAeadUsageLimits(self: *Connection, conf_limit: ?u64, integ_limit: ?u64) void {
@@ -2516,9 +2610,12 @@ pub const Connection = struct {
     const methods_a = @import("connection/methods_a.zig").bind(@This());
     const methods_b = @import("connection/methods_b.zig").bind(@This());
     const methods_c = @import("connection/methods_c.zig").bind(@This());
-    const methods_retire = @import("connection/stream_retire.zig").bind(@This());
+    const methods_retire = stream_retire.bind(@This());
+    const methods_discard = stream_discard.bind(@This());
     const methods_writable = @import("connection/writable.zig").bind(@This());
     const methods_credit = recv_credit_mod.bind(@This());
+    const methods_stream_end = stream_end_mod.bind(@This());
+    const methods_segments = segment_limit_mod.bind(@This());
     const methods_ctrl = ctrl_retx_mod.bind(@This());
     const methods_crypto = crypto_retx.bind(@This());
 
@@ -2623,6 +2720,8 @@ pub const Connection = struct {
     pub const sendPtoProbeInitial = methods_crypto.sendPtoProbeInitial;
     pub const sendPtoProbeHandshake = methods_crypto.sendPtoProbeHandshake;
     pub const canSendCrypto = methods_crypto.canSendCrypto;
+    pub const flushEarlyClose = methods_crypto.flushEarlyClose;
+    pub const unlockRxSerial = methods_crypto.unlockRxSerial;
     pub const handshakeProbeBlocked = methods_crypto.handshakeProbeBlocked;
     pub const handshakePtoDeadlineNs = methods_crypto.handshakePtoDeadlineNs;
     pub const handshakePtoDeadlineLazy = methods_crypto.handshakePtoDeadlineLazy;
@@ -2639,6 +2738,8 @@ pub const Connection = struct {
     pub const resetCryptoRecovery = methods_crypto.resetCryptoRecovery;
     pub const sendPtoProbeApp = methods_b.sendPtoProbeApp;
     pub const sendConnectionClose = methods_b.sendConnectionClose;
+    pub const closeByApplication = methods_b.closeByApplication;
+    pub const readStreamResult = methods_b.readStreamResult;
     pub const deriveHandshakeKeys = methods_b.deriveHandshakeKeys;
     pub const deriveAppKeys = methods_b.deriveAppKeys;
     pub const shortHeaderDcid = methods_b.shortHeaderDcid;
@@ -2646,20 +2747,29 @@ pub const Connection = struct {
     pub const maybeTriggerKeyUpdateOnSend = methods_b.maybeTriggerKeyUpdateOnSend;
     pub const maybeFinalizeKeyUpdateOnAck = methods_b.maybeFinalizeKeyUpdateOnAck;
     pub const syncTxKeysAfterRxUpdate = methods_b.syncTxKeysAfterRxUpdate;
+    pub const peerKeyUpdateAllowed = methods_b.peerKeyUpdateAllowed;
+    pub const enforceConfidentialityLimit = methods_b.enforceConfidentialityLimit;
 
     pub const readAnyStream = methods_c.readAnyStream;
     pub const onShortHeaderPacketSent = methods_c.onShortHeaderPacketSent;
     pub const sendPmtudProbe = methods_c.sendPmtudProbe;
     pub const onIcmpPacketTooBig = methods_c.onIcmpPacketTooBig;
     pub const onAeadAuthFailure = methods_c.onAeadAuthFailure;
+    pub const countAeadAuthFailure = methods_c.countAeadAuthFailure;
     pub const onPacketSent = methods_c.onPacketSent;
     pub const ensureStreamTxInit = methods_c.ensureStreamTxInit;
     pub const ensureStreamRx = methods_c.ensureStreamRx;
     pub const isPeerInitiatedStream = methods_c.isPeerInitiatedStream;
     pub const validatePeerStreamLimit = methods_c.validatePeerStreamLimit;
+    pub const validateRecvStream = methods_c.validateRecvStream;
+    pub const validateSendStream = methods_c.validateSendStream;
     pub const isStreamKnown = methods_c.isStreamKnown;
     pub const queueIncomingStream = methods_c.queueIncomingStream;
     pub const acceptStream = methods_c.acceptStream;
+    pub const acceptNewStream = methods_c.acceptNewStream;
+    pub const unqueueIncomingStream = methods_c.unqueueIncomingStream;
+    pub const discardStream = methods_discard.discardStream;
+    pub const creditDropped = methods_discard.creditDropped;
     pub const hasIncomingStreams = methods_c.hasIncomingStreams;
     pub const getFirstStream = methods_c.getFirstStream;
     pub const initialPeerStreamLimit = methods_c.initialPeerStreamLimit;
@@ -2676,10 +2786,14 @@ pub const Connection = struct {
     pub const acquireLocalCid = methods_c.acquireLocalCid;
     pub const issueNewConnectionIdRotating = methods_c.issueNewConnectionIdRotating;
 
+    pub const hasStreamState = methods_retire.hasStreamState;
+    pub const retireResetStream = methods_retire.retireResetStream;
     pub const isStreamRetired = methods_retire.isStreamRetired;
     pub const admitStream = methods_retire.admitStream;
     pub const maybeRetireStream = methods_retire.maybeRetireStream;
+    pub const returnStreamSlot = methods_retire.returnStreamSlot;
     pub const releaseStreamState = methods_retire.releaseStreamState;
+    pub const retiredStreamEnd = methods_retire.retiredStreamEnd;
     pub const noteStreamPacketTracked = methods_retire.noteStreamPacketTracked;
     pub const noteStreamPacketReleased = methods_retire.noteStreamPacketReleased;
     pub const maybeSendMaxStreams = methods_retire.maybeSendMaxStreams;
@@ -2688,8 +2802,16 @@ pub const Connection = struct {
     pub const creditDiscarded = methods_credit.creditDiscarded;
     pub const flushMaxData = methods_credit.flushMaxData;
     pub const onDataBlocked = methods_credit.onDataBlocked;
+    pub const max_aborted_local_streams = recv_credit_mod.max_aborted_local_streams;
     pub const noteStreamAborted = methods_credit.noteStreamAborted;
+    pub const tooManyAbortedStreams = methods_credit.tooManyAbortedStreams;
     pub const dropRetiredData = methods_credit.dropRetiredData;
+    pub const max_buffered_segments = segment_limit_mod.max_buffered_segments;
+    pub const countSegments = methods_segments.countSegments;
+    pub const refusesForSegments = methods_segments.refusesForSegments;
+    pub const unendedSendSize = methods_stream_end.unendedSendSize;
+    pub const endStreamAtPeer = methods_stream_end.endStreamAtPeer;
+    pub const flushStreamEnds = methods_stream_end.flushStreamEnds;
     pub const requirePeerStreamCredit = methods_writable.requirePeerStreamCredit;
     pub const waitForCredit = methods_writable.waitForCredit;
     pub const wakeStream = methods_writable.wakeStream;

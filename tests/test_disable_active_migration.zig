@@ -2,6 +2,7 @@ const std = @import("std");
 const api = @import("quic_api");
 const conn_mod = @import("quic_conn");
 const endpoint = @import("quic_endpoint");
+const packet = @import("quic_packet");
 const handshake = @import("handshake_integration");
 const transport_params = @import("transport_params");
 
@@ -44,18 +45,21 @@ test "disable_active_migration rejects peer address changes instead of validatin
     ep.test_capture_enabled = true;
     ep.captureClear();
 
-    var conn = try ep.connectClient("127.0.0.1:4433");
+    const conn = try ep.connectClient("127.0.0.1:4433");
     const original_peer = conn.peer;
     conn.address_validated = true;
     conn.app_tx_keys = .{ .key = .{0} ** 16, .iv = .{0} ** 12, .hp = .{0} ** 16 };
     conn.app_rx_keys = conn.app_tx_keys;
-    conn.our_scid.len = 4;
-    std.mem.copyForwards(u8, conn.our_scid.bytes[0..4], "DMIG");
+    try endpoint.testing_hooks.replaceInitialCid(&ep, conn, "DMIG");
+    conn.peer_finished_verified = true;
+    ep.captureClear();
 
-    var probe: [8]u8 = .{0} ** 8;
-    probe[0] = 0x40;
-    std.mem.copyForwards(u8, probe[1..5], conn.our_scid.bytes[0..4]);
-    ep.testInject(fakePeer(99, 4433), &probe);
+    // An authentic packet: a PING, padded so that header protection has a sample.
+    const keys = conn.app_rx_keys.?;
+    const ping = [_]u8{0x01} ++ [_]u8{0x00} ** 15;
+    const probe = try packet.encodeShortProtected(allocator, "DMIG", 0, 2, &ping, .{ .key = keys.key, .iv = keys.iv, .hp = keys.hp }, false);
+    defer allocator.free(probe);
+    ep.testInject(fakePeer(99, 4433), probe);
 
     try std.testing.expect(conn_mod.SockAddr.eq(&conn.peer, &original_peer));
     try std.testing.expect(conn.address_validated);

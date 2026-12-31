@@ -90,6 +90,7 @@ pub fn connectTo(peer: conn_mod.SockAddr, sock_fd: std.posix.socket_t) conn_mod.
 /// - cfg: QUIC configuration
 /// - version: QUIC version to use (v1 or v2)
 /// - conns_map: Connection lookup table (will be registered with both DCID and SCID)
+/// - local_cids: Where short-header packets find the connection by its IDs
 /// - peer_hash: Hash of peer address
 ///
 /// Returns:
@@ -103,6 +104,7 @@ pub fn createClientConnection(
     cfg: anytype,
     version: u32,
     conns_map: anytype,
+    local_cids: *conn_mod.LocalCidIndex,
     peer_hash: u64,
 ) !*conn_mod.Connection {
     const c = try allocator.*.create(conn_mod.Connection);
@@ -157,6 +159,8 @@ pub fn createClientConnection(
     try generateRandomCid(c.our_scid.bytes[0..c.our_scid.len]);
     c.installInitialLocalCid();
 
+    try c.registerLocalCids(local_cids);
+
     // Map by both dcid and scid to find VN/HS
     const key_d = types.Key{
         .peer_hash = peer_hash,
@@ -166,6 +170,7 @@ pub fn createClientConnection(
         .peer_hash = peer_hash,
         .dcid_hash = hashBytes(c.our_scid.bytes[0..c.our_scid.len]),
     };
+    c.handshake_dcid_hashes = .{ key_d.dcid_hash, key_s.dcid_hash };
     conns_map.put(key_d, c) catch return error.OutOfMemory;
     conns_map.put(key_s, c) catch {
         _ = conns_map.remove(key_d);

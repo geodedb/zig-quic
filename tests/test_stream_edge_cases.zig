@@ -69,12 +69,12 @@ test "stream: out-of-order reassembly drains contiguous data after sorting" {
     var rx = conn_mod.StreamRx.init();
     defer rx.deinit(&alloc);
 
-    rx.insert(&alloc, 6, "ghi");
-    rx.insert(&alloc, 3, "def");
-    rx.insert(&alloc, 0, "abc");
-    rx.insert(&alloc, 9, "jkl");
+    try rx.insert(&alloc, 6, "ghi");
+    try rx.insert(&alloc, 3, "def");
+    try rx.insert(&alloc, 0, "abc");
+    try rx.insert(&alloc, 9, "jkl");
 
-    rx.tryDrain(&alloc);
+    try rx.tryDrain(&alloc);
 
     try std.testing.expectEqual(@as(u64, 12), rx.recv_off);
     try std.testing.expectEqual(@as(usize, 0), rx.bufs.items.len);
@@ -88,8 +88,8 @@ test "stream: reads advance cursor without shifting remaining inbox each time" {
     var rx = conn_mod.StreamRx.init();
     defer rx.deinit(&alloc);
 
-    rx.insert(&alloc, 0, "abcdef");
-    rx.tryDrain(&alloc);
+    try rx.insert(&alloc, 0, "abcdef");
+    try rx.tryDrain(&alloc);
 
     var out: [2]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 2), rx.readInto(&out));

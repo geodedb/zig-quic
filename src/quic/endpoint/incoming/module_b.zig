@@ -5,7 +5,6 @@ const logger = @import("quic_logger");
 const conn_mod = @import("quic_conn");
 const packet = @import("packet");
 const cfg = @import("config");
-const endpoint_types = @import("types");
 const posix = std.posix;
 const key_schedule = @import("vendor_ztls_key_schedule");
 const crypto = @import("crypto_quic");
@@ -29,23 +28,12 @@ fn invalidSocket() posix.socket_t {
     }
 }
 
-inline fn hashBytes(b: []const u8) u64 {
-    var h = std.hash.Wyhash.init(0); // fips-exempt: non-security — Wyhash connection-ID map key, not a FIPS algorithm.
-    h.update(b);
-    return h.final();
-}
-
 fn hashForSecret(secret: *const key_schedule.Secret) !key_schedule.Hash {
     return switch (secret.len) {
         32 => .sha256,
         48 => .sha384,
         else => error.InvalidSecretLength,
     };
-}
-
-inline fn hashSockaddr(sa: *const posix.sockaddr.storage, len: u32) u64 {
-    const bytes = std.mem.asBytes(sa)[0..@intCast(len)];
-    return hashBytes(bytes);
 }
 
 // CANARY: REQ=REQ-QUIC-HC-081; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeSendAccounting; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-27
@@ -89,57 +77,6 @@ fn failHandshake(ctx: *RxContext, conn: *conn_mod.Connection, peer: conn_mod.Soc
         .cfg = ctx.cfg,
     };
     handshake_integration.failHandshake(&hs_ctx, err, code);
-}
-
-pub fn processHandshake(
-    ctx: *RxContext,
-    peer: conn_mod.SockAddr,
-    bytes: []const u8,
-    version: u32,
-    ecn_bits: ?u8,
-    send_fn: SendFn,
-) void {
-    _ = version; // Currently unused, but reserved for version negotiation
-
-    // Parse Handshake header to extract DCID and SCID
-    const header = parseHandshakeHeader(bytes) catch return;
-
-    // Look up connection by peer hash + DCID
-    const ph = hashSockaddr(&peer.storage, peer.len);
-    const key = endpoint_types.Key{ .peer_hash = ph, .dcid_hash = hashBytes(header.dcid) };
-
-    logger.debugPrint("processHandshake: Looking up conn with peer_hash={X:0>16}, DCID len={}, DCID hash={X:0>16}\n", .{ ph, header.dcid.len, hashBytes(header.dcid) });
-
-    var c_ptr = ctx.conns.getPtr(key);
-
-    // Debug: Print all registered connections if lookup fails
-    if (c_ptr == null) {
-        logger.debugPrint("processHandshake: Connection not found. Registered connections:\n", .{});
-        var iter = ctx.conns.iterator();
-        while (iter.next()) |entry| {
-            logger.debugPrint("  Key: peer_hash={X:0>16}, dcid_hash={X:0>16}, conn={*}\n", .{ entry.key_ptr.peer_hash, entry.key_ptr.dcid_hash, entry.value_ptr.* });
-        }
-    }
-
-    // Fallback: If lookup failed and DCID is empty, find connection by peer address alone
-    // This handles the case where client sends empty DCID in Handshake packets
-    if (c_ptr == null and header.dcid.len == 0) {
-        var iter = ctx.conns.iterator();
-        while (iter.next()) |entry| {
-            if (entry.key_ptr.peer_hash == ph) {
-                c_ptr = entry.value_ptr;
-                break;
-            }
-        }
-    }
-
-    const conn = (if (c_ptr) |p| p.* else null) orelse {
-        // No connection found - ignore packet
-        logger.debugPrint("processHandshake: Connection not found for Handshake packet\n", .{});
-        return;
-    };
-
-    processHandshakeResolvedWithHeader(ctx, peer, bytes, ecn_bits, send_fn, conn, header);
 }
 
 // CANARY: REQ=REQ-QUIC-HC-066; FEATURE="QUIC High-Concurrency Requests"; ASPECT=HandshakeLockSplit; STATUS=IMPL; OWNER=transport; UPDATED=2026-05-26
@@ -196,7 +133,9 @@ fn processHandshakeResolvedWithHeader(
         if (conn.*.pn_handshake.have_any) conn.*.pn_handshake.max else 0,
     ) catch |err| {
         logger.debugPrint("processHandshake: Decryption failed: {}\n", .{err});
-        conn.*.onAeadAuthFailure();
+        if (conn.countAeadAuthFailure()) {
+            failHandshake(ctx, conn, peer, send_fn, error.AeadLimitReached, conn_mod.Connection.aead_limit_reached_code);
+        }
         return;
     };
     defer ctx.allocator.free(decrypted.payload);
@@ -806,6 +745,7 @@ pub fn promoteToNextKeys(
     conn.rx_key_phase = !conn.rx_key_phase;
     conn.rx_key_gen += 1;
     conn.rx_key_gen_start_pn = first_pn;
+    conn.rx_key_gen_acked = false;
 
     logger.debugPrint("[PHASE57-HP-PRESERVE] HP key preserved during promotion (not rotated per RFC 9001 §6)\n", .{});
 

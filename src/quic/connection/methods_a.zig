@@ -20,7 +20,8 @@ pub fn bind(comptime Connection: type) type {
         // SONNY-6649), so this bounds the gaps in the received data, not the
         // STREAM frames: a peer has to leave 16384 holes to reach it, while
         // per-segment overhead under a flood of tiny gapped segments stays
-        // bounded.
+        // bounded. For all streams of a connection together see
+        // segment_limit.zig.
         const max_ooo_segments: usize = 16384;
 
         // Maximum number of received DATAGRAM frames buffered for the application
@@ -232,6 +233,7 @@ pub fn bind(comptime Connection: type) type {
             const pending_new_cid = self.pending_new_cid;
             errdefer self.pending_new_cid = pending_new_cid;
             _ = try self.writePendingNewConnectionIds(w, 4);
+            const max_streams = self.local_max_streams_bidi;
 
             logger.debugPrint("Server: Sending control frames ({} bytes):", .{frames_list.items.len});
             for (frames_list.items) |b| logger.debugPrint(" 0x{X:0>2}", .{b});
@@ -262,6 +264,7 @@ pub fn bind(comptime Connection: type) type {
             self.noteControlPacket(sent_pn, frames_list.items);
             self.onShortHeaderPacketSent(pkt.len, true);
             self.handshake_done_pn = sent_pn;
+            self.last_sent_max_streams_bidi = @max(self.last_sent_max_streams_bidi, max_streams);
 
             self.initial_keys_dropped = true;
             self.initial_rx_keys = null;
@@ -1057,17 +1060,18 @@ pub fn bind(comptime Connection: type) type {
             // CWE-400 mitigation: Validate peer-initiated streams don't exceed our limits.
             // RFC 9000 §4.6: Peers MUST NOT exceed our advertised MAX_STREAMS limits.
             // If exceeded, this is a STREAM_LIMIT_ERROR (0x04) per RFC 9000 §20.
-            try self.validatePeerStreamLimit(stream_id);
+            // A stream that we did not open is STREAM_STATE_ERROR (§19.8).
+            try self.validateRecvStream(stream_id);
 
             // Data for a retired stream was already delivered; the frame is
             // still acknowledged by the caller (SONNY-6478).
-            if (!self.admitStream(stream_id)) {
+            if (!try self.admitStream(stream_id)) {
                 const end_off = std.math.add(u64, offset, @as(u64, data.len)) catch return error.FlowControlError;
                 return self.dropRetiredData(stream_id, end_off, fin);
             }
 
             logger.debugPrint("Calling ensureStreamRx({})...\n", .{stream_id});
-            const s = self.ensureStreamRx(stream_id);
+            const s = try self.ensureStreamRx(stream_id);
             logger.debugPrint("After ensureStreamRx: streams_rx now has {} entries\n", .{self.streams_rx.count()});
             // RFC 9000 §4.5: data past a known final size, or a FIN with a
             // different one, is FINAL_SIZE_ERROR, also once the stream was
@@ -1101,6 +1105,11 @@ pub fn bind(comptime Connection: type) type {
                 // holds each one once.
                 if (offset > s.recv_off and data.len > 0) {
                     if (s.bufs.items.len >= max_ooo_segments) return error.FlowControlError;
+                    // The same for all streams together. Packets that would
+                    // get there are dropped earlier (refusesForSegments), so
+                    // only frames that hide from that check end up here. The
+                    // peer broke no limit we told it, hence INTERNAL_ERROR.
+                    if (self.buffered_segments >= Connection.max_buffered_segments and s.addsSegment(offset, data.len)) return error.TooManySegments;
                 }
 
                 // Connection-level flow control: the sum of the highest received
@@ -1113,19 +1122,19 @@ pub fn bind(comptime Connection: type) type {
                 }
             }
 
-            // PHASE 57 PART 6: Always re-queue streams when new data arrives
-            // This matches the design intent from Phase 42 Part 15 (see queueIncomingStream comment)
-            // The application drains the queue via acceptStream() in a tight loop, so duplicates
-            // are processed quickly and provide notification that more data is available.
+            // Below, this data then counts as delivered already.
+            if (s.discarded) s.recv_off = s.highest_off;
 
+            const readable_to = s.recv_off;
             if (fin) {
                 const end_off: u64 = offset + @as(u64, data.len);
                 try s.recordFin(end_off);
                 wake_readers = true;
             }
             if (data.len > 0) {
-                s.insert(self.allocator, offset, data);
-                s.tryDrain(self.allocator);
+                defer self.countSegments(s);
+                try s.insert(self.allocator, offset, data);
+                try s.tryDrain(self.allocator);
                 if (s.available() > 0) wake_readers = true;
                 logger.debugPrint("[STREAM-RX-AFTER] id={} recv_off={} inbox_len={} bufs={} fin_off={?}\n", .{ stream_id, s.recv_off, s.inbox.items.len, s.bufs.items.len, s.fin_off });
             }
@@ -1139,11 +1148,18 @@ pub fn bind(comptime Connection: type) type {
                 self.stream_recv_fin = false;
             }
 
-            // Queue stream every time new data arrives (not just first time)
+            // Queue the stream when it has new data to read (not just the
+            // first time), unless it waits in the queue already. Empty and
+            // repeated frames bring nothing new. A stream that ends without
+            // data is queued for its end, or nobody would hear of it.
             const is_peer_initiated = self.isPeerInitiatedStream(stream_id);
-            const has_data_now = (s.available() > 0);
+            const has_new_data = s.recv_off > readable_to;
+            const ended_unseen = s.fin_off == 0 and !s.offered;
 
-            if (is_peer_initiated and has_data_now) {
+            // Not after acceptNewStream, which returns each stream once, and
+            // not if nobody reads the stream.
+            const wanted = is_peer_initiated and !s.accepted and !s.discarded;
+            if (wanted and (has_new_data or ended_unseen) and !s.queued) {
                 try self.queueIncomingStream(stream_id);
                 logger.debugPrint("[P57-6-QUEUE] Stream {} queued ({} bytes in inbox, {} total in queue)\n", .{ stream_id, s.available(), self.incoming_stream_queue.items.len });
             }
@@ -1164,6 +1180,8 @@ pub fn bind(comptime Connection: type) type {
             // causing FINAL_SIZE_ERROR because the client sees two different final sizes (11 vs actual).
             // Applications should handle their own echo logic (see cmd/quic-server.zig).
             _ = self.app_echo_sent; // Suppress unused field warning
+            // Other data returns its credit when it is read.
+            if (s.discarded) self.creditDropped(stream_id, s);
             // A FIN arriving after the application read everything finishes
             // the receive side (RFC 9000 §3.2 Data Read).
             if (s.state.terminal()) self.maybeRetireStream(stream_id);

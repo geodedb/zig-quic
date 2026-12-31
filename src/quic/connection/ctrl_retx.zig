@@ -6,7 +6,8 @@
 //! MAX_DATA, MAX_STREAM_DATA and MAX_STREAMS are sent again when the packet
 //! carrying them is lost, with the CURRENT value, not the lost one;
 //! MAX_STREAM_DATA only while the stream's receive side still needs credit
-//! (before Size Known). RESET_STREAM is sent again as is until acknowledged.
+//! (before Size Known). RESET_STREAM is sent again as is until acknowledged,
+//! and STOP_SENDING until the peer ended the stream.
 //! NEW_CONNECTION_ID is sent again while the connection ID is not retired,
 //! and RETIRE_CONNECTION_ID as is (SONNY-6655).
 //! Each 1-RTT packet that carried one of these frames is recorded under its
@@ -29,6 +30,8 @@ pub const Entry = struct {
     msd_streams: []u64 = &.{},
     /// RESET_STREAM frames the packet carried (owned).
     resets: []frame.ResetStream = &.{},
+    /// STOP_SENDING frames the packet carried (owned).
+    stops: []frame.StopSending = &.{},
     /// Sequence numbers of the NEW_CONNECTION_ID frames the packet carried
     /// (owned).
     new_cids: []u64 = &.{},
@@ -39,6 +42,7 @@ pub const Entry = struct {
     pub fn deinit(self: *Entry, alloc: std.mem.Allocator) void {
         if (self.msd_streams.len > 0) alloc.free(self.msd_streams);
         if (self.resets.len > 0) alloc.free(self.resets);
+        if (self.stops.len > 0) alloc.free(self.stops);
         if (self.new_cids.len > 0) alloc.free(self.new_cids);
         if (self.retire_cids.len > 0) alloc.free(self.retire_cids);
         self.* = .{};
@@ -52,6 +56,7 @@ pub fn bind(comptime Connection: type) type {
             var entry: Entry = .{};
             var n_msd: usize = 0;
             var n_reset: usize = 0;
+            var n_stop: usize = 0;
             var n_new_cid: usize = 0;
             var n_retire_cid: usize = 0;
             var off: usize = 0;
@@ -65,20 +70,23 @@ pub fn bind(comptime Connection: type) type {
                     .max_streams_uni => entry.max_streams_uni = true,
                     .max_stream_data => n_msd += 1,
                     .reset_stream => n_reset += 1,
+                    .stop_sending => n_stop += 1,
                     .new_connection_id => n_new_cid += 1,
                     .retire_connection_id => n_retire_cid += 1,
                     else => {},
                 }
             }
             if (!entry.max_data and !entry.max_streams_bidi and !entry.max_streams_uni and n_msd == 0 and n_reset == 0 and
-                n_new_cid == 0 and n_retire_cid == 0) return;
+                n_stop == 0 and n_new_cid == 0 and n_retire_cid == 0) return;
             const alloc = self.allocator.*;
             entry.msd_streams = alloc.alloc(u64, n_msd) catch &.{};
             entry.resets = alloc.alloc(frame.ResetStream, n_reset) catch &.{};
+            entry.stops = alloc.alloc(frame.StopSending, n_stop) catch &.{};
             entry.new_cids = alloc.alloc(u64, n_new_cid) catch &.{};
             entry.retire_cids = alloc.alloc(u64, n_retire_cid) catch &.{};
             var i_msd: usize = 0;
             var i_reset: usize = 0;
+            var i_stop: usize = 0;
             var i_new_cid: usize = 0;
             var i_retire_cid: usize = 0;
             off = 0;
@@ -94,6 +102,10 @@ pub fn bind(comptime Connection: type) type {
                     .reset_stream => |r| if (i_reset < entry.resets.len) {
                         entry.resets[i_reset] = r;
                         i_reset += 1;
+                    },
+                    .stop_sending => |s| if (i_stop < entry.stops.len) {
+                        entry.stops[i_stop] = s;
+                        i_stop += 1;
                     },
                     .new_connection_id => |n| if (i_new_cid < entry.new_cids.len) {
                         entry.new_cids[i_new_cid] = n.sequence;
@@ -130,6 +142,7 @@ pub fn bind(comptime Connection: type) type {
             onAckHandshakeDone(self, intervals, largest_acked, recovery_reported_loss);
             // Retirements not sent when they were queued (no packet went out).
             if (self.pending_retire_len > 0) flushPendingRetireConnectionIds(self);
+            self.flushStreamEnds();
             if (self.ctrl_retx.count() == 0) return;
             const alloc = self.allocator.*;
             var lost: std.ArrayList(Entry) = .empty;
@@ -217,6 +230,11 @@ pub fn bind(comptime Connection: type) type {
                     rx.last_sent_max_stream_data = @max(rx.last_sent_max_stream_data, rx.local_max_stream_data);
                 }
                 for (e.resets) |r| put(self, &w, &buf, .{ .reset_stream = r });
+                for (e.stops) |s| {
+                    // Not once the final size is known (RFC 9000 §13.3). Only
+                    // torn-down streams are stopped.
+                    if (self.aborted_recv.contains(s.stream_id)) put(self, &w, &buf, .{ .stop_sending = s });
+                }
                 for (e.new_cids) |seq| {
                     // Not once the peer retired it (RFC 9000 §13.3).
                     for (self.local_cids) |lc| {

@@ -85,6 +85,26 @@ fn teardown(c: *Connection, id: u64) void {
     c.teardownStream(id);
 }
 
+/// Make `c` ignore STOP_SENDING for `id`, like a peer that goes on sending.
+/// Its own bookkeeping does not know of the frames that a test makes up.
+fn ignoreStop(c: *Connection, id: u64) void {
+    if (id == 0) c.stream_send_state = .DataSent else c.stream_txs.getPtr(id).?.state = .DataSent;
+}
+
+fn dropPacket(_: *anyopaque, _: *Connection, data: []const u8) anyerror!usize {
+    return data.len;
+}
+
+/// Tear `id` down without the peer hearing of it, now or later.
+fn teardownUnheard(c: *Connection, id: u64) void {
+    const ctx = c.sender_ctx.?;
+    const send_fn = c.sender_fn.?;
+    c.setSender(ctx, dropPacket);
+    defer c.setSender(ctx, send_fn);
+    teardown(c, id);
+    c.deinitControlTracking();
+}
+
 /// Sees the MAX_DATA frames a connection sends and loses some of them.
 const Tap = struct {
     inner_ctx: *anyopaque,
@@ -287,6 +307,7 @@ test "data for a stream torn down early is counted and returned" {
     const server = pair.accepted.?;
     const id = try pair.conn.openStream(true);
     try sendWithGap(&pair, id);
+    ignoreStop(pair.conn, id);
     teardown(server, id);
     try testing.expectEqual(@as(u64, 30), server.conn_consumed_total);
     const steps = [_]struct { f: frame.Frame, total: u64 }{
@@ -324,6 +345,7 @@ test "a stream torn down early still has limits" {
         const server = pair.accepted.?;
         try testing.expectEqual(@as(u64, 0), try pair.conn.openStream(true));
         try sendWithGap(&pair, 0);
+        ignoreStop(pair.conn, 0);
         teardown(server, 0);
         pair.server.test_capture_enabled = true;
         try deliver(&pair, pair.conn, server, &.{case.f});
@@ -345,6 +367,7 @@ test "a stream torn down early takes no more writes" {
         if (second) id = try pair.conn.openStream(true);
         const data = [_]u8{0x61} ** 100;
         try deliver(&pair, pair.conn, server, &.{stream(id, 0, &data)});
+        ignoreStop(pair.conn, id);
         teardown(server, id);
         // New state would count what the peer sends from offset 0 again.
         try testing.expectError(error.StreamStopped, server.writeStream(id, "x", false));
@@ -370,7 +393,7 @@ test "streams the application abandons do not use up the connection" {
         const id = try pair.conn.openStream(true);
         try writeAll(&pair, pair.conn, id, 1000);
         try awaitReceived(&pair, server, i * 9000 + 1000);
-        teardown(server, id);
+        teardownUnheard(server, id);
         try writeAll(&pair, pair.conn, id, 8000);
         try pair.conn.closeStream(id, 0);
     }

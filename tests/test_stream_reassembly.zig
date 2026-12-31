@@ -185,13 +185,13 @@ test "any order of overlapping frames keeps the first copy of each byte" {
             for (first[off..][0..n], frame[0..n]) |*slot, b| if (slot.* == null) {
                 slot.* = b;
             };
-            rx.insert(&alloc, off, frame[0..n]);
-            rx.tryDrain(&alloc);
+            try rx.insert(&alloc, off, frame[0..n]);
+            try rx.tryDrain(&alloc);
             try expectHolds(&rx, &first);
         }
         const rest = [_]u8{0x7a} ** len;
-        rx.insert(&alloc, 0, &rest);
-        rx.tryDrain(&alloc);
+        try rx.insert(&alloc, 0, &rest);
+        try rx.tryDrain(&alloc);
         for (&first) |*slot| slot.* = slot.* orelse 0x7a;
         try expectHolds(&rx, &first);
         try testing.expectEqual(@as(u64, len), rx.recv_off);
@@ -219,11 +219,11 @@ test "a frame over many small segments merges them" {
     var alloc = testing.allocator;
     var rx = StreamRx.init();
     defer rx.deinit(&alloc);
-    for (0..500) |k| rx.insert(&alloc, 1 + 2 * k, "a");
+    for (0..500) |k| try rx.insert(&alloc, 1 + 2 * k, "a");
     // It ends inside the last segment and must leave that one alone.
-    rx.insert(&alloc, 1100, "cc");
+    try rx.insert(&alloc, 1100, "cc");
     const wide = [_]u8{0x62} ** 1100;
-    rx.insert(&alloc, 1, &wide);
+    try rx.insert(&alloc, 1, &wide);
     try testing.expectEqual(@as(usize, 2), rx.bufs.items.len);
     try testing.expectEqual(@as(u64, 1101), rx.buffered_bytes);
     try testing.expectEqualStrings("ababab", rx.bufs.items[0].data[0..6]);

@@ -293,10 +293,10 @@ pub const ServerConnectionConfig = struct {
     max_datagram_size: u16 = 1200,
     /// Initial congestion window in datagrams.
     initial_congestion_window_packets: u16 = 10,
-    /// AEAD confidentiality limit override (0 = use default)
-    aead_confidentiality_limit: u64 = 0,
-    /// AEAD integrity limit override (0 = use default)
-    aead_integrity_limit: u64 = 0,
+    /// AEAD confidentiality limit override (null = use default)
+    aead_confidentiality_limit: ?u64 = null,
+    /// AEAD integrity limit override (null = use default)
+    aead_integrity_limit: ?u64 = null,
     /// Require client certificate authentication (mTLS)
     require_client_cert: bool = false,
     /// DER CA certificates trusted for client certificates (mTLS), handed to
@@ -386,7 +386,6 @@ pub fn createServerConnection(
     if (config.retry_validated) {
         c.retry_sent = true;
         c.address_validated = true;
-        c.new_token_pending = true;
     }
 
     // Set peer_initial_scid from client's SCID
@@ -431,10 +430,8 @@ pub fn createServerConnection(
     c.rec.setMds(@intCast(config.max_datagram_size));
     c.rec.setInitialCongestionWindowPackets(config.initial_congestion_window_packets);
 
-    // Apply AEAD usage limits if specified
-    if (config.aead_confidentiality_limit > 0 or config.aead_integrity_limit > 0) {
-        c.setAeadUsageLimits(config.aead_confidentiality_limit, config.aead_integrity_limit);
-    }
+    // Each limit is overridden on its own; null keeps the default.
+    c.setAeadUsageLimits(config.aead_confidentiality_limit, config.aead_integrity_limit);
 
     // Initialize TLS Context for modular TLS 1.3
     // TLS Context is always created (required, not optional)

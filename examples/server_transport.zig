@@ -51,6 +51,9 @@ pub fn main(init: std.process.Init) !void {
 
     // Accept and handle connections
     while (true) {
+        // Free the connections that handlers are done with
+        quic_transport.drainPendingDestroy();
+
         // Poll for incoming packets
         try quic_transport.poll(10);
 
@@ -65,13 +68,17 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("Accepted new connection\n", .{});
 
         // Spawn a thread to handle this connection
-        const thread = try std.Thread.spawn(.{}, handleConnection, .{conn});
+        const thread = try std.Thread.spawn(.{}, handleConnection, .{ &quic_transport, conn });
         thread.detach();
     }
 }
 
-fn handleConnection(conn: *transport.QuicConnection) void {
-    defer conn.close();
+/// How long a handler waits for the client to close the connection.
+const linger_ms = 5_000;
+
+fn handleConnection(server: *transport.QuicTransport, conn: *transport.QuicConnection) void {
+    // Closes the connection and frees it with its streams.
+    defer server.destroyConnection(conn);
 
     // Accept a stream
     const stream = conn.acceptStream() catch |err| {
@@ -100,6 +107,18 @@ fn handleConnection(conn: *transport.QuicConnection) void {
         std.debug.print("Failed to write response: {}\n", .{err});
         return;
     };
+
+    stream.finish() catch |err| {
+        std.debug.print("Failed to finish the response: {}\n", .{err});
+        return;
+    };
+
+    // Lost packets are repeated only while the connection is open, so let the
+    // client close it when it has the whole response.
+    for (0..linger_ms) |_| {
+        if (conn.isDrained()) break;
+        std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(1), .awake) catch break;
+    }
 
     std.debug.print("Sent response\n", .{});
 }

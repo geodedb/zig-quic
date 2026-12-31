@@ -129,10 +129,12 @@ const ServerRun = struct {
 
 test "the H3 server keeps no datagrams, sends none, and answers requests" {
     try support.skipUnsupported();
-    // GET / with the QPACK static table: prefix, :method GET, :path /.
-    const request = [_]u8{ 0x01, 0x04, 0x00, 0x00, 0xc0 | 17, 0xc0 | 1 };
-    // HEADERS with :status 200, then DATA.
-    const response = [_]u8{ 0x01, 0x03, 0x00, 0x00, 0xc0 | 25, 0x00 };
+    // GET / with the QPACK static table: prefix, :method GET, :path /,
+    // :scheme https and a literal :authority.
+    const request = [_]u8{ 0x01, 0x10, 0x00, 0x00, 0xc0 | 17, 0xc0 | 1, 0xc0 | 23, 0x50, 0x09 } ++ "localhost".*;
+    // The document root has no such file here: HEADERS with :status 404 and
+    // content-length "0" with its name from the static table.
+    const response = [_]u8{ 0x01, 0x06, 0x00, 0x00, 0xc0 | 27, 0x50 | 4, 0x01, '0' };
     var pair = limits.newPair(true, true);
     try pair.start();
     defer pair.stop();

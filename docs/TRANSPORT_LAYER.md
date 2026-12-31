@@ -80,10 +80,82 @@ _ = written;
 // Write all data (handles fragmentation)
 try stream.writeAll(large_data);
 
+// Read until the buffer is full or the stream ends
+const total = try stream.readAll(&buf);
+_ = total;
+
 // Read a line (useful for text protocols)
 const line = try stream.readLine(1024);
 defer allocator.free(line);
+
+// End our direction of the stream; the peer then reads the end of it
+try stream.finish();
 ```
+
+`read` and `write` never wait. `readAll`, `writeAll`, `readLine` and `finish`
+wait for data, flow control and congestion control. Without any progress for
+`stream.io_timeout_ms` (default 30 s) they return `error.Timeout`:
+
+- After `readAll` or `writeAll`, `stream.transferred` says how many bytes were
+  moved, also on an error. Go on with the rest of the buffer.
+- After `readLine`, the stream keeps the incomplete line. The next read of any
+  kind returns it first. `readLine` returns `error.WouldBlock` at once if
+  nothing has arrived, and `error.EndOfStream` when the stream has ended.
+
+- If the peer resets the stream, reads return `error.StreamReset`: data is
+  missing. `api.readStream` returns 0 in that case, as at a normal end;
+  `api.readStreamResult` tells the two apart.
+- After more than 1024 resets on a connection, a read at the end of an old
+  stream can return `error.StreamEndUnknown`: the connection does not know any
+  more whether the peer finished or reset it. Treat the data as incomplete.
+- `acceptStream` returns each stream once, also to several threads, and
+  `error.WouldBlock` if there is no new one. To find more data on a stream, read
+  it. `api.acceptStream` is different: it returns a stream again when more data
+  has arrived, and `api.acceptNewStream` does not. Use only one of the two on a
+  connection.
+
+`io_timeout_ms` does not limit the whole call. A peer that sends a byte now and
+then keeps `readAll` waiting, so a server needs its own limit for a request.
+
+A server stream polls the transport while it waits, unless another thread does.
+Endpoint callbacks then run on the thread that uses the stream.
+
+Several threads may call `poll`. Polls and stream calls take turns: a call waits
+for the polls that run, and new polls wait for the call. A long poll timeout
+delays the stream calls of other threads by up to that time.
+
+Endpoint callbacks run inside a poll, so they must not use server streams or
+connections; hand the work to another thread. Such calls return
+`error.CalledFromPoll`. `close`, `destroyStream` and `destroyConnection` only log
+an error and do nothing. A callback may call `tryAccept`, but not `accept`,
+`waitForAccepted`, `poll` or `drainPendingDestroy`.
+
+### Closing and Ownership
+
+| Object | Owner | Freed by |
+|--------|-------|----------|
+| `QuicConnection` | `QuicTransport` | `destroyConnection` or `QuicTransport.deinit` |
+| `QuicStream` | `QuicConnection` | `destroyStream`, or with its connection |
+| `QuicClientStream` | `QuicClient` | `QuicClientStream.deinit` or `QuicClient.deinit` |
+| Line from `readLine` | Caller | The allocator of the transport or client |
+
+- `close()` never frees and can be repeated. On a stream it sends FIN, or
+  RESET_STREAM if `writeAll` failed and the rest was not sent since. That
+  reset can also drop data of earlier, successful writes that the peer has not
+  received yet. "The rest" is counted in bytes, whatever they contain. On a
+  connection it sends CONNECTION_CLOSE, and `QuicClient.deinit` does so too.
+- A closed stream, or a stream whose `QuicConnection` was closed, returns
+  `error.StreamFailed`. If the peer closed the connection, streams return what
+  has arrived and then `error.ConnectionClosed`.
+- `close()` on a stream also gives up reading: data that was not read, or that
+  arrives later, is dropped. The stream is released when the peer ends it. To
+  end only your direction and still read the answer, call `finish()`. Code that
+  uses `api` directly calls `api.discardStream` for a stream that it does not
+  read to the end; `api.closeStream` ends only the sending side.
+- `destroyStream` gives up reading too, but does not end the sending side: call
+  `close` or `finish` first.
+- Closing a connection drops data that the peer has not acknowledged. If the
+  data matters, wait for an answer from the peer first.
 
 ### Client-Side API
 
@@ -185,6 +257,7 @@ pub fn main() !void {
     std.debug.print("Server listening on port {d}\n", .{config.port});
 
     while (true) {
+        quic_transport.drainPendingDestroy();
         try quic_transport.poll(10);
 
         const conn = quic_transport.accept() catch |err| {
@@ -192,24 +265,33 @@ pub fn main() !void {
             return err;
         };
 
-        const thread = try std.Thread.spawn(.{}, handleConnection, .{conn});
+        const thread = try std.Thread.spawn(.{}, handleConnection, .{ &quic_transport, conn });
         thread.detach();
     }
 }
 
-fn handleConnection(conn: *transport.QuicConnection) void {
-    defer conn.close();
+fn handleConnection(server: *transport.QuicTransport, conn: *transport.QuicConnection) void {
+    // Closes the connection and frees it with its streams.
+    defer server.destroyConnection(conn);
 
     const stream = conn.acceptStream() catch return;
     defer stream.close();
 
     var buf: [4096]u8 = undefined;
-    const n = stream.read(&buf) catch return;
+    _ = stream.read(&buf) catch return;
 
     const response = "HTTP/1.1 200 OK\r\n" ++
         "Content-Length: 13\r\n\r\n" ++
         "Hello, QUIC!\n";
     stream.writeAll(response) catch return;
+    stream.finish() catch return;
+
+    // Lost packets are repeated only while the connection is open: wait until
+    // the client closes it, for 5 s at most.
+    for (0..5_000) |_| {
+        if (conn.isDrained()) break;
+        std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(1), .awake) catch break;
+    }
 }
 ```
 

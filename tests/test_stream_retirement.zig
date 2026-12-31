@@ -540,3 +540,310 @@ test "SONNY-6478 data acknowledged under its original packet number is not sent 
     try testing.expectEqual(@as(u64, 1), conn.stream_retx_packets);
     try testing.expectEqual(@as(usize, 0), conn.app_stream_retx.count());
 }
+
+const max_ends = conn_mod.max_remembered_ends;
+
+/// The id of a client-initiated unidirectional stream. To the server, such a
+/// stream is over as soon as its receive side is.
+fn uniId(n: u64) u64 {
+    return n * 4 + 2;
+}
+
+fn initServerConn(conn: *conn_mod.Connection, alloc: *std.mem.Allocator) void {
+    conn.init(alloc, .Server, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
+    // Without keys the server cannot send MAX_STREAMS, so the first limit has
+    // to cover every stream of a test.
+    conn.local_max_streams_uni = 8 * max_ends;
+}
+
+/// The client opens and resets the streams `from`..`to`.
+fn resetStreams(conn: *conn_mod.Connection, from: u64, to: u64) !void {
+    for (from..to) |n| {
+        try conn.handleResetStream(uniId(n), 7, 0);
+        try testing.expect(conn.isStreamRetired(uniId(n)));
+    }
+}
+
+fn expectEnd(conn: *conn_mod.Connection, id: u64) !void {
+    var buf: [8]u8 = undefined;
+    const r = try conn.readStreamResult(id, &buf);
+    try testing.expectEqual(@as(usize, 0), r.len);
+    try testing.expect(r.fin);
+}
+
+test "resets of released streams are remembered in bounded memory and never read as complete" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    initServerConn(&conn, &alloc);
+    defer conn.deinit();
+
+    var buf: [8]u8 = undefined;
+    try resetStreams(&conn, 0, 3 * max_ends);
+    try testing.expectEqual(max_ends, conn.stream_ends.resets.ids.items.len);
+    // Forgotten: the answer says so, it does not guess.
+    for ([_]u64{ 0, max_ends, 2 * max_ends - 1 }) |n| {
+        try testing.expectError(error.StreamEndUnknown, conn.readStreamResult(uniId(n), &buf));
+    }
+    for ([_]u64{ 2 * max_ends, 3 * max_ends - 1 }) |n| {
+        try testing.expectError(error.StreamReset, conn.readStreamResult(uniId(n), &buf));
+    }
+    // A stream opened later is not affected.
+    const later = uniId(3 * max_ends);
+    try conn.pushStreamFrame(later, 0, "done", true);
+    const r = try conn.readStreamResult(later, &buf);
+    try testing.expectEqualStrings("done", buf[0..r.len]);
+    try testing.expect(r.fin);
+    try testing.expect(conn.isStreamRetired(later));
+    try expectEnd(&conn, later);
+}
+
+test "a complete stream does not read as reset after many later streams were reset" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    initServerConn(&conn, &alloc);
+    defer conn.deinit();
+    var buf: [8]u8 = undefined;
+    // Stream 0 ends before the resets, the others stay open meanwhile.
+    for (0..4) |n| {
+        try conn.pushStreamFrame(uniId(n), 0, "da", false);
+        try testing.expect(!(try conn.readStreamResult(uniId(n), &buf)).fin);
+    }
+    try conn.pushStreamFrame(uniId(0), 2, "", true);
+    try testing.expect(conn.isStreamRetired(uniId(0)));
+    try resetStreams(&conn, 4, 4 + max_ends + 1);
+
+    // The last data and FIN in one packet.
+    try conn.pushStreamFrame(uniId(1), 2, "ta", true);
+    const last = try conn.readStreamResult(uniId(1), &buf);
+    try testing.expectEqualStrings("ta", buf[0..last.len]);
+    try testing.expect(last.fin);
+    try testing.expect(conn.isStreamRetired(uniId(1)));
+
+    // FIN alone: it releases the stream before the reader can ask.
+    try conn.pushStreamFrame(uniId(2), 2, "", true);
+    try testing.expect(conn.isStreamRetired(uniId(2)));
+    try expectEnd(&conn, uniId(2));
+    try expectEnd(&conn, uniId(0));
+
+    // readStream takes the last data; it cannot report the end with it.
+    try conn.pushStreamFrame(uniId(3), 2, "ta", true);
+    try testing.expectEqual(@as(usize, 2), try conn.readStream(uniId(3), &buf));
+    try expectEnd(&conn, uniId(3));
+}
+
+test "normal ends are remembered in bounded memory and never read as reset" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    initServerConn(&conn, &alloc);
+    defer conn.deinit();
+    var buf: [8]u8 = undefined;
+    const count = 2 * max_ends;
+    for (0..count) |n| {
+        try conn.pushStreamFrame(uniId(n), 0, "x", false);
+        _ = try conn.readStreamResult(uniId(n), &buf);
+        try conn.pushStreamFrame(uniId(n), 1, "", true);
+    }
+    try testing.expectEqual(max_ends, conn.stream_ends.finished.ids.items.len);
+    // No reset was forgotten, so each of them ended normally.
+    try expectEnd(&conn, uniId(0));
+    try resetStreams(&conn, count, count + max_ends + 1);
+    try testing.expectError(error.StreamEndUnknown, conn.readStreamResult(uniId(0), &buf));
+    try expectEnd(&conn, uniId(count - 1));
+
+    // An end that was reported needs no memory.
+    const id = uniId(count + max_ends + 1);
+    try conn.pushStreamFrame(id, 0, "x", true);
+    try testing.expect((try conn.readStreamResult(id, &buf)).fin);
+    try testing.expect(!conn.stream_ends.finished.contains(id));
+}
+
+test "without memory a reset is still not read as complete" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var alloc = failing.allocator();
+    var conn: conn_mod.Connection = undefined;
+    initServerConn(&conn, &alloc);
+    defer conn.deinit();
+    try conn.pushStreamFrame(uniId(0), 0, "data", false);
+    failing.fail_index = failing.alloc_index;
+    try conn.handleResetStream(uniId(0), 7, 4);
+    try testing.expectEqual(@as(usize, 0), conn.stream_ends.resets.ids.items.len);
+    var buf: [8]u8 = undefined;
+    try testing.expectError(error.StreamEndUnknown, conn.readStreamResult(uniId(0), &buf));
+}
+
+test "acceptStream reports more data, acceptNewStream returns each stream once" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    initServerConn(&conn, &alloc);
+    defer conn.deinit();
+
+    // One packet more before and after the stream is accepted. The first two
+    // are one entry of the queue.
+    try conn.pushStreamFrame(0, 0, "a", false);
+    try conn.pushStreamFrame(0, 1, "b", false);
+    try testing.expectEqual(@as(u64, 0), try conn.acceptStream());
+    try testing.expectError(error.WouldBlock, conn.acceptStream());
+    try conn.pushStreamFrame(0, 2, "c", false);
+    try testing.expectEqual(@as(u64, 0), try conn.acceptStream());
+
+    try conn.pushStreamFrame(4, 0, "a", false);
+    try conn.pushStreamFrame(8, 0, "a", false);
+    try conn.pushStreamFrame(4, 1, "b", false);
+    try testing.expectEqual(@as(u64, 4), try conn.acceptNewStream());
+    try testing.expectEqual(@as(u64, 8), try conn.acceptNewStream());
+    try testing.expect(!conn.hasIncomingStreams());
+    try conn.pushStreamFrame(4, 2, "c", true);
+    try testing.expect(!conn.hasIncomingStreams());
+    try testing.expectError(error.WouldBlock, conn.acceptNewStream());
+    var buf: [8]u8 = undefined;
+    const r = try conn.readStreamResult(4, &buf);
+    try testing.expectEqualStrings("abc", buf[0..r.len]);
+}
+
+test "a reset after all data and the FIN arrived loses nothing" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    conn.init(&alloc, .Server, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
+    defer conn.deinit();
+    try conn.pushStreamFrame(2, 0, "done", true);
+    try conn.handleResetStream(2, 7, 4);
+    var buf: [8]u8 = undefined;
+    const r = try conn.readStreamResult(2, &buf);
+    try testing.expectEqualStrings("done", buf[0..r.len]);
+    try testing.expect(r.fin);
+}
+
+/// Credit is given back for exactly the bytes that count against the limit.
+fn expectAllCredited(conn: *const conn_mod.Connection) !void {
+    try testing.expectEqual(conn.conn_recv_highest_total, conn.conn_consumed_total);
+}
+
+test "a discarded stream drops data, returns its credit once and is released at FIN" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    initServerConn(&conn, &alloc);
+    defer conn.deinit();
+    const id = uniId(0);
+    // Unread, and with a hole at 4..6.
+    try conn.pushStreamFrame(id, 0, "abcd", false);
+    try conn.pushStreamFrame(id, 6, "gh", false);
+    try conn.discardStream(id);
+    try expectAllCredited(&conn);
+    try testing.expectEqual(@as(u64, 8), conn.conn_consumed_total);
+    const rx = conn.streams_rx.getPtr(id).?;
+    try testing.expectEqual(@as(usize, 0), rx.inbox.capacity);
+    try testing.expectEqual(@as(usize, 0), rx.bufs.capacity);
+    try testing.expect(!conn.hasIncomingStreams());
+
+    // The hole, a retransmission, new data that overlaps, and a new hole.
+    try conn.pushStreamFrame(id, 4, "ef", false);
+    try conn.pushStreamFrame(id, 0, "abcdef", false);
+    try testing.expectEqual(@as(u64, 8), conn.conn_consumed_total);
+    try conn.pushStreamFrame(id, 6, "ghij", false);
+    try testing.expectEqual(@as(u64, 10), conn.conn_consumed_total);
+    try conn.pushStreamFrame(id, 12, "mn", false);
+    try testing.expectEqual(@as(u64, 14), conn.conn_consumed_total);
+    try expectAllCredited(&conn);
+    try testing.expectEqual(@as(usize, 0), rx.available());
+    try testing.expectEqual(@as(u64, 0), rx.buffered_bytes);
+    try testing.expect(!conn.hasIncomingStreams());
+    // Repeating the call changes nothing.
+    try conn.discardStream(id);
+    try expectAllCredited(&conn);
+
+    const limit = conn.local_max_streams_uni;
+    try conn.pushStreamFrame(id, 14, "op", true);
+    try testing.expect(conn.isStreamRetired(id));
+    try testing.expectEqual(limit + 1, conn.local_max_streams_uni);
+    try testing.expectEqual(@as(u64, 16), conn.conn_consumed_total);
+    try expectAllCredited(&conn);
+    try conn.discardStream(id);
+}
+
+test "a stream that is complete is released when it is discarded" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    initServerConn(&conn, &alloc);
+    defer conn.deinit();
+    try conn.pushStreamFrame(uniId(0), 0, "unread", true);
+    try conn.discardStream(uniId(0));
+    try testing.expect(conn.isStreamRetired(uniId(0)));
+    // The end is known, although not all data has arrived.
+    try conn.pushStreamFrame(uniId(1), 4, "tail", true);
+    try conn.discardStream(uniId(1));
+    try testing.expect(conn.isStreamRetired(uniId(1)));
+    try expectAllCredited(&conn);
+    try testing.expectError(error.InvalidStream, conn.discardStream(uniId(5)));
+}
+
+test "a reset returns the credit of bytes that never arrived" {
+    var alloc = testing.allocator;
+    for ([_]bool{ true, false }) |discard| {
+        var conn: conn_mod.Connection = undefined;
+        initServerConn(&conn, &alloc);
+        defer conn.deinit();
+        const id = uniId(0);
+        try conn.pushStreamFrame(id, 0, "abcd", false);
+        try conn.pushStreamFrame(id, 6, "gh", false);
+        if (discard) try conn.discardStream(id);
+        try conn.handleResetStream(id, 7, 1000);
+        try testing.expectEqual(@as(u64, 1000), conn.conn_consumed_total);
+        try expectAllCredited(&conn);
+        try testing.expect(conn.isStreamRetired(id));
+    }
+}
+
+test "more discarded data than the connection window does not stop the peer" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    initServerConn(&conn, &alloc);
+    defer conn.deinit();
+    const window = 10 * 1024 * 1024;
+    conn.conn_receive_window = window;
+    conn.local_max_data = window;
+    conn.local_max_stream_data = window;
+    const chunk: [64 * 1024]u8 = @splat(0);
+    const id = uniId(0);
+    const total = 3 * window;
+    var off: u64 = 0;
+    while (off < total) : (off += chunk.len) {
+        try conn.pushStreamFrame(id, off, &chunk, false);
+        if (off == window / 2) try conn.discardStream(id);
+        // Unread data keeps its credit until the stream is discarded.
+        const credited = if (off < window / 2) 0 else off + chunk.len;
+        try testing.expect(conn.conn_consumed_total == credited);
+    }
+    try expectAllCredited(&conn);
+    // One window beyond what was received, for the connection and the stream.
+    // The connection limit rises in steps of 1/8 window (recv_credit.zig).
+    try testing.expect(conn.local_max_data <= total + window);
+    try testing.expect(conn.local_max_data > total + window - window / 8);
+    try testing.expectEqual(@as(u64, total + window), conn.streams_rx.getPtr(id).?.local_max_stream_data);
+    try conn.pushStreamFrame(id, off, "", true);
+    try testing.expect(conn.isStreamRetired(id));
+}
+
+test "flow control and the final size still hold for a discarded stream" {
+    var alloc = testing.allocator;
+    var conn: conn_mod.Connection = undefined;
+    initServerConn(&conn, &alloc);
+    defer conn.deinit();
+    // Bidirectional and not finished by us, so that the state stays.
+    try conn.pushStreamFrame(4, 0, "abcdefgh", false);
+    _ = try conn.acceptNewStream();
+    try conn.discardStream(4);
+    try testing.expectError(error.FinalSizeError, conn.pushStreamFrame(4, 0, "abcd", true));
+    try testing.expectError(error.FinalSizeError, conn.handleResetStream(4, 7, 4));
+    const limit = conn.streams_rx.getPtr(4).?.local_max_stream_data;
+    try testing.expectError(error.FlowControlError, conn.pushStreamFrame(4, limit, "x", false));
+    try testing.expectError(error.FlowControlError, conn.handleResetStream(4, 7, limit + 1));
+
+    try conn.pushStreamFrame(8, 0, "abcdefgh", false);
+    _ = try conn.acceptNewStream();
+    try conn.discardStream(8);
+    try conn.pushStreamFrame(8, 8, "", true);
+    try testing.expect(!conn.isStreamRetired(8));
+    try testing.expectError(error.FinalSizeError, conn.pushStreamFrame(8, 8, "x", false));
+    try testing.expectError(error.FinalSizeError, conn.handleResetStream(8, 7, 9));
+    try expectAllCredited(&conn);
+}

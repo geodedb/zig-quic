@@ -40,6 +40,14 @@ pub const ReceiveState = enum {
     }
 };
 
+/// What one read of a stream returned.
+pub const StreamRead = struct {
+    /// Bytes copied.
+    len: usize,
+    /// The peer finished the stream and every byte has been read.
+    fin: bool,
+};
+
 /// Data segment for stream reassembly.
 pub const Segment = struct {
     off: u64,
@@ -125,6 +133,20 @@ pub const StreamRx = struct {
     /// insert() and tryDrain(). Lets tests bound the reassembly work per
     /// received packet.
     reassembly_steps: u64 = 0,
+    /// `acceptNewStream` returned this stream, so it is not queued again.
+    accepted: bool = false,
+    /// `readStreamResult` told the application that the stream is complete.
+    end_reported: bool = false,
+    /// Nobody reads this stream any more (stream_discard.zig). `recv_off` then
+    /// follows `highest_off`, so everything that arrives counts as delivered
+    /// and nothing is buffered.
+    discarded: bool = false,
+    /// The part of `bufs` that Connection.buffered_segments counts already.
+    counted_segments: usize = 0,
+    /// The stream is in `incoming_stream_queue`.
+    queued: bool = false,
+    /// The stream was in `incoming_stream_queue`, now or before.
+    offered: bool = false,
 
     pub fn init() StreamRx {
         return .{
@@ -151,6 +173,18 @@ pub const StreamRx = struct {
         for (self.bufs.items) |seg| freeSegment(alloc.*, seg);
         self.bufs.deinit(alloc.*);
         self.inbox.deinit(alloc.*);
+    }
+
+    /// Give up reading and free what is buffered.
+    pub fn discard(self: *StreamRx, alloc: std.mem.Allocator) void {
+        for (self.bufs.items) |seg| freeSegment(alloc, seg);
+        self.bufs.clearAndFree(alloc);
+        self.inbox.clearAndFree(alloc);
+        self.inbox_read_off = 0;
+        self.buffered_bytes = 0;
+        self.recv_off = @max(self.recv_off, self.highest_off);
+        self.discarded = true;
+        self.refreshState();
     }
 
     pub fn available(self: *const StreamRx) usize {
@@ -201,6 +235,9 @@ pub const StreamRx = struct {
     /// smaller than data already received; otherwise it is a FINAL_SIZE_ERROR.
     /// Previously this overwrote fin_off unconditionally, allowing a peer to
     /// corrupt receive-state bookkeeping.
+    ///
+    /// A reset that follows the FIN and all data changes nothing: the stream
+    /// is complete (RFC 9000 §3.2, "Data Recvd").
     pub fn recordReset(self: *StreamRx, final_size: u64) !void {
         if (self.fin_off) |known| {
             if (known != final_size) return error.FinalSizeError;
@@ -209,6 +246,7 @@ pub const StreamRx = struct {
         // Below data already received, buffered or not (SONNY-6486: a final
         // size cutting through a buffered segment was accepted).
         if (final_size < self.highest_off) return error.FinalSizeError;
+        if (self.fin_off != null and self.recv_off >= final_size) return;
         self.fin_off = final_size;
         self.state = .ResetRead;
     }
@@ -251,7 +289,9 @@ pub const StreamRx = struct {
     /// cost a full sort, the receiver fell behind, its socket overflowed, and
     /// a transfer beyond the initial window slowed to a crawl. Insertion is
     /// now a binary search and draining touches only the contiguous prefix.
-    pub fn insert(self: *StreamRx, alloc: *std.mem.Allocator, off: u64, data: []const u8) void {
+    ///
+    /// On an error the data is not stored: the packet must not be acknowledged.
+    pub fn insert(self: *StreamRx, alloc: *std.mem.Allocator, off: u64, data: []const u8) error{OutOfMemory}!void {
         if (self.state == .ResetRead or self.state == .DataRead) return;
         var seg_off = off;
         var bytes = data;
@@ -288,12 +328,25 @@ pub const StreamRx = struct {
         if (bytes.len == 0) return;
         // An exact retransmission.
         if (last == at + 1 and self.bufs.items[at].data.len == bytes.len) return;
-        self.store(alloc.*, seg_off, bytes, at, last);
+        try self.store(alloc.*, seg_off, bytes, at, last);
+    }
+
+    /// Whether insert() of `len` bytes at `off` would leave one segment more:
+    /// the data cannot be read yet, does not continue or repeat a segment,
+    /// and does not take one in.
+    pub fn addsSegment(self: *StreamRx, off: u64, len: usize) bool {
+        if (self.discarded or self.state == .ResetRead or self.state == .DataRead) return false;
+        if (len == 0 or off <= self.recv_off) return false;
+        const at = self.segmentLowerBound(off);
+        if (at > 0 and self.bufs.items[at - 1].end() >= off) return false;
+        if (at == self.bufs.items.len) return true;
+        const next = self.bufs.items[at];
+        return next.off > off and next.end() - off > len;
     }
 
     /// Put `bytes` into `bufs` in place of the segments [at, last), which lie
     /// within them and whose data is kept.
-    fn store(self: *StreamRx, alloc: std.mem.Allocator, off: u64, bytes: []const u8, at: usize, last: usize) void {
+    fn store(self: *StreamRx, alloc: std.mem.Allocator, off: u64, bytes: []const u8, at: usize, last: usize) error{OutOfMemory}!void {
         const inside = self.bufs.items[at..last];
         if (at > 0 and self.bufs.items[at - 1].end() == off) {
             const prev = &self.bufs.items[at - 1];
@@ -304,12 +357,12 @@ pub const StreamRx = struct {
             } else |_| {}
         }
         // store a copy of segment
-        const owned = alloc.dupe(u8, bytes) catch return;
+        const owned = try alloc.dupe(u8, bytes);
         const seg = Segment{ .off = off, .data = owned };
         if (inside.len == 0) {
-            self.bufs.insert(alloc, at, seg) catch {
+            self.bufs.insert(alloc, at, seg) catch |err| {
                 alloc.free(owned);
-                return;
+                return err;
             };
             self.buffered_bytes += bytes.len;
             return;
@@ -365,32 +418,40 @@ pub const StreamRx = struct {
 
     /// Try to drain contiguous segments into the inbox. Only the sorted
     /// prefix that starts at or before `recv_off` is examined; overlapping
-    /// segments contribute just their bytes past `recv_off`.
-    pub fn tryDrain(self: *StreamRx, alloc: *std.mem.Allocator) void {
+    /// segments contribute just their bytes past `recv_off`. On an error the
+    /// data that did not fit stays in `bufs`.
+    pub fn tryDrain(self: *StreamRx, alloc: *std.mem.Allocator) error{OutOfMemory}!void {
+        defer self.refreshState();
         var consumed: usize = 0;
+        defer self.dropDrained(alloc.*, consumed);
         for (self.bufs.items) |seg| {
             self.reassembly_steps +%= 1;
             if (seg.off > self.recv_off) break;
             const seg_end = seg.off + @as(u64, seg.data.len);
             if (seg_end > self.recv_off) {
                 const fresh = seg.data[@intCast(self.recv_off - seg.off)..];
-                self.inbox.appendSlice(alloc.*, fresh) catch |err| {
-                    logger.err("stream inbox appendSlice failed (OOM): {s}", .{@errorName(err)});
-                    break;
-                };
+                try self.inbox.appendSlice(alloc.*, fresh);
                 self.recv_off = seg_end;
             }
             self.buffered_bytes -|= seg.data.len;
             freeSegment(alloc.*, seg);
             consumed += 1;
         }
-        if (consumed > 0) {
-            const items = self.bufs.items;
-            std.mem.copyForwards(Segment, items[0 .. items.len - consumed], items[consumed..]);
-            self.bufs.items.len -= consumed;
-            releaseSpare(Segment, &self.bufs, alloc.*, idle_segment_capacity);
-        }
-        self.refreshState();
+    }
+
+    /// Remove the first `count` segments, which were freed.
+    fn dropDrained(self: *StreamRx, alloc: std.mem.Allocator, count: usize) void {
+        if (count == 0) return;
+        const items = self.bufs.items;
+        std.mem.copyForwards(Segment, items[0 .. items.len - count], items[count..]);
+        self.bufs.items.len -= count;
+        releaseSpare(Segment, &self.bufs, alloc, idle_segment_capacity);
+    }
+
+    /// The stream ended without data, and the application has not heard of
+    /// it yet: only the accept queue tells it.
+    pub fn emptyEndPending(self: *const StreamRx) bool {
+        return self.queued and self.fin_off == 0;
     }
 
     /// Check if stream is finished (FIN received and all data delivered).

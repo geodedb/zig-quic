@@ -89,6 +89,7 @@ pub fn processShortHeader(
 ) void {
     if (!@import("builtin").is_test) @compileError("tests only: use processShortHeaderResolved with a reference");
     const lookup_result = lookup.findConnectionByDcid(
+        ctx.local_cids,
         ctx.conns,
         peer,
         bytes,
@@ -175,7 +176,7 @@ pub fn processShortHeaderResolved(
         timing.rx_serial_wait_ns += elapsedTimingNsSince(rx_serial_wait_start_ns);
     }
     var rx_serial_locked = true;
-    defer if (rx_serial_locked) conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    defer if (rx_serial_locked) conn.unlockRxSerial();
 
     // RFC 9000 §10.2: Once a connection is closed, further packets MUST be
     // discarded. The connection will be removed from the tracking tables by
@@ -395,6 +396,14 @@ pub fn processShortHeaderResolved(
     // RFC 9001 §6.1: "After receiving a packet encrypted with the next keys,
     // an endpoint MUST update to the next keys."
     if (used_next) {
+        if (!conn.peerKeyUpdateAllowed()) {
+            defer conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            conn.sendConnectionClose(conn_mod.Connection.key_update_error_code, "key update before confirmation") catch |err| {
+                logger.warn("KEY_UPDATE_ERROR CONNECTION_CLOSE not sent: {s}", .{@errorName(err)});
+                conn.markClosed();
+            };
+            return;
+        }
         // PHASE 57 Part 5: Use pre-derived NEXT keys (already used for decryption)
         logger.debugPrint("[PHASE57-STEP5] 🔄 used_next=true, promoting pre-derived NEXT keys\n", .{});
         if (conn.app_rx_next_secret) |next_secret| {
@@ -419,6 +428,14 @@ pub fn processShortHeaderResolved(
     // =============================================================================
     // STEP 6: Packet Number Tracking (RFC 9000 §12.3)
     // =============================================================================
+
+    // Dropped like a lost packet: not recorded, so never acknowledged, and
+    // before any of its frames takes effect.
+    if (conn.refusesForSegments(dec_res.payload)) {
+        logger.debugPrint("[processShortHeader] dropping pn={}: too many out-of-order segments\n", .{dec_res.packet_number});
+        conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        return;
+    }
 
     // dec_res.packet_number is already expanded by decryptShortHeaderWithKeyRotation
     const pn_full: u64 = dec_res.packet_number;
@@ -500,7 +517,7 @@ pub fn processShortHeaderResolved(
     // behind ACK generation. Control frames stay serialized because several
     // handlers still mutate connection state directly.
     if (can_process_frames_without_rx_serial) {
-        conn.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+        conn.unlockRxSerial();
         rx_serial_locked = false;
     }
 
@@ -821,8 +838,8 @@ pub const session_5_initial_header_parsing = true;
 ///
 /// Planned processing steps (RFC 9000 §7, §8.1):
 /// 1. Parse Initial packet header (DCID, SCID, Token, Length) - DONE via parseCompleteInitialHeader()
-/// 2. Validate token if present (RFC 9000 §8.1.4) - DONE via token.validateInitialToken()
-/// 3. Decide whether to send Retry for address validation (RFC 9000 §8.1.2) - DONE via token.shouldSendRetry()
+/// 2. Validate token if present (RFC 9000 §8.1.4) - DONE via token.checkRetry()
+/// 3. Decide whether to send Retry for address validation (RFC 9000 §8.1.2) - DONE in prepareInitialConnection()
 /// 4. Look up or create server connection - DONE via server.createServerConnection()
 /// 5. Derive Initial keys from ODCID (RFC 9001 §5.2) - EXISTS as deriveInitialKeys()
 /// 6. Decrypt Initial packet payload (PN + frames) - EXISTS as decryptInitialPacket()
@@ -853,22 +870,12 @@ pub fn processInitialSkeleton(
     // const header = try parseCompleteInitialHeader(bytes, version);
 
     // STEP 2: Token validation (Session 5)
-    // const token_valid = if (header.token.len > 0)
-    //     token.validateInitialToken(header.token, peer, secret)
-    // else
-    //     false;
+    // const checked = token.checkRetry(header.token, binding, secret, now_ms);
 
     // STEP 3: Retry decision (Session 5)
-    // const should_retry = token.shouldSendRetry(
-    //     header.token.len > 0,
-    //     header.token,
-    //     peer,
-    //     secret,
-    //     require_retry_policy
-    // );
-    // if (should_retry) {
+    // if (checked != .valid and require_retry_policy) {
     //     // Generate and send Retry packet
-    //     const retry_token = try token.generateRetryToken(allocator, peer, header.dcid, secret, 120000);
+    //     const retry_token = try token.encodeRetry(allocator, binding, header.dcid, secret, now_ms, 60000);
     //     defer allocator.free(retry_token);
     //     // Send Retry packet via server.encodeRetryPacket()
     //     return;

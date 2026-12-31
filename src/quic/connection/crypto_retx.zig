@@ -11,11 +11,11 @@
 //!
 //! `endpoint_rx_serial_mu` owns this state, the kept flights and the packet
 //! numbers of both spaces. Every path that reads, replaces or frees them holds
-//! it; only `Connection.deinit`, which runs once no other thread can reach the
-//! connection, does not. `Connection.mu` is not enough. A path that holds
-//! `Connection.mu` or `Endpoint.mu` may only try the lock, because the receive
-//! path takes both of them after it. So closing a connection leaves the
-//! flights to `deinit`.
+//! it and releases it with `unlockRxSerial`; only `Connection.deinit`, which
+//! runs once no other thread can reach the connection, does not.
+//! `Connection.mu` is not enough. A path that holds `Connection.mu` or
+//! `Endpoint.mu` may only try the lock, because the receive path takes both of
+//! them after it. So closing a connection leaves the flights to `deinit`.
 
 const std = @import("std");
 const compat = @import("compat");
@@ -37,6 +37,9 @@ const aead_tag_len: usize = 16;
 /// Type byte, 8-byte offset and 2-byte length: the largest CRYPTO frame header
 /// that fits a datagram of `datagram_size`.
 const max_crypto_header: usize = 11;
+/// RFC 9000 §20.1 APPLICATION_ERROR: stands for the application's own code
+/// while the handshake is not confirmed.
+const application_error: u64 = 0x0c;
 /// The longest header, packet number and tag without a token. The last three
 /// 2s are the Token Length and Length fields and the packet number.
 const max_overhead: usize = 1 + 4 + 1 + 20 + 1 + 20 + 2 + 2 + packet_number_len + aead_tag_len;
@@ -374,25 +377,73 @@ pub fn bind(comptime Connection: type) type {
             // Another thread may close the connection between two packets.
             if (self.closed or !self.canSendCrypto(space)) return false;
             self.crypto_recovery.idle_since_ns = .{ 0, 0 };
-            const pn = if (space == .Initial) &self.pn_initial_tx else &self.pn_handshake_tx;
-            const pkt = encode(self, space, @truncate(pn.*), frames) catch |err| {
-                logger.warn("{s} probe not encoded: {s}", .{ @tagName(space), @errorName(err) });
-                return false;
-            };
-            defer self.allocator.free(pkt);
-            const sent = self.send(pkt) catch |err| {
+            const pn = if (space == .Initial) self.pn_initial_tx else self.pn_handshake_tx;
+            const len = sendPacket(self, space, frames) catch |err| {
                 // Expected at the anti-amplification limit.
                 if (err != error.WouldBlock) logger.warn("{s} probe not sent: {s}", .{ @tagName(space), @errorName(err) });
                 return false;
             };
-            if (sent != pkt.len) {
-                logger.warn("{s} probe cut short: {d} of {d} bytes", .{ @tagName(space), sent, pkt.len });
-                return false;
-            }
-            self.onPacketSent(space, pn.*, pkt.len, true);
-            pn.* +%= 1;
+            self.onPacketSent(space, pn, len, true);
             if (space == .Handshake) self.handshake_packet_sent = true;
             return true;
+        }
+
+        /// Send one packet in its own datagram and return its length. A
+        /// failure uses no packet number.
+        fn sendPacket(self: *Connection, space: Space, frames: []const u8) !usize {
+            const pn = if (space == .Initial) &self.pn_initial_tx else &self.pn_handshake_tx;
+            const pkt = try encode(self, space, @truncate(pn.*), frames);
+            defer self.allocator.free(pkt);
+            if (try self.send(pkt) != pkt.len) return error.ShortWrite;
+            pn.* +%= 1;
+            return pkt.len;
+        }
+
+        /// Send the CONNECTION_CLOSE that `closeByApplication` asked for,
+        /// unless a thread holds endpoint_rx_serial_mu: that thread sends it
+        /// when it unlocks. Never waits, because the application may close
+        /// from a callback that runs under the lock.
+        pub fn flushEarlyClose(self: *Connection) !void {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            while (self.early_close_requested.load(.seq_cst)) {
+                if (!self.endpoint_rx_serial_mu.tryLock()) return;
+                defer self.endpoint_rx_serial_mu.unlock(io);
+                if (self.early_close_requested.swap(false, .seq_cst)) try sendEarlyClose(self);
+            }
+        }
+
+        /// Release endpoint_rx_serial_mu.
+        pub fn unlockRxSerial(self: *Connection) void {
+            self.endpoint_rx_serial_mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            self.flushEarlyClose() catch |err| {
+                logger.warn("CONNECTION_CLOSE during the handshake not sent: {s}", .{@errorName(err)});
+            };
+        }
+
+        /// RFC 9000 §10.2.3: the peer may have only Initial keys, or have
+        /// discarded them, so it gets the close in every space we have keys
+        /// for. Neither the code nor the reason of the application may be
+        /// revealed there: the frame says APPLICATION_ERROR.
+        fn sendEarlyClose(self: *Connection) !void {
+            if (self.pending_initial_packet) |unsent| {
+                // It never went out, so the close takes its packet number.
+                self.allocator.free(unsent);
+                self.pending_initial_packet = null;
+            }
+            var buf: [16]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            _ = try (frame.Frame{ .connection_close = .{ .error_code = application_error } }).write(&w);
+            var failure: ?anyerror = error.KeysNotReady;
+            for ([_]Space{ .Initial, .Handshake }) |space| {
+                if (!self.canSendCrypto(space)) continue;
+                if (sendPacket(self, space, buf[0..w.end])) |_| {
+                    failure = null;
+                } else |err| {
+                    logger.warn("{s} CONNECTION_CLOSE not sent: {s}", .{ @tagName(space), @errorName(err) });
+                    if (failure != null) failure = err;
+                }
+            }
+            if (failure) |err| return err;
         }
 
         fn encode(self: *Connection, space: Space, pn: u32, frames: []const u8) ![]u8 {

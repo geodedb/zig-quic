@@ -159,6 +159,15 @@ test "SONNY-6486 fuzzed STREAM/FIN/RESET_STREAM orderings: right error, no inval
         // Model of RFC 9000 §4.5 for two client bidi streams.
         var highest = [2]u64{ 0, 0 };
         var final_size = [2]?u64{ null, null };
+        // With data that the application can read, a stream keeps its state
+        // after a reset. In the other rounds it can be released, and a
+        // released stream reports no errors (RFC 9000 §4.5).
+        const readable = round % 2 == 0;
+        if (readable) for (&highest, 0..) |*h, k| {
+            const result = try peer.stream(4 + 4 * @as(u64, k), 0, data[0..1], false);
+            try testing.expect(!result.saw_close);
+            h.* = 1;
+        };
 
         var step: usize = 0;
         while (step < 12) : (step += 1) {
@@ -177,6 +186,10 @@ test "SONNY-6486 fuzzed STREAM/FIN/RESET_STREAM orderings: right error, no inval
             } else if (kind != 0 and end < highest[k]) {
                 // A final size below data already received.
                 expect_violation = true;
+            }
+            if (peer.conn.isStreamRetired(id)) {
+                try testing.expect(!readable);
+                expect_violation = false;
             }
             if (!expect_violation) {
                 highest[k] = @max(highest[k], end);

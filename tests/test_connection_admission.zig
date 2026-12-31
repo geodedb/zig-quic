@@ -104,6 +104,18 @@ const Server = struct {
     }
 
     const Retry = struct { bytes: []u8, scid: []const u8, token: []const u8 };
+
+    /// The server sent only a CONNECTION_CLOSE with INVALID_TOKEN, to a client
+    /// that used `dcid`.
+    fn expectInvalidToken(self: *Server, dcid: []const u8) !void {
+        try testing.expectEqual(@as(usize, 1), self.ep.captureLen());
+        const sent = self.ep.capturePop().?;
+        defer a.free(sent.bytes);
+        const decoded = try packet.decodeInitialProtected(a, sent.bytes, packet.initialAeadKeys(false, false, dcid).rx);
+        defer a.free(decoded.payload);
+        const parsed = try frame.parse(decoded.payload);
+        try testing.expectEqual(@as(u64, 0x0b), parsed.frame.connection_close.error_code);
+    }
 };
 
 /// A connection has an entry for each of its connection IDs.
@@ -603,11 +615,11 @@ test "a Retry token is valid only for its port and connection ID" {
     defer a.free(retry.bytes);
     const other_id = [_]u8{ 7, 7, 7, 7, 7, 7, 7, 7 };
 
-    // It counts as no token anywhere else, which draws another Retry.
+    // The client accepts no second Retry, so the answer elsewhere is a close.
     try s.injectInitial(5001, .{ .dcid = retry.scid, .token = retry.token });
-    a.free((try s.takeRetry()).bytes);
+    try s.expectInvalidToken(retry.scid);
     try s.injectInitial(5000, .{ .dcid = &other_id, .token = retry.token });
-    a.free((try s.takeRetry()).bytes);
+    try s.expectInvalidToken(&other_id);
     try s.expectConnections(0);
 
     // The client may send several packets with it, also in one datagram.
@@ -623,7 +635,7 @@ test "a Retry token is valid only for its port and connection ID" {
     // No second connection with another ID.
     s.ep.captureClear();
     try s.injectInitial(5000, .{ .dcid = &other_id, .token = retry.token });
-    a.free((try s.takeRetry()).bytes);
+    try s.expectInvalidToken(&other_id);
     try s.expectConnections(1);
 }
 
@@ -961,13 +973,9 @@ test "a client whose own connection ID is empty completes the handshake" {
 
     // connect always chooses 8 bytes. Nothing has reached the server yet.
     const c = pair.conn;
-    c.our_scid.len = 0;
-    c.installInitialLocalCid();
     a.free(c.local_transport_params_raw.?);
     c.local_transport_params_raw = null;
-    var keys = pair.client.conns.keyIterator();
-    const peer_hash = keys.next().?.peer_hash;
-    try pair.client.conns.put(.{ .peer_hash = peer_hash, .dcid_hash = std.hash.Wyhash.hash(0, "") }, c);
+    try @import("quic_endpoint").testing_hooks.replaceInitialCid(&pair.client, c, "");
     pair.client.forceExpireAllTimers();
 
     try completeHandshake(&pair);
@@ -1047,7 +1055,6 @@ test "an endpoint with a server certificate follows a Retry for a connection tha
     // one, which has to ignore it.
     for ([_]*Connection{ accepted, pair.conn }) |c| try injectRetry(both, c.peer, &(.{0x77} ** 8));
     try injectRetry(both, accepted.peer, accepted.our_scid.bytes[0..accepted.our_scid.len]);
-    try testing.expectEqual(@as(usize, 0), both.retry_conn_searches);
     for ([_]*Connection{ accepted, pair.conn }) |c| {
         try testing.expectEqual(@as(u32, 0), c.retry_packets_observed);
         try testing.expect(!c.retry_received);
@@ -1059,7 +1066,50 @@ test "an endpoint with a server certificate follows a Retry for a connection tha
     try completeHandshake(&pair);
     try testing.expect(pair.conn.retry_received);
     try testing.expect(!accepted.retry_received);
-    try testing.expectEqual(@as(usize, 0), both.retry_conn_searches);
+}
+
+test "a Retry for a connection ID that is not in the table reaches no connection" {
+    try support.skipUnsupported();
+    const cfg = support.cfg.QuicConfig{ .alpn = &support.alpn };
+    var ep = try Endpoint.init(a, "127.0.0.1:0", &cfg);
+    defer ep.deinit();
+    ep.test_capture_enabled = true;
+    defer ep.captureClear();
+    const c = try ep.connectClient("127.0.0.1:9");
+    const id = c.our_scid.bytes[0..c.our_scid.len];
+    try injectRetry(&ep, c.peer, &(.{0x77} ** 8));
+    try testing.expectEqual(@as(u32, 0), c.retry_packets_observed);
+    try injectRetry(&ep, c.peer, id);
+    try testing.expectEqual(@as(u32, 1), c.retry_packets_observed);
+
+    // Only a search through the table could find the connection now, by the
+    // entry for the server's connection ID.
+    var entries = ep.conns.iterator();
+    const key = while (entries.next()) |entry| {
+        if (entry.key_ptr.dcid_hash == std.hash.Wyhash.hash(0, id)) break entry.key_ptr.*;
+    } else return error.NoEntry;
+    try testing.expect(ep.conns.remove(key));
+    try injectRetry(&ep, c.peer, id);
+    try testing.expectEqual(@as(u32, 1), c.retry_packets_observed);
+}
+
+test "a Handshake packet without a connection ID reaches only a connection that chose none" {
+    try support.skipUnsupported();
+    const cfg = support.cfg.QuicConfig{ .alpn = &support.alpn };
+    var ep = try Endpoint.init(a, "127.0.0.1:0", &cfg);
+    defer ep.deinit();
+    ep.test_capture_enabled = true;
+    defer ep.captureClear();
+    const c = try ep.connectClient("127.0.0.1:9");
+    c.hs_rx_keys = .{ .key = .{1} ** 16, .iv = .{2} ** 12, .hp = .{3} ** 16 };
+    // Version 1, both connection IDs empty, 40 bytes that do not authenticate.
+    const bytes = [_]u8{ 0xe0, 0, 0, 0, 1, 0, 0, 40 } ++ [_]u8{0x5a} ** 40;
+    ep.testInject(c.peer, &bytes);
+    try testing.expectEqual(@as(u64, 0), c.aead_rx_invalid_count);
+
+    try @import("quic_endpoint").testing_hooks.replaceInitialCid(&ep, c, "");
+    ep.testInject(c.peer, &bytes);
+    try testing.expectEqual(@as(u64, 1), c.aead_rx_invalid_count);
 }
 
 test "a first packet with a frame that is not allowed creates no connection" {

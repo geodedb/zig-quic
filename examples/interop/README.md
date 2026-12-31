@@ -202,7 +202,7 @@ Modes:
 
 - `IMPL`: Implementation to test against (default: quic-go)
 - `TESTS`: Comma-separated test cases (default: handshake,transfer)
-- `RETRY_TOKEN_SECRET`: Secret for retry token validation
+- `RETRY_TOKEN_SECRET`: Secret for retry token validation, at least 32 bytes
 - `ZIG_VERBOSE`: Enable verbose logging in zig implementation
 
 ## Logs

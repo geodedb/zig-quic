@@ -7,6 +7,27 @@
 //! RFC 9000 §7 and §10 outline endpoint responsibilities (handshake, timeout,
 //! connection lifecycle) that this abstraction orchestrates. Stream helpers map
 //! directly to §§2–4, while TLS handling aligns with RFC 9001 §4.
+//!
+//! Who owns what:
+//!
+//! - `QuicTransport` owns each `QuicConnection` that `accept`, `tryAccept` and
+//!   `waitForAccepted` return, until `destroyConnection` or `deinit` frees it.
+//!   `QuicConnection.close` ends the connection but keeps the object.
+//! - `QuicConnection` owns each `QuicStream` that `acceptStream` and
+//!   `openStream` return, until `destroyStream` frees it or the connection
+//!   itself is freed.
+//! - `QuicClient` owns each `QuicClientStream`, until `QuicClientStream.deinit`
+//!   or `QuicClient.deinit` frees it. The client must not move in memory once
+//!   it is connected.
+//! - Closing never frees and can be repeated. A closed stream, and a stream
+//!   whose `QuicConnection` was closed, returns `error.StreamFailed`. When the
+//!   connection was closed from below, by the peer for example, buffered data
+//!   can still be read and then streams return `error.ConnectionClosed`.
+//! - A line from `readLine` belongs to the caller, who frees it with the
+//!   allocator of the transport or client.
+//! - Slices that `api` returns for a connection (`getNegotiatedAlpn`,
+//!   `getPeerTransportParams`) and `getPeerCertificateDer` belong to the
+//!   connection. Copy them to keep them longer than it.
 
 const std = @import("std");
 const compat = @import("compat");
@@ -56,95 +77,304 @@ pub const QuicError = error{
     ProtocolViolation,
     IdleTimeout,
     ConnectionClosed,
+    /// The peer reset the stream: its data is not complete.
+    StreamReset,
+    /// The stream is over, but whether the peer finished or reset it was
+    /// forgotten: see `api.readStreamResult`.
+    StreamEndUnknown,
+    /// A callback of the endpoint used a server stream or connection. That
+    /// would wait for the poll that runs the callback. Do it on another
+    /// thread, or after the poll.
+    CalledFromPoll,
 };
 
-const default_config: api.QuicConfig = .{ .alpn = &.{} };
+/// How long a stream helper waits without any progress before it returns
+/// `error.Timeout`: the default idle timeout of a connection. Change it per
+/// stream with `io_timeout_ms`.
+pub const default_io_timeout_ms: u32 = 30_000;
+/// `close` cannot report a failure and often runs in a `defer`, so it retries
+/// a FIN, RESET_STREAM or CONNECTION_CLOSE that the socket refuses only this
+/// long.
+const close_timeout_ms: u32 = 1_000;
+/// One wait inside a server stream helper. Other threads cannot use their
+/// streams while it polls, so it is short.
+const server_wait_ms: u32 = 1;
+/// One wait inside a client stream helper; an arriving packet ends it.
+const client_wait_ms: i32 = 10;
+/// Error code of the RESET_STREAM that `close` sends after a failed `writeAll`.
+/// The meaning of these codes belongs to the application protocol, which this
+/// layer does not know; use `api.resetStream` before `close` to choose one.
+const incomplete_write_code: u64 = 0;
 
-/// Readers-writer synchronization for endpoint poll() vs concurrent stream I/O.
-///
-/// Endpoint poll mutates connection stream state for all active connections.
-/// Handler threads doing read/write on the same connection tree must not race
-/// with poll's mutable map access.
-pub const PollSync = struct {
-    mu: std.Io.Mutex = std.Io.Mutex.init,
-    cv: std.Io.Condition = .init,
-    poll_requested: bool = false,
-    active_io_count: u32 = 0,
+/// Limits how long a stream helper waits without progress.
+const Patience = struct {
+    timeout_ms: u32,
+    since_ns: i128,
+    waited: bool = false,
 
-    pub fn enterIo(self: *PollSync) void {
-        if (pollSyncIsEntered(self)) {
-            pollSyncPush(self, false);
+    fn init(timeout_ms: u32) Patience {
+        return .{ .timeout_ms = timeout_ms, .since_ns = compat.monotonicNanoTimestamp() };
+    }
+
+    fn progress(self: *Patience) void {
+        self.since_ns = compat.monotonicNanoTimestamp();
+        self.waited = false;
+    }
+
+    /// Let `stream` work on the network once, or give up.
+    fn wait(self: *Patience, stream: anytype) error{Timeout}!void {
+        if (self.expired()) return error.Timeout;
+        stream.waitForNetwork();
+    }
+
+    /// Unless the timeout is 0, allow one wait even if this thread was not
+    /// scheduled for longer than the timeout.
+    fn expired(self: *Patience) bool {
+        const waited = self.waited;
+        self.waited = true;
+        if (!waited and self.timeout_ms > 0) return false;
+        const elapsed = compat.monotonicNanoTimestamp() - self.since_ns;
+        return elapsed >= @as(i128, self.timeout_ms) * std.time.ns_per_ms;
+    }
+};
+
+pub const RecvEnd = enum { open, finished, reset };
+
+/// Stream operations that `QuicStream` and `QuicClientStream` share. `stream`
+/// has `connection()`, `enterIo()`, `leaveIo()`, `waitForNetwork()` and the
+/// fields used here. Only a single attempt runs inside enterIo, never a wait.
+const stream_ops = struct {
+    /// Errors that mean "nothing happened, try again later".
+    fn isTransient(err: anyerror) bool {
+        return switch (err) {
+            error.WouldBlock, error.FlowControlBlocked, error.KeysNotReady => true,
+            else => false,
+        };
+    }
+
+    fn write(stream: anytype, data: []const u8) !usize {
+        try stream.enterIo();
+        defer stream.leaveIo();
+        const sid = stream.quic_stream_id orelse return QuicError.StreamFailed;
+        const qc = try stream.connection();
+        if (api.isDrained(qc)) return QuicError.ConnectionClosed;
+        const n = try api.writeStream(qc, sid, data, false);
+        stream.unsent -|= n;
+        return n;
+    }
+
+    fn writeAll(stream: anytype, data: []const u8) !void {
+        stream.transferred = 0;
+        if (data.len == 0) return;
+        // The caller may send what an earlier call left over in parts.
+        stream.unsent = @max(stream.unsent, data.len);
+        var patience = Patience.init(stream.io_timeout_ms);
+        while (stream.transferred < data.len) {
+            // 0: the congestion window is full or the handshake still runs.
+            const n = write(stream, data[stream.transferred..]) catch |err| blk: {
+                if (!isTransient(err)) return err;
+                break :blk 0;
+            };
+            if (n == 0) {
+                try patience.wait(stream);
+                continue;
+            }
+            stream.transferred += n;
+            patience.progress();
+        }
+    }
+
+    /// Read what is there now: first the bytes an incomplete `readLine` left.
+    fn read(stream: anytype, buf: []u8) !usize {
+        const sid = stream.quic_stream_id orelse return QuicError.StreamFailed;
+        const kept = @min(buf.len, stream.partial_line.items.len);
+        if (kept > 0) {
+            @memcpy(buf[0..kept], stream.partial_line.items[0..kept]);
+            dropPrefix(&stream.partial_line, kept);
+            return kept;
+        }
+        return readNew(stream, sid, buf);
+    }
+
+    fn readNew(stream: anytype, sid: api.QuicStreamId, buf: []u8) !usize {
+        try stream.enterIo();
+        defer stream.leaveIo();
+        const qc = try stream.connection();
+        switch (stream.recv_end) {
+            .open => {},
+            .finished => return 0,
+            .reset => return QuicError.StreamReset,
+        }
+        const result = api.readStreamResult(qc, sid, buf) catch |err| switch (err) {
+            error.StreamReset => {
+                stream.recv_end = .reset;
+                return QuicError.StreamReset;
+            },
+            else => return err,
+        };
+        if (result.fin) stream.recv_end = .finished;
+        return result.len;
+    }
+
+    fn readAll(stream: anytype, buf: []u8) !usize {
+        stream.transferred = 0;
+        var patience = Patience.init(stream.io_timeout_ms);
+        while (stream.transferred < buf.len) {
+            const n = read(stream, buf[stream.transferred..]) catch |err| {
+                if (err != error.WouldBlock) return err;
+                try patience.wait(stream);
+                continue;
+            };
+            if (n == 0) break;
+            stream.transferred += n;
+            patience.progress();
+        }
+        return stream.transferred;
+    }
+
+    fn readLine(stream: anytype, max_size: usize, interrupt_check: ?*const fn () bool) ![]u8 {
+        const line = &stream.partial_line;
+        var patience = Patience.init(stream.io_timeout_ms);
+        var searched: usize = 0;
+        while (true) {
+            stream.transferred = line.items.len;
+            if (interrupt_check) |interrupted| {
+                if (interrupted()) return error.Interrupted;
+            }
+            const sid = stream.quic_stream_id orelse return QuicError.StreamFailed;
+            if (max_size == 0) return error.EndOfStream;
+            if (lineLength(line.items, searched, max_size)) |len| {
+                const out = try stream.allocator.dupe(u8, line.items[0..len]);
+                dropPrefix(line, len);
+                stream.transferred = len;
+                return out;
+            }
+            searched = line.items.len;
+            // Room first: a byte that was read must not be lost.
+            try line.ensureUnusedCapacity(stream.allocator, 1);
+            var one: [1]u8 = undefined;
+            const n = readNew(stream, sid, &one) catch |err| {
+                if (err != error.WouldBlock or line.items.len == 0) return err;
+                try patience.wait(stream);
+                continue;
+            };
+            if (n == 0) return if (line.items.len == 0) error.EndOfStream else error.UnexpectedEndOfStream;
+            line.appendAssumeCapacity(one[0]);
+            patience.progress();
+        }
+    }
+
+    /// Length of the line at the start of `bytes`, or null if it is not
+    /// complete. The first `searched` bytes hold no newline.
+    fn lineLength(bytes: []const u8, searched: usize, max_size: usize) ?usize {
+        const end = @min(bytes.len, max_size);
+        if (searched < end) {
+            if (std.mem.indexOfScalar(u8, bytes[searched..end], '\n')) |i| return searched + i + 1;
+        }
+        return if (bytes.len >= max_size) max_size else null;
+    }
+
+    fn dropPrefix(list: *std.ArrayList(u8), len: usize) void {
+        std.mem.copyForwards(u8, list.items, list.items[len..]);
+        list.items.len -= len;
+    }
+
+    fn sendEnd(stream: anytype, end: enum { fin, reset }) !void {
+        try stream.enterIo();
+        defer stream.leaveIo();
+        const sid = stream.quic_stream_id orelse return QuicError.StreamFailed;
+        const qc = try stream.connection();
+        if (api.isDrained(qc)) return QuicError.ConnectionClosed;
+        if (end == .reset) return api.resetStream(qc, sid, incomplete_write_code);
+        // Not writeStream: with a full congestion window that returns 0 and
+        // sends no FIN, and it wants data credit, which a FIN does not need.
+        return api.closeStream(qc, sid, 0);
+    }
+
+    fn finish(stream: anytype) !void {
+        var patience = Patience.init(stream.io_timeout_ms);
+        while (true) {
+            sendEnd(stream, .fin) catch |err| {
+                if (!isTransient(err)) return err;
+                try patience.wait(stream);
+                continue;
+            };
+            stream.unsent = 0;
             return;
         }
+    }
 
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        while (self.poll_requested) {
-            self.cv.wait(io, &self.mu) catch break;
+    /// Drop what the peer sends, so that the stream can end without us.
+    fn stopReading(stream: anytype) void {
+        stream.enterIo() catch return refuseInPoll("close");
+        defer stream.leaveIo();
+        const sid = stream.quic_stream_id orelse return;
+        const qc = stream.connection() catch return;
+        if (api.isDrained(qc)) return;
+        api.discardStream(qc, sid) catch |err| {
+            logger.warn("stream {d} stays open: {s}", .{ sid, @errorName(err) });
+        };
+    }
+
+    fn close(stream: anytype) void {
+        if (stream.insidePoll()) return refuseInPoll("close");
+        const sid = stream.quic_stream_id orelse return;
+        defer stream.quic_stream_id = null;
+        const qc = stream.connection() catch return;
+        // Nobody can read it after this.
+        defer stopReading(stream);
+        // Bit 1 marks a unidirectional stream (RFC 9000 §2.1): one that the
+        // peer opened has nothing to finish.
+        if (sid & 0x2 != 0 and qc.isPeerInitiatedStream(sid)) return;
+        var patience = Patience.init(@min(stream.io_timeout_ms, close_timeout_ms));
+        while (true) {
+            // After a failed writeAll, a FIN would make the data look complete.
+            return sendEnd(stream, if (stream.unsent > 0) .reset else .fin) catch |err| switch (err) {
+                // Finished or reset already, or no peer left to tell.
+                error.StreamStopped, error.ConnectionClosed => {},
+                // The peer has never heard of this stream.
+                error.KeysNotReady, error.FlowControlBlocked => {},
+                error.WouldBlock => {
+                    patience.wait(stream) catch {
+                        logger.warn("stream {d} closed without telling the peer: the socket accepts no data", .{sid});
+                        return;
+                    };
+                    continue;
+                },
+                else => logger.warn("stream {d} closed without telling the peer: {s}", .{ sid, @errorName(err) }),
+            };
         }
-        self.active_io_count += 1;
-        pollSyncPush(self, true);
-    }
-
-    pub fn leaveIo(self: *PollSync) void {
-        if (!pollSyncPop(self)) return;
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        if (self.active_io_count > 0) self.active_io_count -= 1;
-        if (self.active_io_count == 0) self.cv.signal(io);
-    }
-
-    pub fn enterPoll(self: *PollSync) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        self.poll_requested = true;
-        while (self.active_io_count > 0) {
-            self.cv.wait(io, &self.mu) catch break;
-        }
-    }
-
-    pub fn leavePoll(self: *PollSync) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        self.poll_requested = false;
-        self.cv.broadcast(io);
     }
 };
 
-const PollSyncFrame = struct {
-    sync: *PollSync,
-    counted: bool,
-};
+/// For calls that cannot return `error.CalledFromPoll`.
+fn refuseInPoll(comptime call: []const u8) void {
+    logger.err(call ++ " did nothing: a callback of the endpoint must not use server objects", .{});
+}
 
-threadlocal var poll_sync_stack: [16]PollSyncFrame = undefined;
-threadlocal var poll_sync_stack_len: usize = 0;
-
-fn pollSyncIsEntered(sync: *PollSync) bool {
-    var i: usize = 0;
-    while (i < poll_sync_stack_len) : (i += 1) {
-        if (poll_sync_stack[i].sync == sync) return true;
+/// Close the connection and tell the peer. Retries for a short time while the
+/// socket is full, without `poll_sync`, so that other threads go on.
+fn closeInner(qc: *api.QuicConnection, poll_sync: ?*PollSync) void {
+    var patience = Patience.init(close_timeout_ms);
+    while (true) {
+        const result = blk: {
+            if (poll_sync) |ps| ps.enterIo();
+            defer if (poll_sync) |ps| ps.leaveIo();
+            break :blk api.closeConnection(qc, 0);
+        };
+        result catch |err| {
+            // During the handshake the connection is closed in any case.
+            if (err == error.WouldBlock and !api.isDrained(qc) and !patience.expired()) {
+                nanosleep(std.time.ns_per_ms);
+                continue;
+            }
+            logger.warn("connection closed without telling the peer: {s}", .{@errorName(err)});
+        };
+        return;
     }
-    return false;
 }
 
-fn pollSyncPush(sync: *PollSync, counted: bool) void {
-    std.debug.assert(poll_sync_stack_len < poll_sync_stack.len);
-    poll_sync_stack[poll_sync_stack_len] = .{ .sync = sync, .counted = counted };
-    poll_sync_stack_len += 1;
-}
-
-fn pollSyncPop(sync: *PollSync) bool {
-    std.debug.assert(poll_sync_stack_len > 0);
-    poll_sync_stack_len -= 1;
-    const frame = poll_sync_stack[poll_sync_stack_len];
-    std.debug.assert(frame.sync == sync);
-    return frame.counted;
-}
+pub const PollSync = @import("poll_sync.zig").PollSync;
 
 /// High-level QUIC transport for managing endpoints and connections.
 pub const QuicTransport = struct {
@@ -155,6 +385,11 @@ pub const QuicTransport = struct {
     connections_mutex: std.Io.Mutex = std.Io.Mutex.init,
     pending_destroy: std.ArrayList(*api.QuicConnection),
     pending_destroy_mutex: std.Io.Mutex = std.Io.Mutex.init,
+    /// Wrapped connections that are not destroyed yet. `pending_destroy` has
+    /// room for all of them, so that queueing one cannot fail. Protected by
+    /// `pending_destroy_mutex`, which nobody may hold while entering
+    /// `poll_sync` or destroying a connection; see `drainPendingDestroy`.
+    destroy_slots: usize = 0,
     poll_sync: PollSync = .{},
     /// Path to the TLS certificate file.
     cert_path: ?[]const u8,
@@ -177,9 +412,9 @@ pub const QuicTransport = struct {
         max_stream_data: u64 = quic_defaults.max_stream_data,
         max_data: u64 = quic_defaults.max_data,
         /// See QuicConfig.handshake_timeout_ms; 0 = no limit.
-        handshake_timeout_ms: u32 = default_config.handshake_timeout_ms,
+        handshake_timeout_ms: u32 = quic_defaults.handshake_timeout_ms,
         /// See QuicConfig.max_half_open_connections; 0 = no limit.
-        max_half_open_connections: usize = default_config.max_half_open_connections,
+        max_half_open_connections: usize = quic_defaults.max_half_open_connections,
         /// See QuicConfig.keep_alive_interval_ms; 0 = no keep-alives.
         keep_alive_interval_ms: u32 = 0,
         /// Path to the TLS certificate file.
@@ -243,6 +478,7 @@ pub const QuicTransport = struct {
             } else {
                 inner.deinit();
             }
+            conn.releaseStreams();
             self.allocator.destroy(conn);
         }
         conns.deinit(self.allocator);
@@ -488,33 +724,73 @@ pub const QuicTransport = struct {
     }
 
     /// Process deferred connection destructions queued by worker threads.
-    /// Must be called by the polling thread.
+    /// Must be called by the polling thread, but not in a callback of the
+    /// endpoint: it can wait for the callback that runs.
+    ///
+    /// Order: `PollSync` first, then `pending_destroy_mutex`, and that one is
+    /// free again before a connection is destroyed. Both waiting for a turn and
+    /// `destroyUnderEndpointLock` wait for running polls, whose callbacks may
+    /// take the mutex (`tryAccept`).
     pub fn drainPendingDestroy(self: *QuicTransport) void {
-        self.pending_destroy_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        defer self.pending_destroy_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
-        if (self.pending_destroy.items.len == 0) return;
+        // Without work, do not hold up stream calls.
+        if (!self.hasPendingDestroy()) return;
 
         self.poll_sync.enterPoll();
         defer self.poll_sync.leavePoll();
 
-        for (self.pending_destroy.items) |inner_conn| {
+        while (self.takePendingDestroy()) |inner_conn| {
             if (self.endpoint) |ep| {
                 destroyUnderEndpointLock(ep, inner_conn);
             } else {
                 inner_conn.deinit();
             }
         }
-        self.pending_destroy.clearRetainingCapacity();
+    }
+
+    fn hasPendingDestroy(self: *QuicTransport) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pending_destroy_mutex.lockUncancelable(io);
+        defer self.pending_destroy_mutex.unlock(io);
+        return self.pending_destroy.items.len != 0;
+    }
+
+    /// The next connection to destroy. Gives its slot back.
+    fn takePendingDestroy(self: *QuicTransport) ?*api.QuicConnection {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pending_destroy_mutex.lockUncancelable(io);
+        defer self.pending_destroy_mutex.unlock(io);
+        const inner_conn = self.pending_destroy.pop() orelse return null;
+        self.destroy_slots -|= 1;
+        return inner_conn;
+    }
+
+    fn reserveDestroySlot(self: *QuicTransport) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pending_destroy_mutex.lockUncancelable(io);
+        defer self.pending_destroy_mutex.unlock(io);
+        try self.pending_destroy.ensureTotalCapacity(self.allocator, self.destroy_slots + 1);
+        self.destroy_slots += 1;
+    }
+
+    fn releaseDestroySlot(self: *QuicTransport) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.pending_destroy_mutex.lockUncancelable(io);
+        defer self.pending_destroy_mutex.unlock(io);
+        self.destroy_slots -= 1;
     }
 
     fn wrapAcceptedConnection(self: *QuicTransport, quic_conn: *api.QuicConnection) !*QuicConnection {
+        try self.reserveDestroySlot();
+        errdefer self.releaseDestroySlot();
         const conn = try self.allocator.create(QuicConnection);
+        errdefer self.allocator.destroy(conn);
         conn.* = QuicConnection{
             .allocator = self.allocator,
             .quic_connection = quic_conn,
             .inner = quic_conn,
             .streams = .empty,
             .poll_sync = &self.poll_sync,
+            .endpoint = self.endpoint,
         };
 
         self.connections_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
@@ -598,26 +874,32 @@ pub const QuicTransport = struct {
         return self.wrapAcceptedConnection(qc) catch null;
     }
 
-    /// Remove, close, and reclaim a connection wrapper.
-    pub fn destroyConnection(self: *QuicTransport, conn: *QuicConnection) void {
-        self.connections_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        var idx: usize = 0;
-        while (idx < self.connections.items.len) {
-            if (self.connections.items[idx] == conn) {
-                _ = self.connections.swapRemove(idx);
-                break;
-            }
-            idx += 1;
-        }
-        self.connections_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    fn untrackConnection(self: *QuicTransport, conn: *QuicConnection) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.connections_mutex.lockUncancelable(io);
+        defer self.connections_mutex.unlock(io);
+        const i = std.mem.indexOfScalar(*QuicConnection, self.connections.items, conn) orelse return false;
+        _ = self.connections.swapRemove(i);
+        return true;
+    }
 
+    /// Remove, close, and reclaim a connection wrapper and its streams. They
+    /// must not be used any more. A connection that this transport does not
+    /// own, for example one that was destroyed already, is ignored. Does
+    /// nothing but log an error in a callback of the endpoint.
+    pub fn destroyConnection(self: *QuicTransport, conn: *QuicConnection) void {
+        if (self.poll_sync.isPolling()) return refuseInPoll("destroyConnection");
+        if (!self.untrackConnection(conn)) {
+            logger.warn("destroyConnection: the transport does not own this connection", .{});
+            return;
+        }
         const inner = conn.quic_connection orelse conn.inner;
         conn.close();
         self.pending_destroy_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-        self.pending_destroy.append(self.allocator, inner) catch {
-            inner.deinit();
-        };
+        // wrapAcceptedConnection reserved the room.
+        self.pending_destroy.appendAssumeCapacity(inner);
         self.pending_destroy_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+        conn.releaseStreams();
         self.allocator.destroy(conn);
     }
 
@@ -625,6 +907,10 @@ pub const QuicTransport = struct {
     ///
     /// RFC 9000 §6 mandates timers for loss detection and idle timeout. We feed
     /// the endpoint so that PTO/idle timers managed by recovery (RFC 9002) fire.
+    ///
+    /// Several threads may poll. Polls and stream calls take turns: a call
+    /// waits for the polls that run, new polls wait for the call. So a long
+    /// `timeout_ms` delays stream calls of other threads by up to that time.
     ///
     /// Also frees the connections given to `destroyConnection`, so that a
     /// server which polls and uses tryAccept() does not collect them.
@@ -649,33 +935,65 @@ pub const QuicConnection = struct {
     /// Compatibility alias used by geode integration.
     inner: *api.QuicConnection,
     streams: std.ArrayList(*QuicStream),
+    /// Protects `streams`. Taken inside `PollSync.enterIo` and before the lock
+    /// of the inner connection.
+    streams_mutex: std.Io.Mutex = .init,
     streams_init: bool = false,
     next_stream_id: usize = 0,
     poll_sync: ?*PollSync = null,
+    /// Lets the stream helpers poll when no other thread does.
+    endpoint: ?*api.QuicEndpoint = null,
 
-    /// Closes the connection and all associated streams.
+    /// Close the connection and tell the peer. Streams end without a FIN, so
+    /// that the peer does not take unfinished data for complete: call `close`
+    /// or `finish` on them first. Data that the peer has not acknowledged is
+    /// not sent again.
+    ///
+    /// The streams stay valid and return `error.StreamFailed` until the
+    /// transport frees this connection.
+    ///
+    /// Does nothing but log an error in a callback of the endpoint.
     pub fn close(self: *QuicConnection) void {
-        if (self.poll_sync) |ps| ps.enterIo();
-        defer {
-            if (self.poll_sync) |ps| ps.leaveIo();
-        }
-
-        // Close all streams (idempotent) if initialized
-        if (self.streams_init) {
-            for (self.streams.items) |s| {
-                s.close();
-                self.allocator.destroy(s);
+        if (self.insidePoll()) return refuseInPoll("QuicConnection.close");
+        const qc = blk: {
+            if (self.poll_sync) |ps| ps.enterIo();
+            defer if (self.poll_sync) |ps| ps.leaveIo();
+            {
+                self.lockStreams();
+                defer self.unlockStreams();
+                for (self.streams.items) |s| s.quic_stream_id = null;
             }
-            self.streams.deinit(self.allocator);
-            self.streams_init = false;
-        }
-        // Send CONNECTION_CLOSE and keep endpoint-owned reclamation in transport.
-        if (self.quic_connection) |qc| {
-            api.closeConnection(qc, 0) catch |err| {
-                logger.warn("closeConnection during deinit failed: {s}", .{@errorName(err)});
-            };
-            self.quic_connection = null;
-        }
+            defer self.quic_connection = null;
+            break :blk self.quic_connection orelse return;
+        };
+        // The endpoint keeps the connection until the transport destroys it.
+        closeInner(qc, self.poll_sync);
+    }
+
+    /// Whether this thread runs a callback of the endpoint.
+    fn insidePoll(self: *QuicConnection) bool {
+        return if (self.poll_sync) |ps| ps.isPolling() else false;
+    }
+
+    fn enterIo(self: *QuicConnection) QuicError!void {
+        const ps = self.poll_sync orelse return;
+        if (!ps.tryEnterIo()) return QuicError.CalledFromPoll;
+    }
+
+    fn lockStreams(self: *QuicConnection) void {
+        self.streams_mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    fn unlockStreams(self: *QuicConnection) void {
+        self.streams_mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    /// Free the streams that the application did not destroy.
+    fn releaseStreams(self: *QuicConnection) void {
+        for (self.streams.items) |s| s.free();
+        self.streams.deinit(self.allocator);
+        self.streams = .empty;
+        self.streams_init = false;
     }
 
     /// Accepts an incoming bidirectional stream on this connection.
@@ -683,22 +1001,29 @@ pub const QuicConnection = struct {
     /// RFC 9000 §2.1 permits peers to open bidirectional streams subject to
     /// MAX_STREAMS credit. The underlying API enforces those limits before this
     /// helper returns a live `QuicStream`.
+    ///
+    /// Returns each stream once, also when several threads call this, and
+    /// `error.WouldBlock` if there is no new one. More data on a stream does
+    /// not return it again, not even after it was closed or destroyed. Do
+    /// not call `api.acceptStream` on the same connection.
     pub fn acceptStream(self: *QuicConnection) !*QuicStream {
         // CANARY: REQ=REQ-GQL-074; FEATURE="Network Transport"; ASPECT=QUICStream; STATUS=TESTED; TEST=TestCANARY_REQ_GQL_074_QUICStream; OWNER=wire; UPDATED=2025-09-22
 
         const stream = try self.allocator.create(QuicStream);
         errdefer self.allocator.destroy(stream);
 
-        if (self.poll_sync) |ps| ps.enterIo();
+        try self.enterIo();
         defer {
             if (self.poll_sync) |ps| ps.leaveIo();
         }
 
         const qc = self.quic_connection orelse return QuicError.StreamFailed;
 
-        // Accept a QUIC stream - this will check for existing streams first
-        // then fall back to waiting for new ones
-        const stream_id = try api.acceptStream(qc);
+        self.lockStreams();
+        defer self.unlockStreams();
+        // Memory first: a stream that was accepted cannot be given back.
+        try self.streams.ensureUnusedCapacity(self.allocator, 1);
+        const stream_id = try api.acceptNewStream(qc);
 
         stream.* = QuicStream{
             .allocator = self.allocator,
@@ -708,11 +1033,8 @@ pub const QuicConnection = struct {
             .poll_sync = self.poll_sync,
         };
 
-        if (!self.streams_init) {
-            self.streams = try std.ArrayList(*QuicStream).initCapacity(self.allocator, 0);
-            self.streams_init = true;
-        }
-        try self.streams.append(self.allocator, stream);
+        self.streams_init = true;
+        self.streams.appendAssumeCapacity(stream);
         return stream;
     }
 
@@ -726,12 +1048,16 @@ pub const QuicConnection = struct {
         const stream = try self.allocator.create(QuicStream);
         errdefer self.allocator.destroy(stream);
 
-        if (self.poll_sync) |ps| ps.enterIo();
+        try self.enterIo();
         defer {
             if (self.poll_sync) |ps| ps.leaveIo();
         }
 
         const qc = self.quic_connection orelse return QuicError.StreamFailed;
+        self.lockStreams();
+        defer self.unlockStreams();
+        // Memory first: an opened stream cannot be given back.
+        try self.streams.ensureUnusedCapacity(self.allocator, 1);
         const stream_id = try api.openStream(qc, bidirectional);
         stream.* = QuicStream{
             .allocator = self.allocator,
@@ -741,14 +1067,13 @@ pub const QuicConnection = struct {
             .poll_sync = self.poll_sync,
         };
 
-        if (!self.streams_init) {
-            self.streams = try std.ArrayList(*QuicStream).initCapacity(self.allocator, 0);
-            self.streams_init = true;
-        }
-        try self.streams.append(self.allocator, stream);
+        self.streams_init = true;
+        self.streams.appendAssumeCapacity(stream);
         return stream;
     }
 
+    /// Whether `acceptStream` has a stream to return. It can still return
+    /// `error.WouldBlock`, if another thread was faster or the stream is over.
     pub fn hasIncomingStreams(self: *QuicConnection) bool {
         const qc = self.quic_connection orelse return false;
         return api.hasIncomingStreams(qc);
@@ -779,16 +1104,31 @@ pub const QuicConnection = struct {
         return if (qc.peer_finished_verified) qc.peer_leaf_cert else null;
     }
 
+    fn untrackStream(self: *QuicConnection, stream: *QuicStream) bool {
+        self.lockStreams();
+        defer self.unlockStreams();
+        const i = std.mem.indexOfScalar(*QuicStream, self.streams.items, stream) orelse return false;
+        _ = self.streams.swapRemove(i);
+        return true;
+    }
+
+    /// Free `stream`, which must not be used any more. Data that was not read
+    /// is dropped, as in `close`, but this does not end our direction: call
+    /// `close` or `finish` first, or the peer waits for the end of the stream,
+    /// which stays open. A stream that this connection does not own, for example one
+    /// that was destroyed already, is ignored.
+    ///
+    /// Waits for running polls. In a callback of the endpoint, which runs
+    /// inside a poll, this does nothing but log an error; the stream is then
+    /// still valid, and freed with its connection at the latest.
     pub fn destroyStream(self: *QuicConnection, stream: *QuicStream) void {
-        var idx: usize = 0;
-        while (idx < self.streams.items.len) {
-            if (self.streams.items[idx] == stream) {
-                _ = self.streams.swapRemove(idx);
-                break;
-            }
-            idx += 1;
+        if (self.insidePoll()) return refuseInPoll("destroyStream");
+        if (!self.untrackStream(stream)) {
+            logger.warn("destroyStream: the connection does not own this stream", .{});
+            return;
         }
-        self.allocator.destroy(stream);
+        stream_ops.stopReading(stream);
+        stream.free();
     }
 };
 
@@ -800,132 +1140,136 @@ pub const QuicStream = struct {
     stream_id: usize = 0,
     read_buffer: []u8 = &[_]u8{},
     poll_sync: ?*PollSync = null,
+    /// How long `readAll`, `writeAll`, `readLine` and `finish` wait without any
+    /// progress before they return `error.Timeout`. 0: do not wait. This does
+    /// not limit the whole call: a peer that moves one byte now and then keeps
+    /// it going. A server needs its own limit for a request.
+    io_timeout_ms: u32 = default_io_timeout_ms,
+    /// Bytes that the last `readAll` or `writeAll` moved, also when it returned
+    /// an error: go on with the rest of the buffer. After an error from
+    /// `readLine`, the bytes of the incomplete line, which the stream keeps.
+    transferred: usize = 0,
+    /// Bytes of a line that `readLine` could not complete. The next read of
+    /// any kind returns them first.
+    partial_line: std.ArrayList(u8) = .empty,
+    /// Bytes that a failed `writeAll` did not send and no write has made up
+    /// for since. While this is not 0, `close` resets the stream instead of
+    /// finishing it.
+    unsent: usize = 0,
+    /// How the peer ended the stream, once a read has reported it.
+    recv_end: RecvEnd = .open,
 
-    /// Closes the stream, releasing any associated resources.
-    ///
-    /// RFC 9000 §3.1 allows either side to abruptly terminate via RESET_STREAM
-    /// (or FIN). This helper optionally forces RESET when an environment flag is
-    /// set, enabling tests that exercise §19.4 error propagation.
+    /// Finish the stream, if that is still open, and stop using it in both
+    /// directions. The peer reads the end of the stream after all data. What
+    /// it sends that was not read yet is dropped, also if it arrives later: to
+    /// end only our direction and still read the answer, call `finish`. If the last `writeAll`
+    /// failed and the rest was not sent since, this resets the stream instead,
+    /// and the peer gets an error. The reset can also drop data from earlier,
+    /// successful writes that the peer has not received yet. Does not free the
+    /// stream; can be repeated.
     pub fn close(self: *QuicStream) void {
-        if (self.poll_sync) |ps| ps.enterIo();
-        defer {
-            if (self.poll_sync) |ps| ps.leaveIo();
-        }
-
-        // Best-effort, idempotent: avoid vendor close by default to reduce teardown races.
-        // Enable explicit stream close only when GEODE_QUIC_FORCE_STREAM_CLOSE=1.
-        if (self.quic_stream_id) |sid| {
-            const force_stream_close = if (std.c.getenv("GEODE_QUIC_FORCE_STREAM_CLOSE")) |_| true else false;
-            if (force_stream_close) {
-                if (self.parent_connection.quic_connection) |qc| {
-                    api.closeStream(qc, sid, 0) catch |err| {
-                        logger.warn("closeStream during deinit failed for stream {d}: {s}", .{ sid, @errorName(err) });
-                    };
-                }
-            }
-            self.quic_stream_id = null;
-        }
+        stream_ops.close(self);
     }
 
-    /// Writes data to the stream.
+    fn free(self: *QuicStream) void {
+        self.partial_line.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+
+    fn connection(self: *QuicStream) QuicError!*api.QuicConnection {
+        return self.parent_connection.quic_connection orelse QuicError.StreamFailed;
+    }
+
+    fn insidePoll(self: *QuicStream) bool {
+        return if (self.poll_sync) |ps| ps.isPolling() else false;
+    }
+
+    fn enterIo(self: *QuicStream) QuicError!void {
+        const ps = self.poll_sync orelse return;
+        if (!ps.tryEnterIo()) return QuicError.CalledFromPoll;
+    }
+
+    fn leaveIo(self: *QuicStream) void {
+        if (self.poll_sync) |ps| ps.leaveIo();
+    }
+
+    /// Poll, unless another thread does or this one must not; then only wait.
+    fn waitForNetwork(self: *QuicStream) void {
+        if (self.parent_connection.endpoint) |ep| if (self.poll_sync) |ps| {
+            if (ps.tryEnterPoll()) {
+                defer ps.leavePoll();
+                if (ep.poll(server_wait_ms)) |_| return else |err| {
+                    logger.warn("poll in a stream helper failed: {s}", .{@errorName(err)});
+                }
+            }
+        };
+        nanosleep(server_wait_ms * std.time.ns_per_ms);
+    }
+
+    /// Send what can be sent now and return how much that was; 0 or
+    /// `error.WouldBlock` or `error.FlowControlBlocked` if nothing.
     pub fn write(self: *QuicStream, data: []const u8) !usize {
-        if (self.poll_sync) |ps| ps.enterIo();
-        defer {
-            if (self.poll_sync) |ps| ps.leaveIo();
-        }
-
-        if (self.quic_stream_id) |sid| {
-            const qc = self.parent_connection.quic_connection orelse return QuicError.StreamFailed;
-            return api.writeStream(qc, sid, data, false);
-        }
-        return QuicError.StreamFailed;
+        return stream_ops.write(self, data);
     }
 
-    /// Writes all data to the stream, handling fragmentation internally.
+    /// Send all of `data`, waiting for flow control, congestion control and the
+    /// handshake as needed. On an error `transferred` says how many bytes were
+    /// sent; send only the rest again. Until that is done, `close` resets the
+    /// stream. The bytes are on their way, not acknowledged: keep polling so
+    /// that lost ones are repeated.
+    ///
+    /// If no other thread polls the transport, this does, and the callbacks
+    /// of the endpoint then run on this thread, for all connections. They must
+    /// not use a server stream, which would wait for the poll they run in:
+    /// that returns `error.CalledFromPoll`.
+    ///
+    /// This cannot make progress while the calling thread is inside
+    /// `PollSync.enterIo`. While another thread stays there, this waits for it
+    /// without a time limit.
     pub fn writeAll(self: *QuicStream, data: []const u8) !void {
-        var written: usize = 0;
-        while (written < data.len) {
-            const n = try self.write(data[written..]);
-            if (n == 0) return QuicError.WriteError;
-            written += n;
-        }
+        return stream_ops.writeAll(self, data);
     }
 
-    /// Reads data from the stream into the provided buffer, returning the number of bytes read.
+    /// Read what is there now. 0 is the end of the stream; `error.WouldBlock`
+    /// means that nothing has arrived, `error.StreamReset` that the peer gave
+    /// up the stream.
     pub fn read(self: *QuicStream, buf: []u8) !usize {
-        if (self.poll_sync) |ps| ps.enterIo();
-        defer {
-            if (self.poll_sync) |ps| ps.leaveIo();
-        }
-
-        if (self.quic_stream_id) |sid| {
-            const qc = self.parent_connection.quic_connection orelse return QuicError.StreamFailed;
-            return api.readStream(qc, sid, buf);
-        }
-        return QuicError.StreamFailed;
+        return stream_ops.read(self, buf);
     }
 
-    /// Reads data until the buffer is full or the stream ends, returning total bytes read.
+    /// Read until `buf` is full or the stream ends, waiting for data as needed.
+    /// Returns the bytes read; fewer than `buf.len` means that the stream
+    /// ended. `error.StreamReset`: the peer gave up the stream, so data is
+    /// missing. `error.StreamEndUnknown`: the stream is over, but it is not
+    /// known any more whether data is missing; only possible after more than
+    /// 1024 resets on the connection (see `api.readStreamResult`). On an error
+    /// `buf[0..transferred]` holds what arrived.
+    /// Polls as `writeAll` does.
     pub fn readAll(self: *QuicStream, buf: []u8) !usize {
-        var total_read: usize = 0;
-        while (total_read < buf.len) {
-            const n = try self.read(buf[total_read..]);
-            if (n == 0) break;
-            total_read += n;
-        }
-        return total_read;
+        return stream_ops.readAll(self, buf);
     }
 
-    /// Reads a line of text from the stream, up to max_size bytes, returning an allocated buffer.
+    /// Read a line, including its newline, of at most `max_size` bytes. The
+    /// caller frees it.
+    ///
+    /// - `error.WouldBlock`: nothing has arrived yet. This does not wait.
+    /// - `error.Timeout`: the rest of the line did not arrive in time. The
+    ///   stream keeps the part that did; call again to go on.
+    /// - `error.EndOfStream`: the stream ended.
+    /// - `error.UnexpectedEndOfStream`: it ended within a line. `read` returns
+    ///   that part.
+    /// - `error.StreamReset`: the peer gave up the stream. `read` returns the
+    ///   part of a line that arrived, then this error.
+    /// - `error.StreamEndUnknown`: as for `readAll`.
     pub fn readLine(self: *QuicStream, max_size: usize) ![]u8 {
-        var buf = try self.allocator.alloc(u8, max_size);
-        defer self.allocator.free(buf);
-
-        var pos: usize = 0;
-        var retry_count: usize = 0;
-        const max_retries: usize = 100;
-        while (pos < max_size) {
-            var one: [1]u8 = undefined;
-            const n = self.read(&one) catch |err| {
-                if (err == error.WouldBlock and pos == 0) return error.WouldBlock;
-                if (err == error.WouldBlock) {
-                    retry_count += 1;
-                    if (retry_count > max_retries) return error.UnexpectedEndOfStream;
-                    // Zig 0.16.0: Io.Condition has no timedWait. Simulate with a
-                    // poll loop: sleep a small slice, then retry the read. 5 ms
-                    // matches the waitForAccepted (endpoint.zig:~582) and
-                    // PollSync.waitForPoll (geode src/transport/quic.zig:~119)
-                    // cadences — sub-ms slices starve the main thread of
-                    // ep.poll() calls and stall the handshake.
-                    nanosleep(5 * std.time.ns_per_ms);
-                    continue;
-                }
-                return err;
-            };
-
-            if (n == 0) {
-                if (pos == 0) return error.EndOfStream;
-                return error.UnexpectedEndOfStream;
-            }
-            buf[pos] = one[0];
-            pos += 1;
-            retry_count = 0;
-            if (one[0] == '\n') break;
-        }
-        if (pos == 0) return error.EndOfStream;
-        const out = try self.allocator.alloc(u8, pos);
-        @memcpy(out, buf[0..pos]);
-        return out;
+        return stream_ops.readLine(self, max_size, null);
     }
 
+    /// End the stream in our direction: the peer reads the end of the stream
+    /// after all data (RFC 9000 §3.1). Reading goes on. This declares the data
+    /// complete, also after a failed `writeAll`.
     pub fn finish(self: *QuicStream) !void {
-        if (self.poll_sync) |ps| ps.enterIo();
-        defer {
-            if (self.poll_sync) |ps| ps.leaveIo();
-        }
-        const sid = self.quic_stream_id orelse return QuicError.StreamFailed;
-        const qc = self.parent_connection.quic_connection orelse return QuicError.StreamFailed;
-        _ = try api.writeStream(qc, sid, &.{}, true);
+        return stream_ops.finish(self);
     }
 };
 
@@ -938,12 +1282,15 @@ pub const QuicClient = struct {
     server_port: u16 = 7567,
     is_quic: bool = false,
     quic_config: ?*api.QuicConfig = null,
+    /// Streams that the application did not deinit.
+    streams: std.ArrayList(*QuicClientStream) = .empty,
+    streams_mutex: std.Io.Mutex = .init,
     // Set these before connecting.
     /// See QuicConfig.max_idle_timeout_ms.
     idle_timeout_ms: u32 = 300000,
     /// See QuicConfig.handshake_timeout_ms; 0 = no limit. `waitForHandshake`
     /// cannot wait longer than this.
-    handshake_timeout_ms: u32 = default_config.handshake_timeout_ms,
+    handshake_timeout_ms: u32 = quic_defaults.handshake_timeout_ms,
     /// See QuicConfig.keep_alive_interval_ms.
     keep_alive_interval_ms: u32 = 0,
 
@@ -954,17 +1301,15 @@ pub const QuicClient = struct {
         };
     }
 
-    /// Deinitializes the client, closing connections and releasing resources.
+    /// Close the connection, tell the server, and free everything including
+    /// the streams, which must not be used any more. Data that the server has
+    /// not acknowledged is not sent again.
     pub fn deinit(self: *QuicClient) void {
-        // Close connection first, then endpoint. The vendored QUIC may crash if closed during handshake;
-        // skip active close by default and rely on endpoint teardown/OS to reclaim unless forced via env.
-        const force_close = if (std.c.getenv("GEODE_QUIC_FORCE_CLOSE")) |_| true else false;
+        for (self.streams.items) |stream| stream.free();
+        self.streams.deinit(self.allocator);
+        self.streams = .empty;
         if (self.quic_connection) |conn| {
-            if (force_close) {
-                api.closeConnection(conn, 0) catch |err| {
-                    logger.warn("closeConnection during QuicClient.deinit failed: {s}", .{@errorName(err)});
-                };
-            }
+            closeInner(conn, null);
             self.quic_connection = null;
         }
         if (self.endpoint) |ep| {
@@ -1149,19 +1494,36 @@ pub const QuicClient = struct {
         return QuicError.HandshakeError;
     }
 
+    /// Open a stream. Free it with `QuicClientStream.deinit`; the client frees
+    /// what is left.
     pub fn openStream(self: *QuicClient, bidirectional: bool) !*QuicClientStream {
         const qc = self.quic_connection orelse return QuicError.InvalidState;
         const ep = self.endpoint orelse return QuicError.InvalidState;
-        const stream_id = try api.openStream(qc, bidirectional);
         const stream = try self.allocator.create(QuicClientStream);
+        errdefer self.allocator.destroy(stream);
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.streams_mutex.lockUncancelable(io);
+        defer self.streams_mutex.unlock(io);
+        // Memory first: an opened stream cannot be given back.
+        try self.streams.ensureUnusedCapacity(self.allocator, 1);
         stream.* = .{
             .allocator = self.allocator,
-            .quic_stream_id = stream_id,
+            .quic_stream_id = try api.openStream(qc, bidirectional),
             .quic_connection = qc,
             .client = self,
             .endpoint = ep,
         };
+        self.streams.appendAssumeCapacity(stream);
         return stream;
+    }
+
+    fn forgetStream(self: *QuicClient, stream: *QuicClientStream) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.streams_mutex.lockUncancelable(io);
+        defer self.streams_mutex.unlock(io);
+        const i = std.mem.indexOfScalar(*QuicClientStream, self.streams.items, stream) orelse return;
+        _ = self.streams.swapRemove(i);
     }
 
     /// Opens a new bidirectional stream on the connection.
@@ -1187,121 +1549,139 @@ pub const QuicClientStream = struct {
     quic_connection: *api.QuicConnection,
     client: ?*QuicClient,
     endpoint: *api.QuicEndpoint,
+    /// How long `readAll`, `writeAll`, `readLine` and `finish` wait without any
+    /// progress before they return `error.Timeout`. 0: do not wait. This does
+    /// not limit the whole call: a peer that moves one byte now and then keeps
+    /// it going. A server needs its own limit for a request.
+    io_timeout_ms: u32 = default_io_timeout_ms,
+    /// Bytes that the last `readAll` or `writeAll` moved, also when it returned
+    /// an error: go on with the rest of the buffer. After an error from
+    /// `readLine`, the bytes of the incomplete line, which the stream keeps.
+    transferred: usize = 0,
+    /// Bytes of a line that `readLine` could not complete. The next read of
+    /// any kind returns them first.
+    partial_line: std.ArrayList(u8) = .empty,
+    /// Bytes that a failed `writeAll` did not send and no write has made up
+    /// for since. While this is not 0, `close` resets the stream instead of
+    /// finishing it.
+    unsent: usize = 0,
+    /// How the peer ended the stream, once a read has reported it.
+    recv_end: RecvEnd = .open,
 
+    fn connection(self: *QuicClientStream) QuicError!*api.QuicConnection {
+        return self.quic_connection;
+    }
+
+    /// `QuicClient` has no PollSync; `api` locks the connection.
+    fn insidePoll(_: *QuicClientStream) bool {
+        return false;
+    }
+    fn enterIo(_: *QuicClientStream) QuicError!void {}
+    fn leaveIo(_: *QuicClientStream) void {}
+
+    fn waitForNetwork(self: *QuicClientStream) void {
+        self.endpoint.poll(client_wait_ms) catch |err| {
+            logger.warn("poll in a stream helper failed: {s}", .{@errorName(err)});
+            // Do not spin on an endpoint that fails at once.
+            nanosleep(std.time.ns_per_ms);
+        };
+    }
+
+    /// Send what can be sent now and return how much that was; 0 or
+    /// `error.WouldBlock` or `error.FlowControlBlocked` if nothing.
     pub fn write(self: *QuicClientStream, data: []const u8) !usize {
-        const sid = self.quic_stream_id orelse return QuicError.StreamFailed;
-        return api.writeStream(self.quic_connection, sid, data, false);
+        return stream_ops.write(self, data);
     }
 
-    /// Writes all data to the stream, polling to ensure delivery.
+    /// Send all of `data`, waiting for flow control, congestion control and the
+    /// handshake as needed. On an error `transferred` says how many bytes were
+    /// sent; send only the rest again. Until that is done, `close` resets the
+    /// stream. The bytes are on their way, not acknowledged: keep polling so
+    /// that lost ones are repeated.
     pub fn writeAll(self: *QuicClientStream, data: []const u8) !void {
-        var written: usize = 0;
-        while (written < data.len) {
-            const n = try self.write(data[written..]);
-            if (n == 0) return QuicError.WriteError;
-            written += n;
-        }
+        return stream_ops.writeAll(self, data);
     }
 
-    /// Reads data from the stream into the buffer with automatic retries and polling.
+    /// Read what is there now. 0 is the end of the stream;
+    /// `error.StreamReset` means that the peer gave it up. If nothing has
+    /// arrived, this polls once and returns `error.WouldBlock`.
     pub fn read(self: *QuicClientStream, buf: []u8) !usize {
-        const sid = self.quic_stream_id orelse return QuicError.StreamFailed;
-        const n = api.readStream(self.quic_connection, sid, buf) catch |err| {
-            if (err == error.WouldBlock) {
-                self.endpoint.poll(10) catch |poll_err| {
-                    logger.warn("poll during read (WouldBlock) failed: {s}", .{@errorName(poll_err)});
-                };
-                return error.WouldBlock;
-            }
+        return stream_ops.read(self, buf) catch |err| {
+            if (err == error.WouldBlock) self.waitForNetwork();
             return err;
         };
-        if (n == 0) {
-            self.endpoint.poll(10) catch |poll_err| {
-                logger.warn("poll during read (zero-byte) failed: {s}", .{@errorName(poll_err)});
-            };
-        }
-        return n;
     }
 
-    /// Reads a line of text from the stream, up to max_size bytes, returning an allocated buffer.
+    /// Read until `buf` is full or the stream ends, waiting for data as needed.
+    /// Returns the bytes read; fewer than `buf.len` means that the stream
+    /// ended. `error.StreamReset`: the peer gave up the stream, so data is
+    /// missing. `error.StreamEndUnknown`: the stream is over, but it is not
+    /// known any more whether data is missing; only possible after more than
+    /// 1024 resets on the connection (see `api.readStreamResult`). On an error
+    /// `buf[0..transferred]` holds what arrived.
+    pub fn readAll(self: *QuicClientStream, buf: []u8) !usize {
+        return stream_ops.readAll(self, buf);
+    }
+
+    /// Read a line, including its newline, of at most `max_size` bytes. The
+    /// caller frees it.
+    ///
+    /// - `error.WouldBlock`: nothing has arrived yet. This does not wait.
+    /// - `error.Timeout`: the rest of the line did not arrive in time. The
+    ///   stream keeps the part that did; call again to go on.
+    /// - `error.EndOfStream`: the stream ended.
+    /// - `error.UnexpectedEndOfStream`: it ended within a line. `read` returns
+    ///   that part.
+    /// - `error.StreamReset`: the peer gave up the stream. `read` returns the
+    ///   part of a line that arrived, then this error.
+    /// - `error.StreamEndUnknown`: as for `readAll`.
     pub fn readLine(self: *QuicClientStream, max_size: usize) ![]u8 {
         return self.readLineWithInterrupt(max_size, null);
     }
 
+    /// As `readLine`, but return `error.Interrupted` once `interrupt_check`
+    /// returns true. The stream then keeps the incomplete line.
     pub fn readLineWithInterrupt(
         self: *QuicClientStream,
         max_size: usize,
         interrupt_check: ?*const fn () bool,
     ) ![]u8 {
-        var temp = try self.allocator.alloc(u8, max_size);
-        defer self.allocator.free(temp);
-        var pos: usize = 0;
-        var retry_count: usize = 0;
-        const max_retries: usize = 20;
-
-        while (pos < max_size) {
-            if (interrupt_check) |check_fn| {
-                if (check_fn()) return error.Interrupted;
-            }
-
-            var one: [1]u8 = undefined;
-            const n = self.read(&one) catch |err| {
-                if (err == error.WouldBlock and pos == 0) return error.WouldBlock;
-                if (err == error.WouldBlock) {
-                    retry_count += 1;
-                    if (retry_count > max_retries) {
-                        if (pos == 0) return error.WouldBlock;
-                        return error.UnexpectedEndOfStream;
-                    }
-                    // poll(10) blocks for up to 10ms — no additional sleep needed (PAR-007)
-                    self.endpoint.poll(10) catch |poll_err| {
-                        logger.warn("poll during readLine retry failed: {s}", .{@errorName(poll_err)});
-                    };
-                    continue;
-                }
-                return err;
-            };
-
-            if (n == 0) {
-                if (pos == 0) return error.WouldBlock;
-                retry_count += 1;
-                if (retry_count > max_retries) return error.UnexpectedEndOfStream;
-                // poll(10) blocks for up to 10ms — no additional sleep needed (PAR-007)
-                self.endpoint.poll(10) catch |poll_err| {
-                    logger.warn("poll during readLine zero-byte retry failed: {s}", .{@errorName(poll_err)});
-                };
-                continue;
-            }
-
-            temp[pos] = one[0];
-            pos += 1;
-            retry_count = 0;
-            if (one[0] == '\n') break;
-        }
-
-        if (pos == 0) return error.EndOfStream;
-        const out = try self.allocator.alloc(u8, pos);
-        @memcpy(out, temp[0..pos]);
-        return out;
+        return stream_ops.readLine(self, max_size, interrupt_check) catch |err| {
+            // Callers repeat the call; poll once as `read` does.
+            if (err == error.WouldBlock) self.waitForNetwork();
+            return err;
+        };
     }
 
+    /// Finish the stream, if that is still open, and stop using it in both
+    /// directions. The peer reads the end of the stream after all data. What
+    /// it sends that was not read yet is dropped, also if it arrives later: to
+    /// end only our direction and still read the answer, call `finish`. If the last `writeAll`
+    /// failed and the rest was not sent since, this resets the stream instead,
+    /// and the peer gets an error. The reset can also drop data from earlier,
+    /// successful writes that the peer has not received yet. Does not free the
+    /// stream; can be repeated.
     pub fn close(self: *QuicClientStream) void {
-        if (self.quic_stream_id) |sid| {
-            api.closeStream(self.quic_connection, sid, 0) catch |err| {
-                logger.warn("closeStream during QuicClientStream.close failed for stream {d}: {s}", .{ sid, @errorName(err) });
-            };
-            self.quic_stream_id = null;
-        }
+        stream_ops.close(self);
+    }
+
+    fn free(self: *QuicClientStream) void {
+        self.partial_line.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
-    /// Deinitializes the stream and frees its resources.
+    /// Close the stream and free it. It must not be used any more. Call this
+    /// before `QuicClient.deinit`, which frees the streams that are left.
     pub fn deinit(self: *QuicClientStream) void {
         self.close();
+        if (self.client) |client| client.forgetStream(self);
+        self.free();
     }
 
+    /// End the stream in our direction: the peer reads the end of the stream
+    /// after all data (RFC 9000 §3.1). Reading goes on. This declares the data
+    /// complete, also after a failed `writeAll`.
     pub fn finish(self: *QuicClientStream) !void {
-        const sid = self.quic_stream_id orelse return QuicError.StreamFailed;
-        _ = try api.writeStream(self.quic_connection, sid, &.{}, true);
+        return stream_ops.finish(self);
     }
 };

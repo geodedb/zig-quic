@@ -92,7 +92,7 @@ test "destroyBatch waits for an in-flight pending-handshake retry instead of fre
     // (processInitial hit NoHandshakeKeys and called markPendingHandshakeSend).
     const conn = try gpa.create(Connection);
     conn.init(&gpa, .Server, -1, conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433));
-    try ep.conns.put(.{ .peer_hash = 9, .dcid_hash = 90 }, conn);
+    try ep_mod.testing_hooks.putConnection(ep, conn, &.{90});
     ep.markPendingHandshakeSend(conn);
     try std.testing.expectEqual(@as(u32, 1), ep.pending_hs_send_count.load(.acquire));
 

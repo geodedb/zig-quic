@@ -60,12 +60,20 @@ test "client app ACK policy remains immediate" {
     try testing.expect(conn.shouldSendImmediateAppAck(true, false, false));
 }
 
+/// Put a mock connection at `peer` into the index, by all of its IDs.
+fn register(cids: *conn_mod.LocalCidIndex, conn: *conn_mod.Connection, peer: conn_mod.SockAddr) !void {
+    conn.peer = peer;
+    try conn.registerLocalCids(cids);
+}
+
 test "Session 3 - findConnectionByDcid: normal connection lookup with peer_hash + dcid_hash" {
     // Test normal operation: connection found using composite key (peer_hash + dcid_hash)
     // RFC 9000 §5.1: Servers MUST route packets using peer address + DCID
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(test_allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(test_allocator);
+    defer cids.deinit();
 
     // Create a test connection
     var test_conn = try test_allocator.create(conn_mod.Connection);
@@ -78,6 +86,7 @@ test "Session 3 - findConnectionByDcid: normal connection lookup with peer_hash 
     const scid = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22 };
     @memcpy(test_conn.our_scid.bytes[0..8], &scid);
     test_conn.our_scid.len = 8;
+    test_conn.installInitialLocalCid();
 
     // Create peer address
     const peer = conn_mod.SockAddr.ipv4(127, 0, 0, 1, 4433);
@@ -88,6 +97,7 @@ test "Session 3 - findConnectionByDcid: normal connection lookup with peer_hash 
 
     // Insert connection into table
     try conns.put(.{ .peer_hash = peer_h, .dcid_hash = dcid_h }, test_conn);
+    try register(&cids, test_conn, peer);
 
     // Create a short header packet with matching DCID
     const packet_bytes = [_]u8{
@@ -97,7 +107,7 @@ test "Session 3 - findConnectionByDcid: normal connection lookup with peer_hash 
     };
 
     // Perform lookup
-    const result = lookup.findConnectionByDcid(&conns, peer, &packet_bytes, null);
+    const result = lookup.findConnectionByDcid(&cids, &conns, peer, &packet_bytes, null);
 
     // Verify: Connection found, correct DCID length, no NAT rebinding
     try testing.expect(result.conn != null);
@@ -111,6 +121,8 @@ test "Session 3 - findConnectionByDcid: NAT rebinding detection (DCID-only match
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(test_allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(test_allocator);
+    defer cids.deinit();
 
     var test_conn = try test_allocator.create(conn_mod.Connection);
     defer test_allocator.destroy(test_conn);
@@ -121,6 +133,7 @@ test "Session 3 - findConnectionByDcid: NAT rebinding detection (DCID-only match
     const scid = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
     @memcpy(test_conn.our_scid.bytes[0..8], &scid);
     test_conn.our_scid.len = 8;
+    test_conn.installInitialLocalCid();
 
     // Original peer address
     const original_peer = conn_mod.SockAddr.ipv4(192, 168, 1, 100, 5000);
@@ -129,6 +142,7 @@ test "Session 3 - findConnectionByDcid: NAT rebinding detection (DCID-only match
 
     // Insert with original peer hash
     try conns.put(.{ .peer_hash = original_peer_h, .dcid_hash = dcid_h }, test_conn);
+    try register(&cids, test_conn, original_peer);
 
     // New peer address (NAT rebinding scenario)
     const new_peer = conn_mod.SockAddr.ipv4(192, 168, 1, 200, 6000);
@@ -140,7 +154,7 @@ test "Session 3 - findConnectionByDcid: NAT rebinding detection (DCID-only match
     };
 
     // Lookup with new peer address
-    const result = lookup.findConnectionByDcid(&conns, new_peer, &packet_bytes, null);
+    const result = lookup.findConnectionByDcid(&cids, &conns, new_peer, &packet_bytes, null);
 
     // Verify: Connection found via DCID fallback, NAT rebinding detected
     try testing.expect(result.conn != null);
@@ -154,6 +168,8 @@ test "Session 3 - findConnectionByDcid: no connection found" {
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(test_allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(test_allocator);
+    defer cids.deinit();
 
     const peer = conn_mod.SockAddr.ipv4(10, 0, 0, 1, 8080);
 
@@ -164,7 +180,7 @@ test "Session 3 - findConnectionByDcid: no connection found" {
         0x00, 0x00, 0x00, 0x00,
     };
 
-    const result = lookup.findConnectionByDcid(&conns, peer, &packet_bytes, null);
+    const result = lookup.findConnectionByDcid(&cids, &conns, peer, &packet_bytes, null);
 
     // Verify: No connection found
     try testing.expect(result.conn == null);
@@ -178,6 +194,8 @@ test "Session 3 - findConnectionByDcid: server prioritization (prefer connection
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(test_allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(test_allocator);
+    defer cids.deinit();
 
     // Create two connections with same DCID length but different key states
     var conn_with_keys = try test_allocator.create(conn_mod.Connection);
@@ -195,8 +213,10 @@ test "Session 3 - findConnectionByDcid: server prioritization (prefer connection
 
     @memcpy(conn_with_keys.our_scid.bytes[0..4], &dcid);
     conn_with_keys.our_scid.len = 4;
+    conn_with_keys.installInitialLocalCid();
     @memcpy(conn_without_keys.our_scid.bytes[0..4], &dcid);
     conn_without_keys.our_scid.len = 4;
+    conn_without_keys.installInitialLocalCid();
 
     // Simulate app keys for first connection (AeadKeys struct with key, iv, hp)
     const dummy_keys = packet.AeadKeys{
@@ -217,6 +237,7 @@ test "Session 3 - findConnectionByDcid: server prioritization (prefer connection
 
     // Insert both connections (server prioritization should prefer the one with keys)
     try conns.put(.{ .peer_hash = peer_h, .dcid_hash = dcid_h }, conn_with_keys);
+    try register(&cids, conn_with_keys, peer);
 
     const packet_bytes = [_]u8{
         0x40, // Short header
@@ -224,7 +245,7 @@ test "Session 3 - findConnectionByDcid: server prioritization (prefer connection
         0x12, 0x34, 0x56, 0x78,
     };
 
-    const result = lookup.findConnectionByDcid(&conns, peer, &packet_bytes, null);
+    const result = lookup.findConnectionByDcid(&cids, &conns, peer, &packet_bytes, null);
 
     // Verify: Server prefers connection with established app keys
     try testing.expect(result.conn != null);
@@ -321,6 +342,8 @@ test "Session 3 Integration - processShortHeader handles connection not found gr
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(test_allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(test_allocator);
+    defer cids.deinit();
 
     var accepted = std.ArrayList(*conn_mod.Connection).empty;
 
@@ -343,6 +366,7 @@ test "Session 3 Integration - processShortHeader handles connection not found gr
     var rx_ctx = incoming.RxContext{
         .allocator = &test_allocator,
         .conns = &conns,
+        .local_cids = &cids,
         .accepted = &accepted,
         .cfg = &test_cfg,
         .send_fn = sendFn,
@@ -380,6 +404,8 @@ test "Session 3 Integration - Short header DCID length enumeration fallback" {
 
     var conns = std.AutoHashMap(endpoint_types.Key, *conn_mod.Connection).init(test_allocator);
     defer conns.deinit();
+    var cids = conn_mod.LocalCidIndex.init(test_allocator);
+    defer cids.deinit();
 
     var test_conn = try test_allocator.create(conn_mod.Connection);
     defer test_allocator.destroy(test_conn);
@@ -390,6 +416,7 @@ test "Session 3 Integration - Short header DCID length enumeration fallback" {
     const dcid = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
     @memcpy(test_conn.our_scid.bytes[0..4], &dcid);
     test_conn.our_scid.len = 4;
+    test_conn.installInitialLocalCid();
 
     // Set wrong expected_rx_dcid_len to force enumeration
     test_conn.expected_rx_dcid_len = 8; // Wrong! Actual is 4
@@ -399,6 +426,7 @@ test "Session 3 Integration - Short header DCID length enumeration fallback" {
     const dcid_h = endpoint_types.hashBytes(&dcid);
 
     try conns.put(.{ .peer_hash = peer_h, .dcid_hash = dcid_h }, test_conn);
+    try register(&cids, test_conn, peer);
 
     var accepted = std.ArrayList(*conn_mod.Connection).empty;
 
@@ -420,6 +448,7 @@ test "Session 3 Integration - Short header DCID length enumeration fallback" {
     var rx_ctx = incoming.RxContext{
         .allocator = &test_allocator,
         .conns = &conns,
+        .local_cids = &cids,
         .accepted = &accepted,
         .cfg = &test_cfg,
         .send_fn = sendFn,

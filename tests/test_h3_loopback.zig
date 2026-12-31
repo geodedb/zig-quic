@@ -20,6 +20,7 @@ fn spawnServer(alloc: *std.mem.Allocator, bind: []const u8) !struct { ep: *api.Q
     const th = try std.Thread.spawn(.{}, struct {
         fn run(eptr: *api.QuicEndpoint) void {
             var server = h3s.H3Server.init(std.heap.page_allocator);
+            server.document_root = "www"; // see writeIndexHtml
             var spins: usize = 0;
             while (spins < 5000) : (spins += 1) {
                 if (api.tryAccept(eptr)) |conn| {
@@ -63,8 +64,10 @@ test "h3 loopback GET /index.html" {
     defer api.endpointDeinit(cli_ep);
 
     const conn = try api.connect(cli_ep, "127.0.0.1:4433", "test.local");
+    // The server thread returns when the connection is closed.
+    defer api.closeConnection(conn, 0x100) catch |err| std.debug.print("close: {s}\n", .{@errorName(err)});
 
     var out: [4096]u8 = undefined;
     const n = try h3c.h3Get(cli_ep, conn, "test.local", "/index.html", out[0..]);
-    try std.testing.expect(n >= 0);
+    try std.testing.expectEqualStrings("<html>ok</html>", out[0..n]);
 }

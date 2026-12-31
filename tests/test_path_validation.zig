@@ -139,8 +139,8 @@ test "path validation: PATH_CHALLENGE triggers PATH_RESPONSE with matching data"
     const hp = [_]u8{0} ** 16;
     c.app_tx_keys = .{ .key = key, .iv = iv, .hp = hp };
     c.app_rx_keys = .{ .key = key, .iv = iv, .hp = hp };
-    c.our_scid.len = 4;
-    std.mem.copyForwards(u8, c.our_scid.bytes[0..4], "CID2");
+    try endpoint_mod.testing_hooks.replaceInitialCid(&ep, c, "CID2");
+    c.peer_finished_verified = true;
 
     // Create a PATH_CHALLENGE with known data
     const challenge_data: [8]u8 = .{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
@@ -151,7 +151,8 @@ test "path validation: PATH_CHALLENGE triggers PATH_RESPONSE with matching data"
         ep.testInject(c.peer, pkt);
     }
 
-    // Drain any captured packets (PATH_RESPONSE would be generated if keys were valid)
+    // The endpoint answers with a PATH_RESPONSE.
+    try std.testing.expect(ep.captureLen() > 0);
     while (ep.captureLen() > 0) {
         if (ep.capturePop()) |cap| {
             A.free(cap.bytes);
@@ -210,8 +211,8 @@ test "path validation: PATH_RESPONSE completes validation and resets counters" {
     const hp = [_]u8{0} ** 16;
     c.app_tx_keys = .{ .key = key, .iv = iv, .hp = hp };
     c.app_rx_keys = .{ .key = key, .iv = iv, .hp = hp };
-    c.our_scid.len = 4;
-    std.mem.copyForwards(u8, c.our_scid.bytes[0..4], "CID3");
+    try endpoint_mod.testing_hooks.replaceInitialCid(&ep, c, "CID3");
+    c.peer_finished_verified = true;
 
     // Initiate path validation
     c.sendPathChallenge();
@@ -230,14 +231,6 @@ test "path validation: PATH_RESPONSE completes validation and resets counters" {
     if (try encodePathResponse(A, c, challenge)) |pkt| {
         defer A.free(pkt);
         ep.testInject(c.peer, pkt);
-    }
-
-    // The endpoint's frame handler should process PATH_RESPONSE and call onPathValidated
-    // In test harness with zero keys, full decryption may not work, but we can verify
-    // the state machine directly
-
-    if (c.path_validation_pending) {
-        try std.testing.expect(c.onPathResponse(challenge));
     }
 
     // Verify: path_validation_pending is cleared

@@ -855,6 +855,12 @@ pub fn build(b: *std.Build) void {
     // QNS endpoint binary for interop docker image
     // Minimal HTTP/3 shim module (kept separate from QUIC core)
     const h3_varint_mod = mkModule(b, "src/h3/varint.zig");
+    const h3_frame_mod = mkModule(b, "src/h3/frame.zig");
+    h3_frame_mod.addImport("h3_varint", h3_varint_mod);
+    const h3_huffman_mod = mkModule(b, "src/h3/huffman.zig");
+    const h3_qpack_mod = mkModule(b, "src/h3/qpack.zig");
+    h3_qpack_mod.addImport("h3_varint", h3_varint_mod);
+    h3_qpack_mod.addImport("h3_huffman", h3_huffman_mod);
     // Export for dependents as named imports. Use a single module per source
     // root and reuse it for both the public module table and internal
     // wiring; creating parallel private `mkModule` copies of the same file
@@ -864,10 +870,15 @@ pub fn build(b: *std.Build) void {
     h3_mod.addImport("quic_api", quic_api_mod);
     h3_mod.addImport("quic_conn", quic_conn_mod);
     h3_mod.addImport("h3_varint", h3_varint_mod);
+    h3_mod.addImport("h3_frame", h3_frame_mod);
+    h3_mod.addImport("h3_qpack", h3_qpack_mod);
+    h3_mod.addImport("quic_logger", quic_logger_mod);
     const h3_server_mod = h3_mod;
     const h3_client_mod = b.addModule("h3_client", .{ .root_source_file = b.path("src/h3/client.zig") });
     h3_client_mod.addImport("quic_api", quic_api_mod);
     h3_client_mod.addImport("h3_varint", h3_varint_mod);
+    h3_client_mod.addImport("h3_frame", h3_frame_mod);
+    h3_client_mod.addImport("h3_qpack", h3_qpack_mod);
     quic_mod.addImport("h3_server", h3_server_mod);
     quic_mod.addImport("h3_client", h3_client_mod);
 
@@ -1653,6 +1664,7 @@ pub fn build(b: *std.Build) void {
             test_disable_active_migration.root_module.addImport("quic_api", quic_api_mod);
             test_disable_active_migration.root_module.addImport("quic_conn", quic_conn_mod);
             test_disable_active_migration.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+            test_disable_active_migration.root_module.addImport("quic_packet", quic_packet_mod);
             test_disable_active_migration.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
             test_disable_active_migration.root_module.addImport("transport_params", quic_transport_params_mod);
             const run_test_disable_active_migration = b.addRunArtifact(test_disable_active_migration);
@@ -1921,6 +1933,8 @@ pub fn build(b: *std.Build) void {
         test_endpoint_lookup.root_module.addImport("quic_packet", quic_packet_legacy_mod);
         const run_test_endpoint_lookup = b.addRunArtifact(test_endpoint_lookup);
         test_step.dependOn(&run_test_endpoint_lookup.step);
+        const endpoint_lookup_step = b.step("test-endpoint-lookup", "Unit tests of the lookup of a connection by its connection ID");
+        endpoint_lookup_step.dependOn(&run_test_endpoint_lookup.step);
 
         const test_endpoint_lifecycle = addTst(b, testlog_mod, compat_mod, "tests/unit/endpoint/test_lifecycle.zig", target, optimize);
         test_endpoint_lifecycle.root_module.addImport("lifecycle", endpoint_lifecycle_mod);
@@ -1979,6 +1993,7 @@ pub fn build(b: *std.Build) void {
         test_incoming_session3.root_module.addImport("packet", quic_packet_legacy_mod);
         const run_test_incoming_session3 = b.addRunArtifact(test_incoming_session3);
         test_step.dependOn(&run_test_incoming_session3.step);
+        endpoint_lookup_step.dependOn(&run_test_incoming_session3.step);
 
         const test_endpoint_handshake_integration = addTst(b, testlog_mod, compat_mod, "tests/unit/endpoint/test_handshake_integration.zig", target, optimize);
         test_endpoint_handshake_integration.root_module.addImport("quic_endpoint_handshake_integration", endpoint_handshake_integration_mod);
@@ -3059,6 +3074,7 @@ pub fn build(b: *std.Build) void {
         test_disable_active_migration.root_module.addImport("quic_api", quic_api_mod);
         test_disable_active_migration.root_module.addImport("quic_conn", quic_conn_mod);
         test_disable_active_migration.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+        test_disable_active_migration.root_module.addImport("quic_packet", quic_packet_mod);
         test_disable_active_migration.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
         test_disable_active_migration.root_module.addImport("transport_params", quic_transport_params_mod);
         const run_test_disable_active_migration = b.addRunArtifact(test_disable_active_migration);
@@ -3217,6 +3233,48 @@ pub fn build(b: *std.Build) void {
     b.step("test-peer-auth", "Verify that a handshake completes only with an authenticated peer").dependOn(&run_peer_auth.step);
     if (filter == null) test_step.dependOn(&run_peer_auth.step);
 
+    const key_update_rules_tests = addTst(b, testlog_mod, compat_mod, "tests/test_key_update_rules.zig", target, optimize);
+    key_update_rules_tests.root_module.addImport("quic_api", quic_api_mod);
+    key_update_rules_tests.root_module.addImport("quic_config", quic_config_mod);
+    key_update_rules_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    key_update_rules_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    key_update_rules_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    key_update_rules_tests.root_module.addImport("quic_key_update", conn_key_update_mod);
+    key_update_rules_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    key_update_rules_tests.root_module.addImport("test_certs", test_certs_mod);
+    key_update_rules_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_key_update_rules = b.addRunArtifact(key_update_rules_tests);
+    b.step("test-key-update-rules", "Verify key updates and AEAD usage limits against RFC 9001 section 6").dependOn(&run_key_update_rules.step);
+    if (filter == null) test_step.dependOn(&run_key_update_rules.step);
+
+    const retry_token_tests = addTst(b, testlog_mod, compat_mod, "tests/test_retry_token.zig", target, optimize);
+    retry_token_tests.root_module.addImport("quic_api", quic_api_mod);
+    retry_token_tests.root_module.addImport("quic_config", quic_config_mod);
+    retry_token_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    retry_token_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    retry_token_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    retry_token_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    retry_token_tests.root_module.addImport("quic_token", quic_token_mod);
+    retry_token_tests.root_module.addImport("test_certs", test_certs_mod);
+    retry_token_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_retry_token = b.addRunArtifact(retry_token_tests);
+    b.step("test-retry-token", "Verify what address validation tokens are bound to").dependOn(&run_retry_token.step);
+    if (filter == null) test_step.dependOn(&run_retry_token.step);
+
+    const transport_stream_tests = addTst(b, testlog_mod, compat_mod, "tests/test_transport_streams.zig", target, optimize);
+    transport_stream_tests.root_module.addImport("transport", transport_public);
+    transport_stream_tests.root_module.addImport("quic_api", quic_api_mod);
+    transport_stream_tests.root_module.addImport("quic_config", quic_config_mod);
+    transport_stream_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    transport_stream_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    transport_stream_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    transport_stream_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    transport_stream_tests.root_module.addImport("quic_logger", quic_logger_mod);
+    transport_stream_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_transport_streams = b.addRunArtifact(transport_stream_tests);
+    b.step("test-transport-streams", "Verify complete stream transfers and clean closes in the transport API").dependOn(&run_transport_streams.step);
+    if (filter == null) test_step.dependOn(&run_transport_streams.step);
+
     const tls_failure_tests = addTst(b, testlog_mod, compat_mod, "tests/test_tls_failure.zig", target, optimize);
     tls_failure_tests.root_module.addImport("quic_api", quic_api_mod);
     tls_failure_tests.root_module.addImport("quic_config", quic_config_mod);
@@ -3278,6 +3336,18 @@ pub fn build(b: *std.Build) void {
     const run_migration = b.addRunArtifact(migration_tests);
     b.step("test-authenticated-migration", "Verify that a connection moves only to an address that sent an authenticated packet").dependOn(&run_migration.step);
     if (filter == null) test_step.dependOn(&run_migration.step);
+
+    const cid_index_tests = addTst(b, testlog_mod, compat_mod, "tests/test_connection_id_index.zig", target, optimize);
+    cid_index_tests.root_module.addImport("quic_api", quic_api_mod);
+    cid_index_tests.root_module.addImport("quic_config", quic_config_mod);
+    cid_index_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    cid_index_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    cid_index_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    cid_index_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    cid_index_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_cid_index = b.addRunArtifact(cid_index_tests);
+    b.step("test-connection-id-index", "Verify that a connection is found by every connection ID that it issued, and by no other").dependOn(&run_cid_index.step);
+    if (filter == null) test_step.dependOn(&run_cid_index.step);
 
     const insecure_gate_tests = addTst(b, testlog_mod, compat_mod, "tests/test_insecure_testing_gate.zig", target, optimize);
     insecure_gate_tests.root_module.addImport("quic_api", quic_api_mod);
@@ -3348,11 +3418,69 @@ pub fn build(b: *std.Build) void {
     b.step("test-connection-flow-control", "Verify that receive credit follows the bytes consumed and never stalls a transfer").dependOn(&run_conn_credit.step);
     if (filter == null) test_step.dependOn(&run_conn_credit.step);
 
+    const stream_admission_tests = addTst(b, testlog_mod, compat_mod, "tests/test_stream_admission.zig", target, optimize);
+    stream_admission_tests.root_module.addImport("quic_api", quic_api_mod);
+    stream_admission_tests.root_module.addImport("quic_config", quic_config_mod);
+    stream_admission_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    stream_admission_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    stream_admission_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    stream_admission_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    stream_admission_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    stream_admission_tests.root_module.addImport("test_certs", test_certs_mod);
+    stream_admission_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_stream_admission = b.addRunArtifact(stream_admission_tests);
+    b.step("test-stream-admission", "Verify which streams a peer may name and that each waits for accept once").dependOn(&run_stream_admission.step);
+    if (filter == null) test_step.dependOn(&run_stream_admission.step);
+
+    const segment_tests = addTst(b, testlog_mod, compat_mod, "tests/test_segment_limit.zig", target, optimize);
+    segment_tests.root_module.addImport("quic_api", quic_api_mod);
+    segment_tests.root_module.addImport("quic_config", quic_config_mod);
+    segment_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    segment_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    segment_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    segment_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    segment_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    segment_tests.root_module.addImport("test_certs", test_certs_mod);
+    segment_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_segments = b.addRunArtifact(segment_tests);
+    b.step("test-segment-limit", "Verify that a connection keeps a bounded number of out-of-order segments").dependOn(&run_segments.step);
+    if (filter == null) test_step.dependOn(&run_segments.step);
+
     const reassembly_tests = addTst(b, testlog_mod, compat_mod, "tests/test_stream_reassembly.zig", target, optimize);
     reassembly_tests.root_module.addImport("quic_conn", quic_conn_mod);
     const run_reassembly = b.addRunArtifact(reassembly_tests);
     b.step("test-stream-reassembly", "Verify that a stream holds each received byte once, in proportionate memory").dependOn(&run_reassembly.step);
     if (filter == null) test_step.dependOn(&run_reassembly.step);
+
+    const h3_robustness_tests = addTst(b, testlog_mod, compat_mod, "tests/test_h3_robustness.zig", target, optimize);
+    h3_robustness_tests.root_module.addImport("quic_api", quic_api_mod);
+    h3_robustness_tests.root_module.addImport("quic_config", quic_config_mod);
+    h3_robustness_tests.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+    h3_robustness_tests.root_module.addImport("quic_frame", quic_frame_mod);
+    h3_robustness_tests.root_module.addImport("quic_packet", quic_packet_mod);
+    h3_robustness_tests.root_module.addImport("quic_tls", quic_tls_mod);
+    h3_robustness_tests.root_module.addImport("quic_transport_params", quic_transport_params_mod);
+    h3_robustness_tests.root_module.addImport("quic_logger", quic_logger_mod);
+    h3_robustness_tests.root_module.addImport("h3_varint", h3_varint_mod);
+    h3_robustness_tests.root_module.addImport("h3_frame", h3_frame_mod);
+    h3_robustness_tests.root_module.addImport("h3_huffman", h3_huffman_mod);
+    h3_robustness_tests.root_module.addImport("h3_qpack", h3_qpack_mod);
+    h3_robustness_tests.root_module.addImport("h3_server", h3_server_mod);
+    h3_robustness_tests.root_module.addImport("h3_client", h3_client_mod);
+    h3_robustness_tests.root_module.addImport("test_certs", test_certs_mod);
+    h3_robustness_tests.root_module.addImport("quic_build_options", build_options_mod);
+    const run_h3_robustness = b.addRunArtifact(h3_robustness_tests);
+    b.step("test-h3-robustness", "Verify HTTP/3 decoding and its limits against hostile peers").dependOn(&run_h3_robustness.step);
+    if (filter == null) test_step.dependOn(&run_h3_robustness.step);
+
+    const qns_endpoint_tests = addTst(b, testlog_mod, compat_mod, "cmd/qns-endpoint.zig", target, optimize);
+    qns_endpoint_tests.root_module.addImport("quic_api", quic_api_mod);
+    qns_endpoint_tests.root_module.addImport("h3_server", h3_server_mod);
+    qns_endpoint_tests.root_module.addImport("h3_client", h3_client_mod);
+    qns_endpoint_tests.root_module.addImport("tls_quic_logger", tls_quic_logger_mod);
+    const run_qns_endpoint = b.addRunArtifact(qns_endpoint_tests);
+    b.step("test-qns-endpoint", "Verify that the interop server handles hostile request paths").dependOn(&run_qns_endpoint.step);
+    if (filter == null) test_step.dependOn(&run_qns_endpoint.step);
 
     const handshake_order_tests = addTst(b, testlog_mod, compat_mod, "tests/test_handshake_order.zig", target, optimize);
     handshake_order_tests.root_module.addImport("quic_api", quic_api_mod);

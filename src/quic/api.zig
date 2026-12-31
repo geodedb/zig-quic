@@ -226,15 +226,19 @@ pub fn deriveInitialSecretsForConfig(dst_conn_id: []const u8, quic_version: u32,
     return crypto_mod.deriveInitialSecretsForConfig(dst_conn_id, quic_version, is_server);
 }
 
-/// Send an APPLICATION_CLOSE frame with an explanatory string.
+/// Close the connection and tell the peer in a CONNECTION_CLOSE frame.
 ///
-/// RFC 9000 §19.19 defines CONNECTION_CLOSE/Application. The connection helper
-/// exposes that behaviour verbatim so API users can surface application errors.
+/// During the handshake the peer gets it in Initial and Handshake packets,
+/// which say APPLICATION_ERROR instead of `app_error_code` and `reason`
+/// (RFC 9000 §10.2.3). The connection is then closed here also when an error
+/// says that the peer could not be told. After the handshake an error means
+/// that the connection is still open and the call can be repeated. Closing a
+/// closed connection does nothing.
+///
+/// The frame is sent once. Stream data that the peer has not acknowledged is
+/// not sent again.
 pub fn close(conn: *Connection, app_error_code: u64, reason: []const u8) !void {
-    // Every 1-RTT packet is sent under Connection.mu (SONNY-4379).
-    conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-    const result = conn.sendConnectionClose(app_error_code, reason);
-    conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    const result = conn.closeByApplication(app_error_code, reason);
     // Observability: end the connection span on graceful close. `ok`
     // is true iff the application supplied error_code 0 (clean close).
     // When `-Dwith_otel=false` this branch is comptime-eliminated.
@@ -249,14 +253,7 @@ pub fn close(conn: *Connection, app_error_code: u64, reason: []const u8) !void {
 ///
 /// Close a connection with an error code and empty reason phrase.
 pub fn closeConnection(conn: *Connection, app_error_code: u64) !void {
-    conn.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
-    const result = conn.sendConnectionClose(app_error_code, "");
-    conn.mu.unlock(std.Io.Threaded.global_single_threaded.io());
-    if (conn.obs_span_active) {
-        observability.endConnectionSpan(conn.obs_span, app_error_code == 0, "");
-        conn.obs_span_active = false;
-    }
-    return result;
+    return close(conn, app_error_code, "");
 }
 
 /// Check if a peer has acknowledged the handshake via HANDSHAKE_DONE.
@@ -433,6 +430,10 @@ pub fn popWritableStream(conn: *Connection) ?QuicStreamId {
 ///
 /// RFC 9000 §2.1 permits endpoints to create bidirectional and unidirectional
 /// streams. The boolean mirrors the transport parameter `initial_max_streams_*`.
+///
+/// `error.OutOfStreams`: the peer's stream limit is reached, or the peer has
+/// not ended 1024 bidirectional streams that we tore down. Only the first
+/// changes with MAX_STREAMS.
 pub fn openStream(conn: *Connection, bidirectional: bool) !QuicStreamId {
     return conn.openStream(bidirectional);
 }
@@ -447,9 +448,25 @@ pub fn openUni(conn: *Connection) !QuicStreamId {
 /// Stream acceptance honours the MAX_STREAMS flow control described in RFC 9000
 /// §4.7; if the peer exhausts credit the underlying connection will block.
 ///
+/// This returns a stream again each time more data has arrived on it. Look the
+/// id up before you start work for it, or use `acceptNewStream`. Do not use
+/// both on one connection: see there.
+///
 /// After `error.WouldBlock`, wait with a time limit and call again; see `readStream`.
 pub fn acceptStream(conn: *Connection) !QuicStreamId {
     return conn.acceptStream();
+}
+
+/// As `acceptStream`, but return each stream once, also when several threads
+/// accept. More data on a stream that this returned does not show in
+/// `hasIncomingStreams` or `acceptStream` either: read the stream to find it.
+///
+/// Use either this or `acceptStream` on a connection, never both: this does not
+/// know which streams `acceptStream` returned, so it returns such a stream once
+/// more when more data arrives, and the stream then has two owners.
+/// `transport.QuicConnection.acceptStream` uses this one.
+pub fn acceptNewStream(conn: *Connection) !QuicStreamId {
+    return conn.acceptNewStream();
 }
 
 /// Report whether any streams are waiting to be accepted.
@@ -485,15 +502,40 @@ pub fn writeStream(conn: *Connection, stream_id: QuicStreamId, data: []const u8,
 /// Data arrives in-order within a stream per RFC 9000 §2.2. Partial reads follow
 /// from the fragmentation rules and receiver flow control in §4.1.
 ///
+/// 0 means that no more data will come: the peer finished the stream or reset
+/// it. Use `readStreamResult` where cut-off data must not pass for complete.
+///
 /// After `error.WouldBlock`, wait with a time limit and read again: nothing wakes
 /// the caller when the last packet of a closed connection brings no data.
 /// `error.ConnectionClosed` is final.
-///
-/// A reset by the peer is reported like a normal end: 0 once the data received
-/// before it is read. A protocol that must detect a cut-off message has to
-/// check its length.
 pub fn readStream(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !usize {
     return conn.readStream(stream_id, buffer);
+}
+
+/// Result of `readStreamResult`.
+pub const StreamRead = conn_mod.StreamRead;
+
+/// As `readStream`, but tell the end of a stream from a reset.
+///
+/// `fin` is true once the peer finished the stream and all of its data has
+/// been read, which can be together with the last bytes. Stop there.
+///
+/// - `error.StreamReset`: the peer reset the stream (RFC 9000 §3.2), so data
+///   is missing; what arrived before may be dropped unread.
+/// - `error.StreamEndUnknown`: the stream is over and there is no more data,
+///   but the connection does not know any more whether the peer finished or
+///   reset it. Treat the data as incomplete.
+/// - `error.WouldBlock`: nothing has arrived.
+///
+/// The connection releases a stream that ended in both directions, also before
+/// the application has asked for the end. After that it remembers the last
+/// 1024 resets, and as many normal ends that no call has reported. So
+/// `error.StreamEndUnknown` needs more than 1024 resets on the connection, or a
+/// reset for which there was no memory, and a stream that is not newer than one
+/// of the forgotten ones. A stream that ended normally never gives
+/// `error.StreamReset`, and one that the peer reset never gives `fin`.
+pub fn readStreamResult(conn: *Connection, stream_id: QuicStreamId, buffer: []u8) !StreamRead {
+    return conn.readStreamResult(stream_id, buffer);
 }
 
 /// Test if the identified stream has received FIN from the peer (RX side only).
@@ -520,11 +562,27 @@ pub fn closeStream(conn: *Connection, stream_id: QuicStreamId, app_error_code: u
     return conn.closeStream(stream_id, app_error_code);
 }
 
+/// Give up reading `stream_id`: unread data is dropped, and so is what still
+/// arrives. The stream must not be read any more. Our sending side goes on.
+///
+/// Call this for a stream that is not read to its end. Otherwise the stream
+/// stays open, and counts against the number of streams that the peer may
+/// open, for as long as the connection lives. With this it is released when our
+/// side is finished too and the peer ends the stream. Dropped bytes return
+/// their flow control credit (RFC 9000 §4.1). The peer is not told to stop.
+///
+/// `closeStream` and `writeStream` with `fin` end only our sending side; they
+/// do not give up reading.
+pub fn discardStream(conn: *Connection, stream_id: QuicStreamId) !void {
+    return conn.discardStream(stream_id);
+}
+
 /// Abort a stream by sending RESET_STREAM with an application error code.
 ///
 /// RFC 9000 §19.4: RESET_STREAM terminates sending on a stream and signals the
 /// peer that any data beyond final_size will never arrive. Unlike `closeStream`
-/// (graceful FIN), this immediately marks the stream as aborted.
+/// (graceful FIN), this marks the stream as aborted. On an error nothing was
+/// sent and the call can be repeated.
 ///
 /// QUIC-H3-001: Public API for HTTP/3 adapters to reset streams on error.
 pub fn resetStream(conn: *Connection, stream_id: QuicStreamId, app_error_code: u64) !void {

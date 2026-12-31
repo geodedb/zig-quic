@@ -228,7 +228,7 @@ This section records the 2026-06-11 requirements-to-code gap analysis focused on
 - **Category:** missing-feature
 - **RFC:** RFC 9000 §8.1.3
 - **Location:** (absent)
-- **Status:** **Open**. SHOULD-level; optional post-handshake NEW_TOKEN issuance is not implemented.
+- **Status:** **Open**. SHOULD-level; optional post-handshake NEW_TOKEN issuance is not implemented, and there is no configuration option for it. The flags `new_token_pending` and `new_token_sent`, which nothing read, are removed. `src/quic/token.zig` has a separate token kind for it that is never accepted as a Retry token. The server treats a token of that kind as no token.
 
 ### NEWGAP-09: pto.zig .PtoApp branch returns "not implemented" (dead module)
 

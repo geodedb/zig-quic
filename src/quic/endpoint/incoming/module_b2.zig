@@ -214,12 +214,11 @@ pub const AckContext = struct {
 ///
 /// This function handles:
 /// 1. Deferred ECN ACK emission when amplification allows
-/// 2. AEAD integrity limit CONNECTION_CLOSE (RFC 9000 §20, code 0x0f)
-/// 3. Main ACK generation with ECN support
-/// 4. Amplification limit enforcement (RFC 9000 §8.1)
-/// 5. MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS piggybacking
-/// 6. NEW_CONNECTION_ID frame piggybacking
-/// 7. ACK-only fallback when amplification-limited
+/// 2. Main ACK generation with ECN support
+/// 3. Amplification limit enforcement (RFC 9000 §8.1)
+/// 4. MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS piggybacking
+/// 5. NEW_CONNECTION_ID frame piggybacking
+/// 6. ACK-only fallback when amplification-limited
 ///
 /// Parameters:
 /// - ack_ctx: AckContext with allocator, connection, peer, send_fn, config
@@ -314,42 +313,6 @@ pub fn generateAndSendAck(
                 return; // Stop further processing
             }
         }
-    }
-
-    // Enforce AEAD integrity limit: send CONNECTION_CLOSE if limit reached
-    if (conn.closed) {
-        if (conn.app_tx_keys) |tx_keys| {
-            var fb: std.ArrayList(u8) = .empty;
-            defer fb.deinit(ack_ctx.allocator.*);
-            const w = @import("compat").arrayListWriter(&fb, ack_ctx.allocator.*);
-
-            // AEAD_LIMIT_REACHED = 0x0f per RFC 9000 §20
-            _ = (frame.Frame{ .connection_close = .{ .error_code = 0x0f, .frame_type = 0, .reason = "AEAD integrity limit reached" } }).write(w) catch 0;
-
-            // Amplification gating: only send if validated or within 3x limit
-            const allow_send = conn.canSendUnderAmplification();
-            if (allow_send) {
-                const dcid_ack2 = conn.shortHeaderDcid();
-
-                const packet_storage = try conn.packet_pool.checkout();
-                defer conn.packet_pool.release(packet_storage);
-                const pkt_len = packet.encodeShortProtectedInto(
-                    packet_storage,
-                    dcid_ack2,
-                    conn.pn_app_tx,
-                    conn.appPacketNumberLen(conn.pn_app_tx),
-                    fb.items,
-                    tx_keys,
-                    conn.tx_key_phase,
-                ) catch 0;
-
-                if (pkt_len != 0) {
-                    const pkt = packet_storage[0..pkt_len];
-                    _ = sendAppPacketAndTrack(ack_ctx, pkt, true, "AEAD limit CONNECTION_CLOSE");
-                }
-            }
-        }
-        return;
     }
 
     // Generate ACK if we saw ack-eliciting frames or ECN bits

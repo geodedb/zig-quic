@@ -85,8 +85,8 @@ pub fn datagramParameter(size: u30) [6]u8 {
 
 /// Make `receiver` hold its peer to `limit` on stream `id`, as an endpoint
 /// that advertised this limit does.
-pub fn enforceStreamLimit(receiver: *Connection, id: u64, limit: u64) void {
-    const rx = receiver.ensureStreamRx(id);
+pub fn enforceStreamLimit(receiver: *Connection, id: u64, limit: u64) !void {
+    const rx = try receiver.ensureStreamRx(id);
     rx.local_max_stream_data = limit;
     rx.last_sent_max_stream_data = limit;
     rx.initial_window_size = limit;

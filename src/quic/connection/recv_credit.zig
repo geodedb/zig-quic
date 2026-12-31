@@ -36,6 +36,13 @@ const update_share = 8;
 /// repeats the frame far less often than this.
 const blocked_answer_interval_ns = 10 * std.time.ns_per_ms;
 
+/// Streams that we opened and tore down while the peer has not ended its side.
+/// The peer decides how long they stay in `aborted_recv`, so opening another
+/// one fails at this number (a table of about 50 KiB, for more streams than a
+/// peer allows at once by default). Streams of the peer need no such number:
+/// they keep their slot of the stream limit.
+pub const max_aborted_local_streams: usize = 1024;
+
 /// A stream torn down before its final size was known.
 pub const AbortedRecv = struct {
     /// As in StreamRx.
@@ -107,21 +114,26 @@ pub fn bind(comptime Connection: type) type {
 
         /// Stream `id` is about to be torn down. If the peer can still send
         /// on it, remember what it sent, so that the rest is counted too.
-        pub fn noteStreamAborted(self: *Connection, id: u64) void {
+        /// Returns whether it can.
+        pub fn noteStreamAborted(self: *Connection, id: u64) bool {
             var entry = AbortedRecv{ .highest_off = 0, .limit = self.local_max_stream_data };
             if (if (self.streams_rx_init) self.streams_rx.getPtr(id) else null) |rx| {
-                if (rx.fin_off != null) return;
+                if (rx.fin_off != null) return false;
                 entry = .{
                     .highest_off = rx.highest_off,
                     .limit = @max(rx.local_max_stream_data, rx.last_sent_max_stream_data, rx.initial_window_size),
                 };
             } else {
                 const receives = self.isPeerInitiatedStream(id) or (id & 0x2) == 0;
-                if (!receives or !self.stream_txs_init or !self.stream_txs.contains(id)) return;
+                if (!receives or !self.stream_txs_init or !self.stream_txs.contains(id)) return false;
             }
-            self.aborted_recv.put(self.allocator.*, id, entry) catch |err| {
+            const slot = self.aborted_recv.getOrPut(self.allocator.*, id) catch |err| {
                 logger.err("aborted_recv.put failed for stream {d}, its later data will not be credited: {s}", .{ id, @errorName(err) });
+                return true;
             };
+            if (!slot.found_existing and !self.isPeerInitiatedStream(id)) self.aborted_local += 1;
+            slot.value_ptr.* = entry;
+            return true;
         }
 
         /// Data up to `end`, or with `final` the final size, arrived for the
@@ -138,7 +150,16 @@ pub fn bind(comptime Connection: type) type {
                 creditConnection(self, fresh);
                 flushMaxData(self);
             }
-            if (final) _ = self.aborted_recv.remove(id);
+            if (final) {
+                _ = self.aborted_recv.remove(id);
+                if (!self.isPeerInitiatedStream(id)) self.aborted_local -= 1;
+                self.returnStreamSlot(id);
+            }
+        }
+
+        /// Whether `max_aborted_local_streams` is reached.
+        pub fn tooManyAbortedStreams(self: *const Connection) bool {
+            return self.aborted_local >= max_aborted_local_streams;
         }
     };
 }

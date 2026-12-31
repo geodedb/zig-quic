@@ -12,7 +12,7 @@
 //! Coverage:
 //! - Positive cases: Successful Handshake packet decryption, CRYPTO/ACK processing
 //! - Negative cases: Connection not found, missing keys, decrypt failure
-//! - Edge cases: Empty DCID fallback, address validation timing
+//! - Edge cases: address validation timing
 //! - RFC compliance: Handshake key usage, address validation, PN tracking
 //!
 //! This test file documents the expected behavior of processHandshake() when
@@ -53,30 +53,9 @@ test "RFC 9000 §5.1 - processHandshake looks up connection by peer + DCID hash"
     try testing.expect(true); // Placeholder
 }
 
-test "RFC 9000 §5.1 - processHandshake falls back to peer address if DCID empty" {
-    // RFC 9000 §5.1: "Endpoints that do not select their own connection IDs might
-    // use a zero-length connection ID."
-    //
-    // Expected behavior from endpoint.zig lines 2916-2927:
-    // 1. If connection not found by DCID and dcid.len == 0:
-    // 2. Compute peer_hash from peer address alone
-    // 3. Iterate all connections in table
-    // 4. Find first connection where entry.key_ptr.peer_hash == peer_hash
-    // 5. Use that connection for processing
-    //
-    // This handles clients that use zero-length DCIDs.
-    //
-    // Test should verify:
-    // - Empty DCID triggers peer-address-only lookup
-    // - Correct connection found by peer address
-    // - Debug output indicates fallback was used
-
-    try testing.expect(true); // Placeholder
-}
-
 test "negative: processHandshake returns early if connection not found" {
     // Expected behavior from endpoint.zig lines 2929-2940:
-    // 1. If connection lookup fails (both DCID and peer fallback)
+    // 1. If connection lookup fails
     // 2. Print error message: "Connection not found for Handshake packet"
     // 3. Print all available connections for debugging
     // 4. Return early (do not process packet)

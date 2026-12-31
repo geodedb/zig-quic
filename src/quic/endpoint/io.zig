@@ -11,7 +11,6 @@
 //! This module provides:
 //! - UDP send/receive operations with ECN support
 //! - Platform-specific event loop backends (epoll/kqueue/IOCP)
-//! - ICMP error queue processing for PMTUD
 //! - Connection routing callbacks
 
 const std = @import("std");
@@ -197,92 +196,6 @@ pub fn drainReadable(ctx: *const IoContext) void {
                         return;
                     },
                 }
-            }
-        }
-    }
-}
-
-/// Linux-only: drain MSG_ERRQUEUE to handle ICMP PTB and apply DPLPMTUD clamps.
-/// RFC 9000 §14.2: Path MTU Discovery using ICMP Packet Too Big messages.
-pub fn drainErrorQueue(ctx: *const IoContext) void {
-    if (builtin.target.os.tag != .linux) return;
-    if (!@hasDecl(posix, "recvmsg")) return;
-
-    // Constants for extended error origin and ICMP types
-    const SO_EE_ORIGIN_ICMP: u8 = 2;
-    const SO_EE_ORIGIN_ICMP6: u8 = 3;
-    const ICMP_DEST_UNREACH: u8 = 3; // IPv4
-    const ICMP_FRAG_NEEDED: u8 = 4; // IPv4 code for PTB
-    const ICMPV6_PKT_TOOBIG: u8 = 2; // IPv6 type
-
-    // Linux struct sock_extended_err
-    const ExtendedErr = extern struct {
-        ee_errno: i32,
-        ee_origin: u8,
-        ee_type: u8,
-        ee_code: u8,
-        ee_pad: u8,
-        ee_info: u32, // MTU for EMSGSIZE
-        ee_data: u32,
-    };
-
-    while (true) {
-        var peer = conn_mod.SockAddr{};
-        peer.len = @intCast(@sizeOf(posix.sockaddr.storage));
-        var iov_buf: [2048]u8 = undefined;
-        var iov = [1]posix.iovec{.{ .base = &iov_buf, .len = iov_buf.len }};
-        var ctrl: [128]u8 = undefined;
-        var msg: posix.msghdr = .{
-            .name = @ptrCast(&peer.storage),
-            .namelen = peer.len,
-            .iov = &iov,
-            .iovlen = 1,
-            .control = &ctrl,
-            .controllen = ctrl.len,
-            .flags = 0,
-        };
-        const flags: u32 = 0x2000; // MSG_ERRQUEUE
-        const n_or_err = posix.recvmsg(ctx.sock_fd, &msg, flags);
-        if (n_or_err) |n| {
-            _ = n;
-            var mtu: ?u16 = null;
-            var origin_icmp: bool = false;
-            // Walk control headers to find extended error
-            var off: usize = 0;
-            while (off + @sizeOf(posix.cmsghdr) <= msg.controllen) {
-                const cmsg_ptr: *const posix.cmsghdr = @ptrCast(@alignCast(@as(*const anyopaque, @ptrFromInt(@intFromPtr(msg.control) + off))));
-                const clen = cmsg_ptr.len;
-                if (clen < @sizeOf(posix.cmsghdr) or off + clen > msg.controllen) break;
-                const level = cmsg_ptr.level;
-                const ctype = cmsg_ptr.type;
-                const data_ptr = @as([*]const u8, @ptrFromInt(@intFromPtr(cmsg_ptr) + @sizeOf(posix.cmsghdr)));
-                if ((level == posix.IPPROTO.IP and ctype == 11) or (level == posix.IPPROTO.IPV6 and ctype == 25)) {
-                    // IP_RECVERR/IPV6_RECVERR data is sock_extended_err
-                    if (clen >= @sizeOf(posix.cmsghdr) + @sizeOf(ExtendedErr)) {
-                        const ee: *const ExtendedErr = @ptrCast(@alignCast(data_ptr));
-                        if (ee.ee_origin == SO_EE_ORIGIN_ICMP and ee.ee_type == ICMP_DEST_UNREACH and ee.ee_code == ICMP_FRAG_NEEDED) {
-                            origin_icmp = true;
-                            mtu = @intCast(@min(ee.ee_info, @as(u32, 0xFFFF)));
-                        } else if (ee.ee_origin == SO_EE_ORIGIN_ICMP6 and ee.ee_type == ICMPV6_PKT_TOOBIG) {
-                            origin_icmp = true;
-                            mtu = @intCast(@min(ee.ee_info, @as(u32, 0xFFFF)));
-                        }
-                    }
-                }
-                // Align to next header
-                const align_sz: usize = 8;
-                const adv = (clen + (align_sz - 1)) & ~(align_sz - 1);
-                off += adv;
-            }
-            if (origin_icmp and mtu) |mtu_v| {
-                // Pass quoted packet to ICMP handler
-                const quoted = iov_buf[0..];
-                ctx.icmp_ptb_fn(peer, quoted, mtu_v);
-            }
-        } else |err| {
-            switch (err) {
-                error.WouldBlock => return,
-                else => return,
             }
         }
     }

@@ -159,6 +159,8 @@ fn createWith(allocator: std.mem.Allocator) !bool {
     var alloc = allocator;
     var conns = std.AutoHashMap(endpoint_types.Key, *Connection).init(allocator);
     defer conns.deinit();
+    var cids = @typeInfo(@FieldType(incoming.RxContext, "local_cids")).pointer.child.init(allocator);
+    defer cids.deinit();
     var accepted: std.ArrayList(*Connection) = .empty;
     defer accepted.deinit(allocator);
     var secret: [32]u8 = @splat(0);
@@ -172,6 +174,7 @@ fn createWith(allocator: std.mem.Allocator) !bool {
     var ctx: incoming.RxContext = .{
         .allocator = &alloc,
         .conns = &conns,
+        .local_cids = &cids,
         .accepted = &accepted,
         .cfg = &config,
         .send_fn = Callbacks.send,
@@ -199,6 +202,7 @@ fn createWith(allocator: std.mem.Allocator) !bool {
         .consumed => {
             // The connection is freed, so no set may hold it.
             try testing.expectEqual(@as(usize, 0), conns.count());
+            try testing.expectEqual(@as(usize, 0), cids.count());
             try testing.expectEqual(@as(usize, 0), accepted.items.len);
             try testing.expectEqual(@as(usize, 0), installed);
             // Nor may it keep its place.

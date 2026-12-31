@@ -135,7 +135,7 @@ UDP recv -> Endpoint.processIncomingDatagram()
        -> extract CRYPTO frames -> feed TLS engine
        -> derive Handshake keys on ServerHello
        -> send ACK + server flight
-  -> Handshake? -> incoming.processHandshake()
+  -> Handshake? -> incoming.processHandshakeResolved()
        -> decrypt with Handshake keys
        -> extract CRYPTO frames -> complete TLS handshake
        -> derive 1-RTT keys

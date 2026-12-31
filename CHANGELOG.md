@@ -32,7 +32,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `max_connections` counts the open connections of clients. Before, a server with `enable_retry = true`, the default, admitted up to twice the configured value, because a client that answers a Retry took half a place. Raise the value if you relied on that. A closed connection that the application holds does not count; the application frees it with `destroy`.
 - `token_secret` and `token_expiry_ms` now matter also with `enable_retry = false`.
 - `popAccepted` and `waitForAccepted` return connections in the order of their arrival.
-- A Retry token no longer works between this version and v0.1.60 or older. Upgrade servers that share `token_secret` together.
 - Several servers behind one address need the same `token_secret`, or a load balancer that chooses by the client's address and port. Otherwise the connection fails if the Initial packet that answers a Retry reaches another server. This can now happen with `enable_retry = false` too.
 - A client discards 1-RTT packets from another address than the one it connected to (RFC 9000 §9). A server on a host with several addresses must answer from the address that was contacted; if it did not, the handshake already failed before. An endpoint of this library that is bound to a wildcard address leaves the source address to the operating system, so on such a host bind it to the address that clients use.
 - **The idle timeout is enforced** (RFC 9000 §10.1), by servers and clients. A connection without a packet from the peer for the smaller non-zero `max_idle_timeout` of both sides (default 30 s), but at least three PTOs (30 s at most), closes silently. Before, `max_idle_timeout_ms` was only advertised by servers, and a connection to a peer that had left was probed for ever. A connection that is quiet on purpose needs a larger value on both sides, or `keep_alive_interval_ms` on one of them.
@@ -43,6 +42,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `poll` returns after at most one second while the endpoint has connections.
 - Calls that send on a connection that ended return `error.ConnectionClosed`: `writeStream`, `openStream`, `closeStream`, `resetStream` and `sendDatagram`. Before, they succeeded and sent packets to a peer that was gone. `readStream`, `acceptStream` and `recvDatagram` return what arrived before the end, and then this error instead of `error.WouldBlock`.
 - Destroying connections searches the endpoint's route cache once per batch, and not at all for connections without 1-RTT packets. A server searched all 65,536 slots for each connection while it held the endpoint lock.
+- **Upgrade servers that share `token_secret` together.** The format of address validation tokens changed. A server of v0.1.60 or older does not accept a token of a newer one, and the reverse, so a client that is moved between them during its Retry times out (SONNY-8294).
+- Servers that share `token_secret` must keep their clocks within 5 seconds of each other. Otherwise a client that is moved between them during its Retry can be refused with INVALID_TOKEN (SONNY-8294).
+- A server does not start with a `token_secret` shorter than 32 bytes: creating the endpoint returns `error.TokenSecretTooShort`. A client ignores the secret, as before (SONNY-8294).
+- Stream helpers in `transport.zig` wait. `readAll`, `writeAll`, `finish`, and `readLine` within a line, return `error.Timeout` after `io_timeout_ms` (default 30 s) without progress, and `transferred` says how far they got. They returned `WouldBlock` or `FlowControlBlocked` before. A server stream polls the endpoint while it waits if no other thread does.
+- `readLine` returns `EndOfStream` or `UnexpectedEndOfStream` at the end of a stream, not `WouldBlock`, and keeps an incomplete line.
+- Reads return `error.StreamReset` when the peer reset the stream; it looked like a normal end. `api.readStream` still returns 0 for both, and the new `api.readStreamResult` tells the two apart. If a connection had more than 1024 resets, the end of an old stream can be `error.StreamEndUnknown`.
+- `QuicConnection.acceptStream` returns each stream once. It returned another object for the same stream whenever more data had arrived, and closing that one ended the answer of the first. `hasIncomingStreams` no longer reports more data on an accepted stream. `api.acceptStream` still returns a stream again when more data arrives; `api.acceptNewStream` is new.
+- Threads that call `QuicTransport.poll` and threads that use streams take turns, so that several polling threads cannot block all stream calls. A server call inside an endpoint callback returns `error.CalledFromPoll`, or logs an error if it returns nothing; it hung before. `PollSync.enterIo` and `enterPoll` panic in such a case.
+- `close` and `destroyStream` drop data that was not read or arrives later, and the stream is released when the peer ends it. Before, `QuicStream.close` did not affect reading. `finish` ends only the sending direction. `api.discardStream` is new and does the same for a stream id.
+- RESET_STREAM returns the connection flow control credit of bytes that never arrived.
+- `close` on a stream does not free it. After a failed `writeAll` it resets the stream instead of finishing it.
+- `QuicConnection.close` keeps its streams until the connection is destroyed. `destroyStream` and `destroyConnection` ignore objects they do not own.
+- `QuicClient.deinit` always sends CONNECTION_CLOSE. The `GEODE_QUIC_FORCE_*` environment variables are gone.
+- `api.close` and `api.closeConnection` before 1-RTT keys exist close the connection and tell the peer in Initial and Handshake packets. They returned `KeysNotReady`.
+- `api.resetStream` can be repeated when the socket refused the packet.
 
 ### Fixed
 
@@ -56,7 +70,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a TLS error, the endpoint sends no more CRYPTO frames.
 - With several poll workers, a worker could use a connection that another one had just freed. This concerned short header packets behind a long header packet in the same datagram, and Version Negotiation packets. Both now hold a reference to the connection.
 - Three more cases in which a connection could be freed while the endpoint still used it: a failed `connect` while another thread polls the endpoint, a teardown in a cancelled `std.Io` task, and a new server connection that runs out of memory.
-- A Retry token is valid only for the address, port and connection ID it was issued for.
 - A server creates a connection only for an Initial packet that it can decrypt and whose destination connection ID has at least 8 bytes.
 - A server drops long header packets without a destination connection ID, together with the rest of their datagram, before it looks at its connections. A Retry packet with an unknown connection ID costs a server one lookup. Before, each of these packets searched all connections.
 - A client takes the server's connection ID only from a packet that it can decrypt.
@@ -68,6 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When a connection leaves a validated address, that address gets a PATH_CHALLENGE too, and a PATH_CHALLENGE on the path in use is answered with a non-probing packet. A peer that is still there thus gets its connection back (§9.3.3).
 - ECN marks of Handshake and 1-RTT packets count only after decryption. A 1-RTT duplicate is discarded: it was processed again before, with its frames, and counted for ECN, the anti-amplification limit and `dead_conn_reap_ms` (RFC 9000 §12.3).
 - With `dead_conn_reap_ms`, a new connection closes older ones from its address only once that address is validated, and spares a connection that has moved there and is not validated yet.
+- A Retry token is valid only for the address, port and connection ID it was issued for, and each server accepts it for one connection. A server answers any other use of its token with INVALID_TOKEN, so the client need not time out (SONNY-8294).
+- A token issued more than 5 seconds in the future, by a clock that was wrong, is refused (SONNY-8294).
+- Close with STREAM_STATE_ERROR when the peer names a stream of ours that we did not open, and with STREAM_LIMIT_ERROR for STREAM_DATA_BLOCKED and MAX_STREAM_DATA above the stream limit. The limit is the one we advertised, not credit that was not sent yet.
+- Queue each stream for `acceptStream` once. A stream is queued again only when new data can be read after it was accepted, and leaves the queue when it is released.
+- Close with INTERNAL_ERROR when there is no memory for received stream data or a new stream, instead of acknowledging data that was dropped.
+- Offer a stream that ends without data to the application once, through `acceptStream` or through `readAnyStream`, which returns 0 bytes for it. A stream that is reset before it was offered is released, and the peer is told that our side ended. Both kept their slot of the stream limit for good.
+- `acceptStream` returns streams in the order in which they became readable.
+- Limit the out-of-order segments that all streams of a connection buffer together to 65,536. Near the limit a packet that would add one is dropped without an acknowledgement, so the peer sends it again.
+- `teardownStream` tells the peer to end the stream: STOP_SENDING for a receive side and RESET_STREAM for a send side that has not ended, both sent again after a loss. A torn-down stream of the peer returns its stream credit when its final size arrives. `openStream` fails with `OutOfStreams` while the peer leaves 1024 of our torn-down streams open.
 
 ## [0.1.60] - 2026-12-21
 

@@ -100,177 +100,43 @@ pub const OnPathChangedFn = *const fn (
 
 /// Default DCID length issued by the server (RFC 9000 §5.1 chooses an 8-byte
 /// CID as the canonical compromise between collision resistance and packet
-/// overhead). The lookup fast path tries this length first because the
-/// overwhelming majority of short-header packets carry a CID issued by us.
+/// overhead). The endpoint's route cache holds only CIDs of this length.
 pub const DEFAULT_DCID_LEN: usize = 8;
 
-/// Find connection by DCID in short header packet.
-/// Extracted from endpoint.zig lines 1104-1195 (Phase 4b.5 Session 3).
+/// Find the connection that a short-header packet is for (RFC 9000 §5.2).
 ///
-/// Lookup strategy (RFC 9000 §5.2, §9.3):
+/// `cids` has every connection ID that a connection of the endpoint issued, so
+/// the peer's address does not matter: it can change (RFC 9000 §9). Only an
+/// empty ID needs it. `conns` has an entry for the address and an empty ID
+/// then, and is asked only if some connection chose an empty one.
 ///
-/// **Fast path (#154 closure)**: Try the default 8-byte DCID length first.
-///   For server endpoints all CIDs we issue are 8 bytes (see
-///   `acquireLocalCid` in `methods_c.zig`), so this path resolves in a single
-///   AutoHashMap lookup for the steady-state case. Falls through to the
-///   legacy candidate-length sweep on miss for client / migration / mixed-
-///   length deployments.
+/// The time this takes does not depend on the number of connections. Anyone
+/// can send a packet with an unknown ID, and nothing has authenticated it yet.
 ///
-/// **Phase 1**: Match by peer_hash + DCID across candidate lengths 0..20.
-/// - Hash table lookup per candidate length (O(L) hashes, L ≤ 21)
-/// - Server prioritization: prefer connections with both app RX/TX keys
-/// - Tie-break on longer DCID length
+/// - packet_bytes: the packet; its DCID starts at byte 1
+/// - path_changed_fn: told when the packet comes from another address than the
+///   connection's; the result says so too
 ///
-/// **Phase 1b**: Same-peer iterator fallback for connections registered with
-/// only their composite key but advertising additional CIDs in `local_cids`.
-///
-/// **Phase 2**: NAT rebinding fallback (RFC 9000 §9.3)
-/// - If Phase 1 finds nothing, scan all connections by DCID only
-/// - Invokes path_changed_fn when NAT rebinding detected
-/// - Triggers path validation per RFC 9000 §9.3
-///
-/// Parameters:
-/// - conns: Connection table to search
-/// - peer: Peer socket address
-/// - packet_bytes: Raw packet bytes (DCID starts at byte 1)
-/// - path_changed_fn: Optional callback for NAT rebinding notification
-///
-/// Returns: LookupResult with connection, DCID length, and rebinding flag
+/// Caller holds Endpoint.mu.
 pub fn findConnectionByDcid(
-    conns: *std.AutoHashMap(types.Key, *conn_mod.Connection),
+    cids: *conn_mod.LocalCidIndex,
+    conns: *const std.AutoHashMap(types.Key, *conn_mod.Connection),
     peer: conn_mod.SockAddr,
     packet_bytes: []const u8,
     path_changed_fn: ?OnPathChangedFn,
 ) LookupResult {
-    const peer_h = hashSockaddr(&peer.storage, peer.len);
-    var found: ?*conn_mod.Connection = null;
-    var dcid_len: usize = 0;
-
-    // Phase 1: Match by peer_hash + DCID (normal operation)
-    // Prefer connections with both app RX/TX keys (server prioritization)
-    var best: ?*conn_mod.Connection = null;
-    var best_len: usize = 0;
-
-    // #154 fast path: try the canonical 8-byte DCID first. Every CID we
-    // issue is 8 bytes (`acquireLocalCid` in methods_c.zig), so a single
-    // hash lookup typically resolves the routing.
-    var tried_default = false;
-    if (1 + DEFAULT_DCID_LEN <= packet_bytes.len) {
-        tried_default = true;
-        const candidate_dcid = packet_bytes[1 .. 1 + DEFAULT_DCID_LEN];
-        const key = makeKey(peer_h, hashBytes(candidate_dcid));
-        if (conns.getPtr(key)) |entry| {
-            const c = entry.*;
-            if (c.localDcidMatchLen(packet_bytes, true)) |l| {
-                found = c;
-                dcid_len = l;
-                const has_rx = (c.app_rx_keys != null);
-                const has_tx = (c.app_tx_keys != null);
-                if (has_rx and has_tx) {
-                    best = c;
-                    best_len = l;
-                }
-            }
-        }
-    }
-
-    var candidate_len: usize = 0;
-    while (candidate_len <= 20 and 1 + candidate_len <= packet_bytes.len) : (candidate_len += 1) {
-        // Skip the canonical length when the fast path already covered it.
-        if (candidate_len == DEFAULT_DCID_LEN and tried_default) continue;
-        const candidate_dcid = packet_bytes[1 .. 1 + candidate_len];
-        const key = makeKey(peer_h, hashBytes(candidate_dcid));
-        const c = (conns.getPtr(key) orelse continue).*;
-        const l = c.localDcidMatchLen(packet_bytes, true) orelse continue;
-
-        // Record first match as fallback
-        if (found == null) {
-            found = c;
-            dcid_len = l;
-        } else if (l > dcid_len) {
-            found = c;
-            dcid_len = l;
-        }
-
-        // Server prioritization: prefer connections with both app keys
-        const has_rx = (c.app_rx_keys != null);
-        const has_tx = (c.app_tx_keys != null);
-        if (has_rx and has_tx) {
-            if (best == null or l > best_len) {
-                best = c;
-                best_len = l;
-            }
-        }
-    }
-
-    // Use best match if available
-    if (best) |b| {
-        found = b;
-        dcid_len = best_len;
-    }
-
-    // Phase 1b: same-peer advertised CID fallback.
-    //
-    // Most packets are routed through the composite peer+DCID hash key above.
-    // Some tests and older issuance paths only register the connection's
-    // original DCID key while local_cids contains additional advertised CIDs.
-    // Keep those packets on the normal path, but only scan same-peer entries so
-    // this does not trigger NAT rebinding side effects.
-    if (found == null) {
-        var it_same_peer = conns.iterator();
-        while (it_same_peer.next()) |entry| {
-            if (entry.key_ptr.peer_hash != peer_h) continue;
-            const c = entry.value_ptr.*;
-            const l = c.localDcidMatchLen(packet_bytes, true) orelse continue;
-
-            if (found == null or l > dcid_len) {
-                found = c;
-                dcid_len = l;
-            }
-
-            const has_rx = (c.app_rx_keys != null);
-            const has_tx = (c.app_tx_keys != null);
-            if (has_rx and has_tx and (best == null or l > best_len)) {
-                best = c;
-                best_len = l;
-            }
-        }
-        if (best) |b| {
-            found = b;
-            dcid_len = best_len;
-        }
-    }
-
-    // Phase 2: NAT rebinding fallback (RFC 9000 §9.3)
-    // If no match with peer_hash, try all connections by DCID only
-    if (found == null) {
-        var it2 = conns.iterator();
-        while (it2.next()) |entry| {
-            const c = entry.value_ptr.*;
-            const l = c.localDcidMatchLen(packet_bytes, false) orelse continue;
-
-            found = c;
-            dcid_len = l;
-
-            // Notify caller of NAT rebinding for path validation
-            if (path_changed_fn) |callback| {
-                callback(c, peer, peer_h, l) catch |err| {
-                    logger.warn("NAT rebinding callback failed: {s}", .{@errorName(err)});
-                };
-            }
-
-            return LookupResult{
-                .conn = found,
-                .dcid_len = dcid_len,
-                .nat_rebinding = true,
-            };
-        }
-    }
-
-    // Return result (no NAT rebinding if Phase 1 succeeded)
-    return LookupResult{
-        .conn = found,
-        .dcid_len = dcid_len,
-        .nat_rebinding = false,
+    const none = LookupResult{ .conn = null, .dcid_len = 0, .nat_rebinding = false };
+    if (packet_bytes.len == 0) return none;
+    const match = cids.find(packet_bytes[1..]) orelse {
+        if (cids.empty.load(.acquire) == 0) return none;
+        const key = makeKey(hashSockaddr(&peer.storage, peer.len), hashBytes(""));
+        return .{ .conn = conns.get(key), .dcid_len = 0, .nat_rebinding = false };
     };
+    const moved = !conn_mod.SockAddr.eq(&match.conn.peer, &peer);
+    if (moved) if (path_changed_fn) |callback| {
+        callback(match.conn, peer, hashSockaddr(&peer.storage, peer.len), match.len) catch |err| {
+            logger.warn("NAT rebinding callback failed: {s}", .{@errorName(err)});
+        };
+    };
+    return .{ .conn = match.conn, .dcid_len = match.len, .nat_rebinding = moved };
 }

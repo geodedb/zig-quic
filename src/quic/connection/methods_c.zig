@@ -16,7 +16,8 @@ pub fn bind(comptime Connection: type) type {
         const StreamTx = @FieldType(StreamTxMap.KV, "value");
         const StreamRx = @FieldType(StreamRxMap.KV, "value");
 
-        /// Read from any stream that has data, like readStream.
+        /// Read from any stream that has data, like readStream. A stream
+        /// that ended without data is returned once, with `n` 0.
         pub fn readAnyStream(self: *Connection, buf: []u8) !struct { id: u64, n: usize } {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mu.lockUncancelable(io);
@@ -25,6 +26,12 @@ pub fn bind(comptime Connection: type) type {
             var it2 = self.streams_rx.iterator();
             while (it2.next()) |e| {
                 const sid = e.key_ptr.*;
+                if (e.value_ptr.emptyEndPending()) {
+                    // As with accept: report the end once.
+                    self.unqueueIncomingStream(sid);
+                    self.maybeRetireStream(sid);
+                    return .{ .id = sid, .n = 0 };
+                }
                 if (e.value_ptr.available() == 0) continue;
                 // Returns credit, and may release the stream: `it2` ends here.
                 return .{ .id = sid, .n = try self.readStreamUnlocked(sid, buf) };
@@ -51,27 +58,18 @@ pub fn bind(comptime Connection: type) type {
 
             if (ack_eliciting) self.idle.onAckElicitingSent();
             self.pn_app_tx +%= 1;
+            self.aead_tx_encrypted_count +%= 1;
             // After counting this packet: it was protected with the current
             // keys, so an update it triggers starts at the next packet
             // number (RFC 9001 §6.1, SONNY-6522).
             if (ack_eliciting) self.maybeTriggerKeyUpdateOnSend(bytes_sent);
             self.markPtoDirty();
-            // AEAD usage counting: increment total encrypted count for confidentiality limit
-            self.aead_tx_encrypted_count +%= 1;
-            // Proactive trigger: when within 1% of the limit, bias an immediate key update on next ack-eliciting
-            const near_limit: u64 = self.aead_confidentiality_limit - (self.aead_confidentiality_limit / 100);
-            if (self.aead_tx_encrypted_count >= near_limit and !self.tx_update_in_progress) {
-                self.tx_sent_packets_since_key = 64;
-                self.tx_sent_bytes_since_key = 64 * 1024;
-            }
-            if (self.aead_tx_encrypted_count >= self.aead_confidentiality_limit) {
-                // RFC 9001 §6.6: MUST initiate a key update before exceeding the limit; if not possible, close.
-                // Attempt to trigger a TX key update immediately; if already in progress, allow it to finalize; otherwise close.
-                if (!self.tx_update_in_progress) {
-                    // Force a key update on next ack-eliciting send by faking thresholds
-                    self.tx_sent_packets_since_key = 64;
-                    self.tx_sent_bytes_since_key = 64 * 1024;
-                }
+            // RFC 9001 §6.6: act in the last 1% before the limit, and at
+            // least one packet before it, which CONNECTION_CLOSE may need.
+            const limit = self.aead_confidentiality_limit;
+            if (self.aead_tx_encrypted_count >= limit -| @max(limit / 100, 1)) {
+                @branchHint(.unlikely);
+                self.enforceConfidentialityLimit();
             }
         }
 
@@ -139,16 +137,26 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
-        /// Called by endpoint when an incoming packet fails AEAD authentication; enforces integrity limit.
-        /// Increment integrity failure counter and close if AEAD integrity limit exceeded.
+        /// Count a received packet that failed authentication. True once the
+        /// integrity limit is reached; the caller must then close with
+        /// AEAD_LIMIT_REACHED (RFC 9001 §6.6).
+        pub fn countAeadAuthFailure(self: *Connection) bool {
+            self.aead_rx_invalid_count +|= 1;
+            return self.aead_rx_invalid_count >= self.aead_integrity_limit;
+        }
+
+        /// A 1-RTT packet failed authentication: count it, and close the
+        /// connection at the integrity limit. The caller does not hold
+        /// Connection.mu.
         pub fn onAeadAuthFailure(self: *Connection) void {
-            self.aead_rx_invalid_count +%= 1;
-            logger.debugPrint("DEBUG: onAeadAuthFailure called, count={}/{}\n", .{ self.aead_rx_invalid_count, self.aead_integrity_limit });
-            if (self.aead_rx_invalid_count >= self.aead_integrity_limit) {
-                // Enter closed state; in a full implementation we would send CONNECTION_CLOSE with AEAD_LIMIT_REACHED.
-                logger.debugPrint("DEBUG: AEAD integrity limit exceeded, closing connection\n", .{});
+            if (!self.countAeadAuthFailure()) return;
+            self.lockForEndpoint();
+            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            if (self.closed) return;
+            self.sendConnectionClose(Connection.aead_limit_reached_code, "AEAD integrity limit reached") catch |err| {
+                logger.warn("AEAD_LIMIT_REACHED CONNECTION_CLOSE not sent: {s}", .{@errorName(err)});
                 self.markClosed();
-            }
+            };
         }
 
         /// Record a packet as sent in the given PN space for Recovery bookkeeping.
@@ -208,7 +216,7 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
-        pub fn ensureStreamRx(self: *Connection, id: u64) *StreamRx {
+        pub fn ensureStreamRx(self: *Connection, id: u64) error{OutOfMemory}!*StreamRx {
             // Ensure hashmaps are initialized - they can't use .empty (tracked via _init flag)
             if (!self.streams_rx_init) {
                 self.streams_rx = std.AutoHashMap(u64, StreamRx).init(self.allocator.*);
@@ -222,9 +230,7 @@ pub fn bind(comptime Connection: type) type {
             sr.last_sent_max_stream_data = 0;
             // PHASE 46: Store initial window size for quinn-style threshold calculation
             sr.initial_window_size = self.local_max_stream_data;
-            self.streams_rx.put(id, sr) catch |err| {
-                logger.err("streams_rx.put failed for stream {d} (OOM): {s}", .{ id, @errorName(err) });
-            };
+            try self.streams_rx.put(id, sr);
             return self.streams_rx.getPtr(id).?;
         }
 
@@ -245,35 +251,57 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
+        /// Whether a frame about data that the peer sends (STREAM,
+        /// RESET_STREAM, STREAM_DATA_BLOCKED) may name `stream_id`. This has
+        /// to hold before any state is created for the stream.
+        pub fn validateRecvStream(self: *const Connection, stream_id: u64) error{ StreamStateError, StreamLimitExceeded }!void {
+            if (isPeerInitiatedStream(self, stream_id)) return validatePeerStreamLimit(self, stream_id);
+            // RFC 9000 §19.4, §19.8, §19.13: we only send on this stream.
+            if ((stream_id & 0x2) != 0) return error.StreamStateError;
+            return validateLocalStream(self, stream_id);
+        }
+
+        /// The same for a frame about data that we send (MAX_STREAM_DATA).
+        pub fn validateSendStream(self: *const Connection, stream_id: u64) error{ StreamStateError, StreamLimitExceeded }!void {
+            if (!isPeerInitiatedStream(self, stream_id)) return validateLocalStream(self, stream_id);
+            // RFC 9000 §19.10: we only receive on this stream.
+            if ((stream_id & 0x2) != 0) return error.StreamStateError;
+            return validatePeerStreamLimit(self, stream_id);
+        }
+
+        /// A peer may name our streams only once we opened them, and those it
+        /// does not allow yet it cannot have heard of.
+        fn validateLocalStream(self: *const Connection, stream_id: u64) error{StreamStateError}!void {
+            const opened = if ((stream_id & 0x2) != 0) self.opened_uni else self.opened_bidi;
+            if ((stream_id >> 2) >= opened or self.exceedsPeerStreamCount(stream_id)) return error.StreamStateError;
+        }
+
         /// CWE-400 mitigation: Validate peer-initiated stream against local limits.
         /// RFC 9000 §4.6: "An endpoint MUST NOT open more streams than the peer permits."
         /// Returns error.StreamLimitExceeded if the peer exceeds our advertised limits.
-        pub fn validatePeerStreamLimit(self: *const Connection, stream_id: u64) !void {
+        pub fn validatePeerStreamLimit(self: *const Connection, stream_id: u64) error{StreamLimitExceeded}!void {
             // Only check peer-initiated streams
             if (!isPeerInitiatedStream(self, stream_id)) return;
 
             // Already known stream - no limit check needed
-            if (self.streams_rx_init and self.streams_rx.get(stream_id) != null) return;
+            if (self.streams_rx_init and self.streams_rx.contains(stream_id)) return;
 
-            // Extract stream number and type from stream ID
-            // Stream ID format: [stream_num:62][dir:1][initiator:1]
-            const stream_num = stream_id >> 2;
-            const dir_bit = (stream_id >> 1) & 0x1;
-            const is_bidi = (dir_bit == 0);
-
-            if (is_bidi) {
-                // Check against local_max_streams_bidi (what we advertised to peer)
-                if (stream_num >= self.local_max_streams_bidi) {
-                    logger.debugPrint("validatePeerStreamLimit: Peer exceeded bidi stream limit (stream_num={}, limit={})\n", .{ stream_num, self.local_max_streams_bidi });
-                    return error.StreamLimitExceeded;
-                }
-            } else {
-                // Check against local_max_streams_uni
-                if (stream_num >= self.local_max_streams_uni) {
-                    logger.debugPrint("validatePeerStreamLimit: Peer exceeded uni stream limit (stream_num={}, limit={})\n", .{ stream_num, self.local_max_streams_uni });
-                    return error.StreamLimitExceeded;
-                }
+            const limit = if ((stream_id & 0x2) != 0)
+                advertisedLimit(self.local_max_streams_uni, self.last_sent_max_streams_uni, self.peer_streams_retired[1])
+            else
+                advertisedLimit(self.local_max_streams_bidi, self.last_sent_max_streams_bidi, self.peer_streams_retired[0]);
+            if ((stream_id >> 2) >= limit) {
+                logger.debugPrint("validatePeerStreamLimit: Peer exceeded stream limit (stream_id={}, limit={})\n", .{ stream_id, limit });
+                return error.StreamLimitExceeded;
             }
+        }
+
+        /// The highest stream limit that we sent: the transport parameter,
+        /// which is what remains of `local` without the credit of `retired`
+        /// streams, or the last MAX_STREAMS. The peer may not have received
+        /// that frame, and does not know of credit that was not sent yet.
+        fn advertisedLimit(local: u64, last_sent: u64, retired: u64) u64 {
+            return @min(local, @max(last_sent, local -| retired));
         }
 
         /// Check if we already know about this stream
@@ -291,21 +319,16 @@ pub fn bind(comptime Connection: type) type {
             return false;
         }
 
-        /// Queue a new incoming stream for acceptance
+        /// Queue a stream for acceptStream: a new one, or one with new data.
+        /// Applications use the second kind to learn that a stream they have
+        /// can be read again. A stream has one entry at most, so the queue
+        /// is never longer than `streams_rx`.
         pub fn queueIncomingStream(self: *Connection, stream_id: u64) !void {
-            // PHASE 42 PART 15: Remove duplicate check to allow re-queueing
-            // Streams need to be queued every time new data arrives. The application
-            // drains the queue via acceptStream() in a tight loop, so duplicates will
-            // be processed quickly. This is necessary because acceptStream() is the
-            // only mechanism to notify the application that a stream has more data.
-            //
-            // Old code (caused queue blocking):
-            // for (self.incoming_stream_queue.items) |id| {
-            //     if (id == stream_id) return;  // ← Prevented re-queueing
-            // }
-
-            // Add to queue (may create duplicates, but that's intentional)
+            const rx = self.streams_rx.getPtr(stream_id) orelse return;
+            if (rx.queued) return;
             try self.incoming_stream_queue.append(self.allocator.*, stream_id);
+            rx.queued = true;
+            rx.offered = true;
 
             // Update highest seen stream ID
             const dir_bit = (stream_id >> 1) & 0x1;
@@ -320,6 +343,13 @@ pub fn bind(comptime Connection: type) type {
                     self.highest_peer_uni_stream = stream_id;
                 }
             }
+        }
+
+        /// Take a stream whose state goes away out of the accept queue.
+        pub fn unqueueIncomingStream(self: *Connection, stream_id: u64) void {
+            if (self.streams_rx.getPtr(stream_id)) |rx| rx.queued = false;
+            const i = std.mem.indexOfScalar(u64, self.incoming_stream_queue.items, stream_id) orelse return;
+            _ = self.incoming_stream_queue.orderedRemove(i);
         }
 
         // RFC-9000 2.1.  Stream Types and Identifiers
@@ -367,28 +397,46 @@ pub fn bind(comptime Connection: type) type {
         // used out of order results in all streams of that type with lower-
         // numbered stream IDs also being opened.
 
-        /// Accept an incoming peer-initiated stream (non-blocking)
+        /// Accept an incoming peer-initiated stream (non-blocking). Returns a
+        /// stream again when data arrived on it after the last time.
+        /// A stream that ended without data is returned too, once; reading it
+        /// reports the end.
+        ///
+        /// Read a returned stream until WouldBlock or its end. Neither data
+        /// that was already there nor a FIN after the data returns it again.
         /// GAP-0200: Thread-safe - acquires connection mutex
         pub fn acceptStream(self: *Connection) !u64 {
             self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
             defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            return takeIncomingStream(self);
+        }
 
+        /// As acceptStream, but return each stream once, also when several
+        /// threads call this. From then on acceptStream does not return the
+        /// stream either.
+        pub fn acceptNewStream(self: *Connection) !u64 {
+            self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+            defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+            const stream_id = try takeIncomingStream(self);
+            // A stream that ended without data can be gone already. It does
+            // not come back.
+            if (self.streams_rx.getPtr(stream_id)) |rx| rx.accepted = true;
+            return stream_id;
+        }
+
+        /// Caller holds `mu`.
+        fn takeIncomingStream(self: *Connection) !u64 {
             if (self.incoming_stream_queue.items.len == 0) {
                 return self.nothingReceived();
             }
 
             // Remove and return a stream from the queue.
-            // Uses swapRemove for O(1) dequeue — stream acceptance order is not guaranteed.
-            // Skip streams retired since they were queued (SONNY-6478): they
-            // were read to the end and must not get new state.
-            var stream_id = self.incoming_stream_queue.swapRemove(0);
-            while (self.isStreamRetired(stream_id)) {
-                if (self.incoming_stream_queue.items.len == 0) return self.nothingReceived();
-                stream_id = self.incoming_stream_queue.swapRemove(0);
-            }
-
-            // Ensure we have RX state for it
-            _ = ensureStreamRx(self, stream_id);
+            // In order, or a stream could wait behind newer ones for good; the
+            // queue is no longer than the stream limit allows.
+            // A stream leaves the queue when its state is released, so a
+            // queued one has receive state.
+            const stream_id = self.incoming_stream_queue.orderedRemove(0);
+            if (self.streams_rx.getPtr(stream_id)) |rx| rx.queued = false;
 
             // Also ensure TX state for bidirectional streams
             const dir_bit = (stream_id >> 1) & 0x1;
@@ -402,6 +450,8 @@ pub fn bind(comptime Connection: type) type {
                     };
                 }
             }
+            // A stream that ended without data waited only for this call.
+            self.maybeRetireStream(stream_id);
 
             return stream_id;
         }
@@ -601,6 +651,7 @@ pub fn bind(comptime Connection: type) type {
         /// advertisement, and return its sequence number.
         pub fn issueNewConnectionId(self: *Connection) !u64 {
             try self.onIssuedNewConnectionId();
+            errdefer self.issued_cids -= 1;
             // Allocate new CID slot and mark pending for advertisement.
             const alloc = try self.acquireLocalCid();
             self.markPendingNewCid(alloc.idx);
@@ -663,8 +714,7 @@ pub fn bind(comptime Connection: type) type {
             var i: usize = 0;
             while (i < self.local_cids.len) : (i += 1) {
                 if (self.local_cids[i].in_use and self.local_cids[i].sequence == sequence) {
-                    self.local_cids[i].in_use = false;
-                    self.pending_new_cid.unset(@intCast(i));
+                    dropLocalCid(self, i);
                     retired = true;
                     // Decrement active issued count (sequence 0 initial SCID still counts until retired by policy).
                     if (self.issued_cids > 0 and sequence != 0) {
@@ -694,6 +744,14 @@ pub fn bind(comptime Connection: type) type {
             }
         }
 
+        /// Free slot `i` of `local_cids`. Its ID no longer leads here.
+        fn dropLocalCid(self: *Connection, i: usize) void {
+            const local = &self.local_cids[i];
+            if (self.local_cid_index) |index| index.remove(local.cid.bytes[0..local.cid.len], self);
+            local.in_use = false;
+            self.pending_new_cid.unset(@intCast(i));
+        }
+
         const deriveStatelessResetToken = reset_token_mod.deriveStatelessResetToken;
 
         fn ensureStatelessResetBase(self: *Connection) !void {
@@ -721,6 +779,8 @@ pub fn bind(comptime Connection: type) type {
         /// derived token, return slot index and sequence. CID bytes come straight
         /// from the OS CSPRNG (QC-04) rather than a 64-bit-seeded Xoshiro PRNG, so
         /// advertised CIDs are unpredictable and unlinkable (RFC 9000 §5.1).
+        /// The endpoint finds the connection by the new CID from here on. On
+        /// failure nothing has changed. Caller holds Connection.mu.
         pub fn acquireLocalCid(self: *Connection) !struct { idx: u8, sequence: u64 } {
             if (self.active_local_cids >= self.local_cids.len and self.pending_new_cid.count() != 0) {
                 return error.ConnectionIdInventoryFull;
@@ -733,12 +793,13 @@ pub fn bind(comptime Connection: type) type {
             var cid_bytes: [8]u8 = undefined;
             try @import("compat").secureRandomBytes(&cid_bytes);
             const seq: u64 = self.next_cid_sequence;
+            try ensureStatelessResetBase(self);
+            const reset_token = try deriveStatelessResetToken(&self.stateless_reset_base, seq, cid_bytes[0..]);
+            if (self.local_cid_index) |index| try index.add(&cid_bytes, self);
             self.next_cid_sequence += 1;
             const lc = &self.local_cids[i];
-            lc.* = .{ .in_use = true, .sequence = seq, .cid = .{ .len = cid_bytes.len, .bytes = undefined }, .reset_token = undefined };
+            lc.* = .{ .in_use = true, .sequence = seq, .cid = .{ .len = cid_bytes.len }, .reset_token = reset_token };
             @memcpy(lc.cid.bytes[0..cid_bytes.len], &cid_bytes);
-            try ensureStatelessResetBase(self);
-            lc.reset_token = try deriveStatelessResetToken(&self.stateless_reset_base, seq, cid_bytes[0..]);
             if (i + 1 > self.active_local_cids) self.active_local_cids = @intCast(i + 1);
             return .{ .idx = @intCast(i), .sequence = seq };
         }
@@ -760,8 +821,7 @@ pub fn bind(comptime Connection: type) type {
                 }
             }
             if (oldest_idx) |oi| {
-                self.local_cids[oi].in_use = false;
-                self.pending_new_cid.unset(@intCast(oi));
+                dropLocalCid(self, oi);
                 if (oldest_seq + 1 > self.retired_prior_to) self.retired_prior_to = oldest_seq + 1;
                 if (self.issued_cids > 0) self.issued_cids -= 1;
             } else {
