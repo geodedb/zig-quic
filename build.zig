@@ -1664,6 +1664,7 @@ pub fn build(b: *std.Build) void {
             test_disable_active_migration.root_module.addImport("quic_api", quic_api_mod);
             test_disable_active_migration.root_module.addImport("quic_conn", quic_conn_mod);
             test_disable_active_migration.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+            test_disable_active_migration.root_module.addImport("quic_packet", quic_packet_mod);
             test_disable_active_migration.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
             test_disable_active_migration.root_module.addImport("transport_params", quic_transport_params_mod);
             const run_test_disable_active_migration = b.addRunArtifact(test_disable_active_migration);
@@ -3073,6 +3074,7 @@ pub fn build(b: *std.Build) void {
         test_disable_active_migration.root_module.addImport("quic_api", quic_api_mod);
         test_disable_active_migration.root_module.addImport("quic_conn", quic_conn_mod);
         test_disable_active_migration.root_module.addImport("quic_endpoint", quic_endpoint_mod);
+        test_disable_active_migration.root_module.addImport("quic_packet", quic_packet_mod);
         test_disable_active_migration.root_module.addImport("handshake_integration", endpoint_handshake_integration_mod);
         test_disable_active_migration.root_module.addImport("transport_params", quic_transport_params_mod);
         const run_test_disable_active_migration = b.addRunArtifact(test_disable_active_migration);

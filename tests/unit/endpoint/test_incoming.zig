@@ -95,6 +95,9 @@ fn mockSetupSenderFn(_: *conn_mod.Connection) void {
     // Mock implementation - no-op for tests
 }
 
+/// Stays empty: no test here creates a connection.
+var no_local_cids = conn_mod.LocalCidIndex.init(testing.failing_allocator);
+
 /// Helper to create RxContext for testing
 fn createTestRxContext(
     allocator: *std.mem.Allocator,
@@ -105,6 +108,7 @@ fn createTestRxContext(
     return .{
         .allocator = allocator,
         .conns = conns,
+        .local_cids = &no_local_cids,
         .accepted = accepted,
         .cfg = test_cfg,
         .send_fn = mockSendFn,
