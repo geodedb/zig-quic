@@ -82,10 +82,21 @@ See [examples/interop/README.md](examples/interop/README.md) for detailed intero
 
 ## CLI
 
-- Server: `./zig-out/bin/quic-server --bind 0.0.0.0:4433 --alpn h3 --datagram=true --compatible-vn --retry true --token-expiry-ms 60000`
-- Client: `./zig-out/bin/quic-client --connect 127.0.0.1:4433 --sni test.local --alpn h3 --datagram=true --compatible-vn`
+Build the programs for local testing and make a test certificate:
 
-With datagram enabled, the server will echo any DATAGRAM payloads. When `--retry true` is set, the server will issue a QUIC Retry with a stateless token bound to the client address; the client will re-send Initial with the token.
+```bash
+zig build cli -Dtls-insecure-testing=true
+bash scripts/generate_interop_certs.sh tests/certs
+```
+
+- Server: `./zig-out/bin/quic-server --bind 127.0.0.1:4433 --alpn h3 --cert tests/certs/cert.pem --key tests/certs/key.pem --datagram`
+- Client: `./zig-out/bin/quic-client --connect 127.0.0.1:4433 --sni test.local --alpn h3 --insecure`
+
+The client sends a message on a stream (`--msg`, default `hello`), and the server echoes it. `--insecure` skips the certificate check and works only in a build with `-Dtls-insecure-testing=true`. Without `--cert` and `--key` the server completes no handshake.
+
+With `--datagram` the server also echoes any DATAGRAM payloads. `quic-client --datagram true` cannot show this: it sends its datagram before the handshake is complete and ends with `KeysNotReady`.
+
+The server always answers a client's first Initial with a QUIC Retry. Its token is bound to the client address and is valid for 60 seconds; the client sends its Initial again with the token. There is no option for this.
 
 ## Docs
 
