@@ -92,6 +92,13 @@ test "several workers take one Version Negotiation packet once" {
         const bytes = try pkt.encodeVersionNegotiation(alloc, c.our_scid.bytes[0..c.our_scid.len], c.peer_initial_dcid.bytes[0..c.peer_initial_dcid.len], &.{pkt.QUIC_V1});
         defer alloc.free(bytes);
 
+        // The first packet takes the ClientHello from TLS, which can need more
+        // than one datagram (FIPS builds offer a post-quantum key share). Later
+        // ones do not, so measure one of those.
+        ep.testInject(c.peer, bytes);
+        c.version = c.initial_version;
+        c.version_negotiated = false;
+
         // What one packet makes the client send.
         const sent_before = c.pn_initial_tx;
         ep.testInject(c.peer, bytes);
