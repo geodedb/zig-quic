@@ -271,16 +271,16 @@ test "a refusal keeps to the amplification limit, to the byte" {
     try testing.expectEqual(@as(usize, 0), try refusalWithin(&certs, 0));
 }
 
-/// TLS holds an alert at `level`, and pollTlsCrypto does not hand it out.
+/// TLS raised an alert, and no CRYPTO data at `level` carries it.
 fn expectAlertWithheld(conn: *Connection, level: tls13.EncryptionLevel) !void {
     try testing.expectError(error.NothingToRead, conn.pollTlsCrypto(a, level));
     // Without an alert the check above would prove nothing.
-    const alert = try conn.tls_context.?.pollCrypto(a, level);
-    defer a.free(alert);
-    try testing.expect(alert.len > 0);
+    try testing.expect(conn.tls_context.?.sentAlert() != null);
+    // In QUIC mode TLS queues none (tls v0.1.32).
+    try testing.expectError(error.NothingToRead, conn.tls_context.?.pollCrypto(a, level));
 }
 
-test "an alert that TLS queues at the Initial level never becomes CRYPTO data" {
+test "an alert that TLS raises at the Initial level never becomes CRYPTO data" {
     try support.skipUnsupported();
     const certs = try Certs.create();
     defer certs.deinit();

@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Require tls v0.1.32.
+- Require tls v0.1.32, otel v0.1.33 (lazy) and fips v0.1.5 (lazy).
 - A server with `require_client_cert` also asks TLS to require the certificate. If the client sends none, `last_handshake_error` is now `ClientCertificateRequired` instead of `PeerNotAuthenticated`.
 - **Breaking:** `allow_insecure = true` now fails with `error.InsecureTestingNotEnabled` unless the build sets `-Dtls-insecure-testing=true` (as a dependency: `.@"tls-insecure-testing" = true`). The option is off by default. Set it in test builds only.
 - **Breaking:** `QuicClient.connectEx` loads its files. It trusts only the CAs in the `ca` file for that connection, and sends the client certificate at `cert` and `key`. A file that is missing, empty or malformed, or only one of `cert` and `key`, fails with `error.CertificateError`. Before, no file was read: the process-wide trust store decided, and a `cert` made the client's endpoint a server.

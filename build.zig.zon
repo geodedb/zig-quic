@@ -38,8 +38,8 @@
         //       .hash = "<seam-enabled-tls-hash>",
         //   },
         .tls = .{
-            .url = "git+https://gitlab.devnw.com/zig/tls.git?ref=v0.1.31#584e876bb0d52d43ec7d367e051fa63eb2a58a61",
-            .hash = "tls-0.1.31-mtEaLGp6KwCAf--d9SMwI6WsfEhUWwB6pARKH9Ok6NAe",
+            .url = "git+https://gitlab.devnw.com/zig/tls.git?ref=v0.1.32#45b2b99be4549179783f3f36bdb1c9f60f7cf067",
+            .hash = "tls-0.1.32-mtEaLH-KMQBxtw1KnzoMVRyG_XtTHYR8Vou4pcrISG9Y",
         },
         // Thread pool for parallel operations
         .thread_pool = .{
@@ -49,8 +49,8 @@
         // OpenTelemetry instrumentation (gated behind -Dwith_otel; lazy = true
         // so the dependency is never fetched when the flag is off).
         .otel = .{
-            .url = "git+https://gitlab.devnw.com/zig/otel.git?ref=v0.1.32#47d10f1ab666ba93381ab62b9f6832e067cb8a63",
-            .hash = "otel-0.1.32-B0v3lrGuNQCMyrDUiZAYY-i0JQE-pwxZRsnYBwbjVIKZ",
+            .url = "git+https://gitlab.devnw.com/zig/otel.git?ref=v0.1.33#8b4811bb9145c5c6ffc2c79eb87cea7617aa465b",
+            .hash = "otel-0.1.33-B0v3lp0_OwCvkGptNwIS47bT7o5Xvhx3_xSvLKr9BX1M",
             .lazy = true,
         },
         // FIPS-140-3 / PQC backend. Resolved ONLY when a build reaches
@@ -71,8 +71,8 @@
         //       .lazy = true,
         //   },
         .fips = .{
-            .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.4#b28d7f1d4ea0f0cb7e00d5bdbf3e4c788b1e02fd",
-            .hash = "fips-0.1.4-1wf3nXbXCgB1B18pFjHT6l3wK5O09--Ig9DGon7IpzyD",
+            .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.5#e7c5aa4c92d1337d98be90e0a49cf233e75d2c62",
+            .hash = "fips-0.1.5-1wf3nRWLCwDWShZ5fZ5_sx88FgGnyp1fEwCsBvueUbze",
             .lazy = true,
         },
     },

@@ -527,10 +527,9 @@ pub fn bind(comptime Connection: type) type {
             return since.* +| self.rec.rtt.computePtoNsWithBackoff(self.rec.pto_count, self.rec.timer_granularity_ns);
         }
 
-        /// Take TLS output for a CRYPTO stream. After an error TLS queues a
-        /// raw alert there. QUIC carries alerts in CONNECTION_CLOSE only and
-        /// never in CRYPTO frames (RFC 9001 §4.8). Caller holds
-        /// tls_context_mu.
+        /// Take TLS output for a CRYPTO stream. A terminated TLS context hands
+        /// out nothing: QUIC carries alerts in CONNECTION_CLOSE only and never
+        /// in CRYPTO frames (RFC 9001 §4.8). Caller holds tls_context_mu.
         pub fn pollTlsCrypto(self: *Connection, alloc: std.mem.Allocator, level: anytype) ![]u8 {
             const tls_ctx = self.tls_context orelse return error.NoTlsContext;
             if (tls_ctx.phase == .terminated) return error.NothingToRead;
